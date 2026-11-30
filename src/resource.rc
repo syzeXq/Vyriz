@@ -15,46 +15,79 @@ BEGIN
     PUSHBUTTON "Отмена", IDCANCEL, 165, 79, 56, 15
 END
 
-IDD_SETTINGS DIALOGEX 0, 0, 406, 256
+IDD_SETTINGS DIALOGEX 0, 0, 406, 278
 STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Настройки · Кадр"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT "После снимка", IDC_SECTION_OUTPUT, 24, 20, 120, 13
-    AUTOCHECKBOX "Копировать в буфер", IDC_COPY, 20, 41, 134, 12
-    AUTOCHECKBOX "Сохранять PNG", IDC_SAVE, 20, 57, 134, 12
-    LTEXT "Папка для PNG", -1, 20, 78, 135, 10
-    EDITTEXT IDC_FOLDER, 20, 92, 135, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    PUSHBUTTON "Выбрать папку…", IDC_BROWSE, 20, 112, 135, 16
+    CONTROL "Захват", IDC_PAGE_CAPTURE, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_GROUP | WS_TABSTOP, 10, 8, 125, 18
+    CONTROL "Изображение", IDC_PAGE_IMAGE, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_TABSTOP, 140, 8, 125, 18
+    CONTROL "Оформление", IDC_PAGE_STYLE, "Button", BS_AUTORADIOBUTTON | BS_PUSHLIKE | WS_TABSTOP, 270, 8, 126, 18
 
-    LTEXT "Поведение", IDC_SECTION_BEHAVIOR, 24, 155, 125, 13
-    AUTOCHECKBOX "Выделять область ПКМ", IDC_RIGHT, 20, 176, 135, 12
-    AUTOCHECKBOX "Показывать уведомления", IDC_NOTIFY, 20, 193, 135, 12
-    AUTOCHECKBOX "Запускать вместе с Windows", IDC_STARTUP, 20, 210, 135, 12
+    LTEXT "После снимка", IDC_SECTION_OUTPUT, 24, 42, 120, 13, WS_GROUP
+    AUTOCHECKBOX "Копировать в буфер", IDC_COPY, 20, 63, 134, 12
+    AUTOCHECKBOX "Сохранять файл", IDC_SAVE, 20, 79, 134, 12
+    LTEXT "Папка для снимков", IDC_LABEL_FOLDER, 20, 100, 135, 10
+    EDITTEXT IDC_FOLDER, 20, 114, 135, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON "Выбрать папку…", IDC_BROWSE, 20, 134, 135, 16
 
-    LTEXT "Горячие клавиши", IDC_SECTION_KEYS, 190, 20, 191, 13
-    LTEXT "Область с рисованием", -1, 186, 43, 110, 11
-    EDITTEXT IDC_INLINE, 299, 40, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Область сразу", -1, 186, 64, 110, 11
-    EDITTEXT IDC_QUICK, 299, 61, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Область, затем редактор", -1, 186, 85, 110, 11
-    EDITTEXT IDC_EDITOR, 299, 82, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Активное окно", -1, 186, 106, 110, 11
-    EDITTEXT IDC_WINDOW, 299, 103, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Весь рабочий стол", -1, 186, 127, 110, 11
-    EDITTEXT IDC_SCREEN, 299, 124, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Снимок с прокруткой", -1, 186, 148, 110, 11
-    EDITTEXT IDC_SCROLL, 299, 145, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Разделяй сочетания запятыми.\nПустое поле отключает горячую клавишу.", IDC_KEY_HINT, 186, 172, 199, 23
-    PUSHBUTTON "Сбросить клавиши", IDC_RESET_KEYS, 289, 202, 96, 16
+    LTEXT "Поведение", IDC_SECTION_BEHAVIOR, 24, 177, 125, 13
+    AUTOCHECKBOX "Выделять область ПКМ", IDC_RIGHT, 20, 198, 135, 12
+    AUTOCHECKBOX "Показывать уведомления", IDC_NOTIFY, 20, 215, 135, 12
+    AUTOCHECKBOX "Запускать вместе с Windows", IDC_STARTUP, 20, 232, 135, 12
 
-    DEFPUSHBUTTON "Сохранить", IDOK, 251, 231, 72, 18
-    PUSHBUTTON "Отмена", IDCANCEL, 327, 231, 68, 18
+    LTEXT "Горячие клавиши", IDC_SECTION_KEYS, 190, 42, 191, 13
+    LTEXT "Область с рисованием", IDC_LABEL_INLINE, 186, 65, 110, 11
+    EDITTEXT IDC_INLINE, 299, 62, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Область сразу", IDC_LABEL_QUICK, 186, 86, 110, 11
+    EDITTEXT IDC_QUICK, 299, 83, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Область, затем редактор", IDC_LABEL_EDITOR, 186, 107, 110, 11
+    EDITTEXT IDC_EDITOR, 299, 104, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Активное окно", IDC_LABEL_WINDOW, 186, 128, 110, 11
+    EDITTEXT IDC_WINDOW, 299, 125, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Весь рабочий стол", IDC_LABEL_SCREEN, 186, 149, 110, 11
+    EDITTEXT IDC_SCREEN, 299, 146, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Снимок с прокруткой", IDC_LABEL_SCROLL, 186, 170, 110, 11
+    EDITTEXT IDC_SCROLL, 299, 167, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Разделяй сочетания запятыми.\nПустое поле отключает горячую клавишу.", IDC_KEY_HINT, 186, 194, 199, 23
+    PUSHBUTTON "Сбросить клавиши", IDC_RESET_KEYS, 289, 224, 96, 16
+
+    LTEXT "Файл снимка", IDC_SECTION_IMAGE, 24, 42, 320, 13
+    LTEXT "Формат", IDC_LABEL_FORMAT, 20, 69, 98, 12
+    COMBOBOX IDC_FORMAT, 122, 66, 113, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT "", IDC_FORMAT_HINT, 20, 94, 355, 30
+    LTEXT "Качество JPEG", IDC_LABEL_QUALITY, 20, 131, 96, 12
+    EDITTEXT IDC_QUALITY, 122, 128, 40, 15, ES_NUMBER | WS_TABSTOP
+    LTEXT "От 1 до 100. PNG, BMP и TIFF сохраняют пиксели без потерь.", IDC_QUALITY_HINT, 20, 157, 355, 24
+
+    LTEXT "Тема панели", IDC_SECTION_THEME, 24, 42, 220, 13
+    LTEXT "Предустановка", IDC_LABEL_THEME, 20, 65, 98, 12
+    COMBOBOX IDC_THEME, 122, 62, 109, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Акцент…", IDC_ACCENT, 20, 88, 103, 17
+    PUSHBUTTON "Цвет панели…", IDC_PANEL_COLOR, 128, 88, 103, 17
+    CONTROL "", IDC_THEME_PREVIEW, "Static", SS_OWNERDRAW, 246, 60, 138, 50
+
+    LTEXT "Шрифты и инструменты", IDC_SECTION_STYLE, 24, 132, 320, 13
+    LTEXT "Шрифт панели", IDC_LABEL_TOOLBAR_FONT, 20, 156, 82, 12
+    LTEXT "", IDC_TOOLBAR_FACE, 106, 156, 139, 12, SS_ENDELLIPSIS
+    PUSHBUTTON "Системный…", IDC_TOOLBAR_FONT, 250, 153, 64, 16
+    PUSHBUTTON "Из файла…", IDC_TOOLBAR_FILE, 319, 153, 65, 16
+    LTEXT "Шрифт надписей", IDC_LABEL_TEXT_FONT, 20, 178, 82, 12
+    LTEXT "", IDC_TEXT_FACE, 106, 178, 139, 12, SS_ENDELLIPSIS
+    PUSHBUTTON "Системный…", IDC_TEXT_FONT, 250, 175, 64, 16
+    PUSHBUTTON "Из файла…", IDC_TEXT_FILE, 319, 175, 65, 16
+    PUSHBUTTON "Цвет пера…", IDC_PEN_COLOR, 20, 211, 102, 17
+    LTEXT "Толщина", IDC_LABEL_PEN_SIZE, 134, 214, 50, 11
+    EDITTEXT IDC_PEN_SIZE, 184, 211, 38, 15, ES_NUMBER | WS_TABSTOP
+    PUSHBUTTON "Сбросить оформление", IDC_RESET_STYLE, 274, 211, 110, 17
+
+    DEFPUSHBUTTON "Сохранить", IDOK, 251, 253, 72, 18
+    PUSHBUTTON "Отмена", IDCANCEL, 327, 253, 68, 18
 END
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -65,8 +98,8 @@ BEGIN
             VALUE "FileDescription", "Кадр — скриншоты\0"
             VALUE "InternalName", "Kadr\0"
             VALUE "ProductName", "Кадр\0"
-            VALUE "ProductVersion", "0.2.0\0"
-            VALUE "FileVersion", "0.2.0\0"
+            VALUE "ProductVersion", "0.3.0\0"
+            VALUE "FileVersion", "0.3.0\0"
         END
     END
     BLOCK "VarFileInfo"

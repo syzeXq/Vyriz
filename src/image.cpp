@@ -2,7 +2,9 @@
 
 #include <shlobj.h>
 #include <wincodec.h>
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <utility>
 
 namespace {
@@ -29,11 +31,44 @@ private:
     Interface* value_ = nullptr;
 };
 
-HRESULT EncodePng(const Image& image, const wchar_t* path) {
+const GUID* const Containers[]{
+    &GUID_ContainerFormatPng, &GUID_ContainerFormatJpeg, &GUID_ContainerFormatBmp, &GUID_ContainerFormatTiff
+};
+static_assert(std::size(Containers) == std::size(ImageFormats));
+static_assert(std::size(Containers) == static_cast<unsigned>(ImageFormat::Count));
+
+HRESULT ConfigureFrame(IPropertyBag2* properties, ExportOptions options) {
+    if (options.format != ImageFormat::Jpeg && options.format != ImageFormat::Tiff) return S_OK;
+    if (!properties) return E_FAIL;
+
+    PROPBAG2 setting{};
+    VARIANT value{};
+    if (options.format == ImageFormat::Jpeg) {
+        setting.pstrName = const_cast<wchar_t*>(L"ImageQuality");
+        value.vt = VT_R4;
+        value.fltVal = std::clamp(options.jpegQuality, 1, 100) / 100.0f;
+        const HRESULT quality = properties->Write(1, &setting, &value);
+        if (FAILED(quality)) return quality;
+        setting.pstrName = const_cast<wchar_t*>(L"JpegYCrCbSubsampling");
+        value.vt = VT_UI1;
+        value.bVal = WICJpegYCrCbSubsampling444;
+        // Quality remains valid on codecs which only expose their default chroma sampling.
+        properties->Write(1, &setting, &value);
+        return S_OK;
+    }
+
+    setting.pstrName = const_cast<wchar_t*>(L"TiffCompressionMethod");
+    value.vt = VT_UI1;
+    value.bVal = WICTiffCompressionLZW;
+    return properties->Write(1, &setting, &value);
+}
+
+HRESULT EncodeImage(const Image& image, const wchar_t* path, ExportOptions options) {
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapEncoder> encoder;
     ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> properties;
     ComPtr<IWICBitmap> bitmap;
     ComPtr<IWICFormatConverter> converter;
 
@@ -41,10 +76,12 @@ HRESULT EncodePng(const Image& image, const wchar_t* path) {
                                   __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.put()));
     if (SUCCEEDED(hr)) hr = factory->CreateStream(stream.put());
     if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path, GENERIC_WRITE);
-    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put());
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(*Containers[static_cast<int>(options.format)], nullptr, encoder.put());
     if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.get(), WICBitmapEncoderNoCache);
-    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(frame.put(), nullptr);
-    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+    const bool configurable = options.format == ImageFormat::Jpeg || options.format == ImageFormat::Tiff;
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(frame.put(), configurable ? properties.put() : nullptr);
+    if (SUCCEEDED(hr)) hr = ConfigureFrame(properties.get(), options);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(properties.get());
     if (SUCCEEDED(hr)) hr = frame->SetSize(image.width, image.height);
     WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
     if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
@@ -200,19 +237,21 @@ std::wstring JoinPath(const std::wstring& folder, const std::wstring& name) {
     return folder + L'\\' + name;
 }
 
-bool SavePng(const Image& image, const std::wstring& folder, const std::wstring& name) {
-    if (!EnsureFolder(folder)) return false;
+bool SaveImage(const Image& image, const std::wstring& folder, const std::wstring& name, ExportOptions options) {
+    const auto index = static_cast<unsigned>(options.format);
+    if (!image || index >= std::size(ImageFormats) || !EnsureFolder(folder)) return false;
+    const auto extension = ImageFormats[index].extension;
     wchar_t temp[MAX_PATH]{};
     if (!GetTempFileNameW(folder.c_str(), L"Kdr", 0, temp)) return false;
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const HRESULT saved = (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE)
-        ? EncodePng(image, temp) : initialized;
+        ? EncodeImage(image, temp, options) : initialized;
     if (SUCCEEDED(initialized)) CoUninitialize();
 
     if (SUCCEEDED(saved)) {
         for (int index = 0; index < 100; ++index) {
             const std::wstring suffix = index ? L"-" + std::to_wstring(index) : L"";
-            const std::wstring path = JoinPath(folder, name + suffix + L".png");
+            const std::wstring path = JoinPath(folder, name + suffix + extension);
             if (MoveFileExW(temp, path.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
             const DWORD error = GetLastError();
             if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;

@@ -4,7 +4,7 @@
 #include <initializer_list>
 
 enum class Tool {
-    Region, Pen, Line, Arrow, Rectangle, Ellipse, Text, Highlight, Step, Crop,
+    Select, Region, Pen, Line, Arrow, Rectangle, Ellipse, Text, Highlight, Step, Crop,
     Blur, Pixelate, Eraser, Callout, Magnify, Insert, Color, Smaller, Larger, Undo, Redo, Done, Cancel
 };
 
@@ -30,6 +30,9 @@ inline void PaintToolIcon(HDC dc, Tool tool, const RECT& rect, HPEN pen, int str
     HGDIOBJ previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
 
     switch (tool) {
+    case Tool::Select:
+        path({{4,2},{4,17},{8,13},{11,18},{13,17},{10,12},{16,11},{4,2}});
+        break;
     case Tool::Region:
         path({{3,7},{3,3},{7,3}});
         path({{13,3},{17,3},{17,7}});

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
 #include <deque>
 #include <iterator>
@@ -59,6 +60,8 @@ struct Settings {
     bool notify = false;
     bool startup = false;
     std::wstring folder;
+    ExportOptions output;
+    Appearance appearance;
     std::array<std::wstring, std::size(Actions)> keys;
 };
 struct Binding {
@@ -69,6 +72,7 @@ struct Binding {
 struct SaveJob {
     Image image;
     std::wstring folder, name;
+    ExportOptions options;
     std::shared_ptr<Image> shared;
     HWND notify = nullptr;
     UINT_PTR sequence = 0;
@@ -262,7 +266,7 @@ std::wstring NewFilename() {
 
 unsigned __stdcall SaveWorker(void* data) {
     auto& job = *static_cast<SaveJob*>(data);
-    job.saved = SavePng(job.source(), job.folder, job.name);
+    job.saved = SaveImage(job.source(), job.folder, job.name, job.options);
     PostMessageW(job.notify, SaveMessage, job.sequence, 0);
     return 0;
 }
@@ -279,6 +283,9 @@ private:
     HWND settingsWindow_ = nullptr;
     HFONT settingsHeading_ = nullptr;
     bool settingsHighContrast_ = false;
+    int settingsPage_ = IDC_PAGE_CAPTURE;
+    Appearance appearanceDraft_;
+    COLORREF settingsColors_[16]{};
     HICON icon_ = nullptr;
     UINT taskbarCreated_ = 0;
     Settings settings_;
@@ -321,6 +328,16 @@ private:
 
 App* App::active = nullptr;
 
+int ReadNumber(const std::wstring& text, int fallback, int low, int high) {
+    wchar_t* end = nullptr;
+    const long number = std::wcstol(text.c_str(), &end, 10);
+    return end != text.c_str() && !*end && number >= low && number <= high ? int(number) : fallback;
+}
+
+COLORREF ReadColor(const std::wstring& text, COLORREF fallback) {
+    return static_cast<COLORREF>(ReadNumber(text, static_cast<int>(fallback), 0, 0xffffff));
+}
+
 void App::readSettings() {
     auto local = KnownFolder(FOLDERID_LocalAppData);
     if (!local.empty()) {
@@ -339,6 +356,19 @@ void App::readSettings() {
     settings_.notify = setting(L"Notifications", L"0") == L"1";
     settings_.startup = setting(L"Startup", L"0") == L"1";
     settings_.folder = setting(L"Folder", DefaultFolder().c_str());
+    const auto format = setting(L"ImageFormat", L"PNG");
+    for (std::size_t i = 0; i < std::size(ImageFormats); ++i) {
+        if (format == ImageFormats[i].name) settings_.output.format = static_cast<ImageFormat>(i);
+    }
+    settings_.output.jpegQuality = ReadNumber(setting(L"JpegQuality", L"100"), 100, 1, 100);
+    auto& appearance = settings_.appearance;
+    appearance.theme = static_cast<Theme>(ReadNumber(setting(L"Theme", L"0"), 0, 0, int(Theme::Count) - 1));
+    appearance.accent = ReadColor(setting(L"Accent", L""), DefaultAccent);
+    appearance.panel = ReadColor(setting(L"PanelColor", L""), CLR_INVALID);
+    appearance.pen = ReadColor(setting(L"PenColor", L""), DefaultPenColor);
+    appearance.penSize = ReadNumber(setting(L"PenSize", L"4"), 4, 1, 28);
+    appearance.toolbarFont = {setting(L"ToolbarFont", DefaultFont), setting(L"ToolbarFontFile", L"")};
+    appearance.textFont = {setting(L"TextFont", DefaultFont), setting(L"TextFontFile", L"")};
     for (std::size_t i = 0; i < settings_.keys.size(); ++i)
         settings_.keys[i] = setting(Actions[i].setting, Actions[i].defaultKey);
 }
@@ -358,6 +388,18 @@ bool App::writeSettings(const Settings& settings) {
     add(L"Notifications", settings.notify ? L"1" : L"0");
     add(L"Startup", settings.startup ? L"1" : L"0");
     add(L"Folder", settings.folder);
+    add(L"ImageFormat", ImageFormats[static_cast<int>(settings.output.format)].name);
+    add(L"JpegQuality", std::to_wstring(settings.output.jpegQuality));
+    const auto& appearance = settings.appearance;
+    add(L"Theme", std::to_wstring(static_cast<int>(appearance.theme)));
+    add(L"Accent", std::to_wstring(appearance.accent));
+    add(L"PanelColor", appearance.panel == CLR_INVALID ? L"" : std::to_wstring(appearance.panel));
+    add(L"PenColor", std::to_wstring(appearance.pen));
+    add(L"PenSize", std::to_wstring(appearance.penSize));
+    add(L"ToolbarFont", appearance.toolbarFont.face);
+    add(L"ToolbarFontFile", appearance.toolbarFont.file);
+    add(L"TextFont", appearance.textFont.face);
+    add(L"TextFontFile", appearance.textFont.file);
     for (std::size_t i = 0; i < settings.keys.size(); ++i) add(Actions[i].setting, settings.keys[i]);
 
     const std::wstring temporary = settingsFile_ + L".tmp";
@@ -536,14 +578,14 @@ void App::start(Action action, HWND foreground) {
         return;
     }
     if (IsEditorOpen()) {
-        OpenEditor(instance_, Mode::Inline, settings_.right, EditorComplete);
+        OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, EditorComplete);
         return;
     }
     switch (action) {
-    case Action::Inline: OpenEditor(instance_, Mode::Inline, settings_.right, EditorComplete); break;
-    case Action::Quick: OpenEditor(instance_, Mode::Quick, false, EditorComplete); break;
-    case Action::After: OpenEditor(instance_, Mode::After, false, EditorComplete); break;
-    case Action::Scroll: OpenEditor(instance_, Mode::Scroll, false, EditorComplete); break;
+    case Action::Inline: OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, EditorComplete); break;
+    case Action::Quick: OpenEditor(instance_, Mode::Quick, false, settings_.appearance, EditorComplete); break;
+    case Action::After: OpenEditor(instance_, Mode::After, false, settings_.appearance, EditorComplete); break;
+    case Action::Scroll: OpenEditor(instance_, Mode::Scroll, false, settings_.appearance, EditorComplete); break;
     case Action::Window: {
         if (!foreground) foreground = GetForegroundWindow();
         if (!foreground || foreground == hwnd_ || IsIconic(foreground)) {
@@ -588,6 +630,7 @@ void App::output(Image image) {
         job->shared = std::move(shared);
         job->folder = settings_.folder;
         job->name = NewFilename();
+        job->options = settings_.output;
         job->notify = hwnd_;
         enqueue(std::move(job));
     } else if (settings_.copy && settings_.notify && !clipboard_) {
@@ -615,8 +658,8 @@ void App::enqueue(std::unique_ptr<SaveJob> job) {
     if (queuedBytes > 96u * 1024 * 1024 || pending_.size() >= 6) {
         completeSave(!exiting_);
         for (const auto& queued : pending_) {
-            const bool saved = SavePng(queued->source(), queued->folder, queued->name);
-            if (!saved) report(L"Не удалось сохранить PNG. Проверь папку и свободное место.", true);
+            const bool saved = SaveImage(queued->source(), queued->folder, queued->name, queued->options);
+            if (!saved) report(L"Не удалось сохранить снимок. Проверь папку и свободное место.", true);
         }
         pending_.clear();
     }
@@ -631,7 +674,7 @@ void App::startSave() {
         pending_.pop_front();
         worker_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, SaveWorker, saving_.get(), 0, nullptr));
         if (worker_) return;
-        saving_->saved = SavePng(saving_->source(), saving_->folder, saving_->name);
+        saving_->saved = SaveImage(saving_->source(), saving_->folder, saving_->name, saving_->options);
         completeSave(true);
     }
 }
@@ -643,7 +686,7 @@ void App::completeSave(bool notify) {
         CloseHandle(worker_);
         worker_ = nullptr;
     }
-    if (!saving_->saved) report(L"Не удалось сохранить PNG. Проверь папку и свободное место.", true);
+    if (!saving_->saved) report(L"Не удалось сохранить снимок. Проверь папку и свободное место.", true);
     else if (notify && settings_.notify) report(L"Снимок сохранён.");
     saving_.reset();
 }
@@ -792,7 +835,92 @@ void App::menu() {
     }
 }
 
-void PaintSettingsBackground(HWND window, HDC dc) {
+constexpr int CaptureFields[] = {
+    IDC_SECTION_OUTPUT, IDC_COPY, IDC_SAVE, IDC_LABEL_FOLDER, IDC_FOLDER, IDC_BROWSE,
+    IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP, IDC_SECTION_KEYS,
+    IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
+    IDC_LABEL_WINDOW, IDC_WINDOW, IDC_LABEL_SCREEN, IDC_SCREEN, IDC_LABEL_SCROLL, IDC_SCROLL,
+    IDC_KEY_HINT, IDC_RESET_KEYS,
+};
+constexpr int ImageFields[] = {
+    IDC_SECTION_IMAGE, IDC_LABEL_FORMAT, IDC_FORMAT, IDC_FORMAT_HINT, IDC_LABEL_QUALITY,
+    IDC_QUALITY, IDC_QUALITY_HINT,
+};
+constexpr int StyleFields[] = {
+    IDC_SECTION_THEME, IDC_LABEL_THEME, IDC_THEME, IDC_ACCENT, IDC_PANEL_COLOR, IDC_THEME_PREVIEW,
+    IDC_SECTION_STYLE, IDC_LABEL_TOOLBAR_FONT, IDC_TOOLBAR_FACE, IDC_TOOLBAR_FONT, IDC_TOOLBAR_FILE,
+    IDC_LABEL_TEXT_FONT, IDC_TEXT_FACE, IDC_TEXT_FONT, IDC_TEXT_FILE, IDC_PEN_COLOR,
+    IDC_LABEL_PEN_SIZE, IDC_PEN_SIZE, IDC_RESET_STYLE,
+};
+
+void ShowSettingsPage(HWND window, int page) {
+    CheckRadioButton(window, IDC_PAGE_CAPTURE, IDC_PAGE_STYLE, page);
+    const auto show = [window, page](int tab, const auto& fields) {
+        for (int id : fields) ShowWindow(GetDlgItem(window, id), page == tab ? SW_SHOW : SW_HIDE);
+    };
+    show(IDC_PAGE_CAPTURE, CaptureFields);
+    show(IDC_PAGE_IMAGE, ImageFields);
+    show(IDC_PAGE_STYLE, StyleFields);
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+int ReadCombo(HWND window, int id, int count) {
+    const LRESULT choice = SendDlgItemMessageW(window, id, CB_GETCURSEL, 0, 0);
+    return choice >= 0 && choice < count ? int(choice) : 0;
+}
+
+void DescribeFormat(HWND window) {
+    const int selected = ReadCombo(window, IDC_FORMAT, int(ImageFormat::Count));
+    const bool jpeg = selected == int(ImageFormat::Jpeg);
+    EnableWindow(GetDlgItem(window, IDC_QUALITY), jpeg);
+    EnableWindow(GetDlgItem(window, IDC_LABEL_QUALITY), jpeg);
+    SetDlgItemTextW(window, IDC_FORMAT_HINT, ImageFormats[selected].description);
+}
+
+void DescribeColor(HWND window, int id, const wchar_t* label, COLORREF color) {
+    wchar_t hex[64]{};
+    std::swprintf(hex, std::size(hex), L"%ls #%02X%02X%02X", label,
+                  unsigned(GetRValue(color)), unsigned(GetGValue(color)), unsigned(GetBValue(color)));
+    SetDlgItemTextW(window, id, hex);
+}
+
+void ShowAppearance(HWND window, const Appearance& appearance, bool resetPenSize) {
+    SendDlgItemMessageW(window, IDC_THEME, CB_SETCURSEL, static_cast<int>(appearance.theme), 0);
+    DescribeColor(window, IDC_ACCENT, L"Акцент", appearance.accent);
+    if (appearance.panel == CLR_INVALID) SetDlgItemTextW(window, IDC_PANEL_COLOR, L"Панель · по теме");
+    else DescribeColor(window, IDC_PANEL_COLOR, L"Панель", appearance.panel);
+    DescribeColor(window, IDC_PEN_COLOR, L"Перо", appearance.pen);
+    SetDlgItemTextW(window, IDC_TOOLBAR_FACE, appearance.toolbarFont.face.c_str());
+    SetDlgItemTextW(window, IDC_TEXT_FACE, appearance.textFont.face.c_str());
+    if (resetPenSize) SetDlgItemInt(window, IDC_PEN_SIZE, appearance.penSize, FALSE);
+    InvalidateRect(GetDlgItem(window, IDC_THEME_PREVIEW), nullptr, FALSE);
+}
+
+void PaintThemePreview(const DRAWITEMSTRUCT& item, const Appearance& appearance) {
+    const Palette palette = UsePalette(appearance);
+    const HDC dc = item.hDC;
+    const HBRUSH brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, palette.panel);
+    FillRect(dc, &item.rcItem, brush);
+    SetDCBrushColor(dc, palette.border);
+    FrameRect(dc, &item.rcItem, brush);
+
+    RECT title = item.rcItem;
+    const LONG inset = std::max<LONG>(4, Height(title) / 8);
+    InflateRect(&title, -inset, -inset);
+    title.bottom = title.top + Height(title) / 2;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, palette.text);
+    DrawTextW(dc, L"Панель редактора", -1, &title, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+    RECT sample{title.left, title.bottom + 2, title.right, item.rcItem.bottom - inset};
+    SetDCBrushColor(dc, palette.accent);
+    FillRect(dc, &sample, brush);
+    SetTextColor(dc, palette.onAccent);
+    DrawTextW(dc, L"Готово", -1, &sample, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+}
+
+void PaintSettingsBackground(HWND window, HDC dc, int page) {
     RECT canvas{};
     GetClientRect(window, &canvas);
     const HBRUSH stock = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
@@ -803,18 +931,25 @@ void PaintSettingsBackground(HWND window, HDC dc) {
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
     SetDCBrushColor(dc, GetSysColor(COLOR_WINDOW));
     SetDCPenColor(dc, RGB(215, 224, 231));
-    const RECT cards[] = {{10, 10, 166, 138}, {10, 145, 166, 225}, {176, 10, 396, 225}};
     RECT radius{0, 0, 8, 6};
     MapDialogRect(window, &radius);
-    for (auto card : cards) {
-        MapDialogRect(window, &card);
-        RoundRect(dc, card.left, card.top, card.right, card.bottom, radius.right, radius.bottom);
-    }
-    SetDCBrushColor(dc, RGB(40, 147, 130));
-    const RECT accents[] = {{20, 21, 22, 30}, {20, 156, 22, 165}, {186, 21, 188, 30}};
-    for (auto accent : accents) {
+    const auto card = [&](RECT box, RECT accent) {
+        MapDialogRect(window, &box);
         MapDialogRect(window, &accent);
+        SetDCBrushColor(dc, GetSysColor(COLOR_WINDOW));
+        RoundRect(dc, box.left, box.top, box.right, box.bottom, radius.right, radius.bottom);
+        SetDCBrushColor(dc, RGB(40, 147, 130));
         FillRect(dc, &accent, stock);
+    };
+    if (page == IDC_PAGE_CAPTURE) {
+        card({10, 32, 166, 160}, {20, 43, 22, 52});
+        card({10, 167, 166, 247}, {20, 178, 22, 187});
+        card({176, 32, 396, 247}, {186, 43, 188, 52});
+    } else if (page == IDC_PAGE_STYLE) {
+        card({10, 32, 396, 118}, {20, 43, 22, 52});
+        card({10, 122, 396, 241}, {20, 133, 22, 142});
+    } else {
+        card({10, 32, 396, 194}, {20, 43, 22, 52});
     }
     SelectObject(dc, oldPen);
     SelectObject(dc, oldBrush);
@@ -850,7 +985,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             heading.lfWeight = FW_SEMIBOLD;
             app->settingsHeading_ = CreateFontIndirectW(&heading);
             if (app->settingsHeading_) {
-                for (int id : {IDC_SECTION_OUTPUT, IDC_SECTION_BEHAVIOR, IDC_SECTION_KEYS})
+                for (int id : {IDC_SECTION_OUTPUT, IDC_SECTION_BEHAVIOR, IDC_SECTION_KEYS,
+                               IDC_SECTION_IMAGE, IDC_SECTION_THEME, IDC_SECTION_STYLE})
                     SendDlgItemMessageW(window, id, WM_SETFONT, reinterpret_cast<WPARAM>(app->settingsHeading_), FALSE);
             }
         }
@@ -866,6 +1002,19 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             SendDlgItemMessageW(window, Actions[i].control, EM_SETLIMITTEXT, 200, 0);
             SetDlgItemTextW(window, Actions[i].control, settings.keys[i].c_str());
         }
+        for (const auto& format : ImageFormats)
+            SendDlgItemMessageW(window, IDC_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
+        for (const auto* theme : {L"Графит", L"Светлая", L"Как в Windows"})
+            SendDlgItemMessageW(window, IDC_THEME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(theme));
+        SendDlgItemMessageW(window, IDC_FORMAT, CB_SETCURSEL, static_cast<int>(settings.output.format), 0);
+        SendDlgItemMessageW(window, IDC_QUALITY, EM_SETLIMITTEXT, 3, 0);
+        SendDlgItemMessageW(window, IDC_PEN_SIZE, EM_SETLIMITTEXT, 2, 0);
+        SetDlgItemInt(window, IDC_QUALITY, settings.output.jpegQuality, FALSE);
+        DescribeFormat(window);
+        app->appearanceDraft_ = settings.appearance;
+        ShowAppearance(window, app->appearanceDraft_, true);
+        app->settingsPage_ = IDC_PAGE_CAPTURE;
+        ShowSettingsPage(window, app->settingsPage_);
         return TRUE;
     }
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, DWLP_USER));
@@ -873,7 +1022,11 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
     switch (message) {
     case WM_ERASEBKGND:
         if (app->settingsHighContrast_) return FALSE;
-        PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam));
+        PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam), app->settingsPage_);
+        return TRUE;
+    case WM_DRAWITEM:
+        if (wparam != IDC_THEME_PREVIEW) return FALSE;
+        PaintThemePreview(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), app->appearanceDraft_);
         return TRUE;
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
@@ -888,6 +1041,50 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
     }
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
+        case IDC_PAGE_CAPTURE:
+        case IDC_PAGE_IMAGE:
+        case IDC_PAGE_STYLE:
+            app->settingsPage_ = LOWORD(wparam);
+            ShowSettingsPage(window, app->settingsPage_);
+            return TRUE;
+        case IDC_FORMAT:
+            if (HIWORD(wparam) == CBN_SELCHANGE) DescribeFormat(window);
+            return TRUE;
+        case IDC_THEME:
+            if (HIWORD(wparam) == CBN_SELCHANGE) {
+                app->appearanceDraft_.theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
+                InvalidateRect(GetDlgItem(window, IDC_THEME_PREVIEW), nullptr, FALSE);
+            }
+            return TRUE;
+        case IDC_ACCENT:
+        case IDC_PANEL_COLOR:
+        case IDC_PEN_COLOR: {
+            auto& style = app->appearanceDraft_;
+            COLORREF& target = LOWORD(wparam) == IDC_ACCENT ? style.accent
+                             : LOWORD(wparam) == IDC_PANEL_COLOR ? style.panel : style.pen;
+            COLORREF color = target == CLR_INVALID ? UsePalette(style).panel : target;
+            if (PickColor(window, color, app->settingsColors_)) {
+                target = color;
+                ShowAppearance(window, style, false);
+            }
+            return TRUE;
+        }
+        case IDC_TOOLBAR_FONT:
+        case IDC_TOOLBAR_FILE:
+        case IDC_TEXT_FONT:
+        case IDC_TEXT_FILE: {
+            const int id = LOWORD(wparam);
+            auto& style = app->appearanceDraft_;
+            auto& choice = id == IDC_TOOLBAR_FONT || id == IDC_TOOLBAR_FILE ? style.toolbarFont : style.textFont;
+            const bool changed = id == IDC_TOOLBAR_FILE || id == IDC_TEXT_FILE
+                ? PickFontFile(window, choice) : PickScreenFont(window, choice);
+            if (changed) ShowAppearance(window, style, false);
+            return TRUE;
+        }
+        case IDC_RESET_STYLE:
+            app->appearanceDraft_ = Appearance{};
+            ShowAppearance(window, app->appearanceDraft_, true);
+            return TRUE;
         case IDC_RESET_KEYS:
             for (const auto& action : Actions) SetDlgItemTextW(window, action.control, action.defaultKey);
             return TRUE;
@@ -906,6 +1103,23 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             update.folder = Trim(DialogText(window, IDC_FOLDER));
             for (std::size_t i = 0; i < update.keys.size(); ++i)
                 update.keys[i] = Trim(DialogText(window, Actions[i].control));
+            update.output = app->settings_.output;
+            update.output.format = static_cast<ImageFormat>(ReadCombo(window, IDC_FORMAT, int(ImageFormat::Count)));
+            const int quality = ReadNumber(DialogText(window, IDC_QUALITY), 0, 1, 100);
+            if (quality) update.output.jpegQuality = quality;
+            update.appearance = app->appearanceDraft_;
+            update.appearance.theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
+            update.appearance.penSize = ReadNumber(DialogText(window, IDC_PEN_SIZE), 0, 1, 28);
+            if ((update.output.format == ImageFormat::Jpeg && !quality) || !update.appearance.penSize) {
+                const bool jpegInvalid = update.output.format == ImageFormat::Jpeg && !quality;
+                app->settingsPage_ = jpegInvalid ? IDC_PAGE_IMAGE : IDC_PAGE_STYLE;
+                ShowSettingsPage(window, app->settingsPage_);
+                MessageBoxW(window, jpegInvalid ? L"Введи качество JPEG от 1 до 100."
+                                                : L"Введи толщину пера от 1 до 28.",
+                            L"Настройки · Кадр", MB_OK | MB_ICONINFORMATION);
+                SetFocus(GetDlgItem(window, jpegInvalid ? IDC_QUALITY : IDC_PEN_SIZE));
+                return TRUE;
+            }
             std::wstring problem;
             if (!app->applySettings(update, problem)) {
                 MessageBoxW(window, problem.c_str(), L"Настройки · Кадр", MB_OK | MB_ICONWARNING);
@@ -938,7 +1152,7 @@ void App::shutdown() {
     if (settingsWindow_) DestroyWindow(settingsWindow_);
     completeSave(false);
     for (const auto& item : pending_) {
-        if (!SavePng(item->source(), item->folder, item->name))
+        if (!SaveImage(item->source(), item->folder, item->name, item->options))
             report(L"Не удалось сохранить один из последних снимков.", true);
     }
     pending_.clear();
