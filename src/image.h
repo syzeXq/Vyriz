@@ -34,6 +34,24 @@ private:
     void reset();
 };
 
+struct ImportSize {
+    int megapixels;
+    const wchar_t* name;
+};
+
+inline constexpr ImportSize ImportSizes[]{
+    {2, L"До 2 Мп"}, {4, L"До 4 Мп"}, {8, L"До 8 Мп"}, {16, L"До 16 Мп"},
+    {32, L"До 32 Мп"}, {0, L"Исходное, если помещается"},
+};
+inline constexpr int DefaultImportMegapixels = 8;
+
+struct ImportedImage {
+    Image image;
+    bool scaled = false;
+};
+
+ImportedImage LoadPicture(const wchar_t* filename, int megapixels);
+
 enum class ImageFormat { Png, Jpeg, Bmp, Tiff, Count };
 
 struct ExportOptions {

@@ -3,11 +3,14 @@
 #include <shlobj.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <utility>
 
 namespace {
+
+constexpr std::uint64_t MaxImagePixels = 48ull * 1024 * 1024;
 
 BITMAPINFO BitmapInfo(int width, int height) {
     BITMAPINFO info{};
@@ -101,6 +104,70 @@ HRESULT EncodeImage(const Image& image, const wchar_t* path, ExportOptions optio
     return hr;
 }
 
+struct Dimensions { UINT width, height; };
+
+Dimensions FitPixels(UINT width, UINT height, std::uint64_t budget) {
+    const std::uint64_t pixels = std::uint64_t(width) * height;
+    if (pixels <= budget) return {width, height};
+    const double scale = std::sqrt(static_cast<double>(budget) / static_cast<double>(pixels));
+    const auto w = std::max<UINT>(1, static_cast<UINT>(width * scale));
+    const auto h = std::max<UINT>(1, static_cast<UINT>(height * scale));
+    if (std::uint64_t(w) * h <= budget) return {w, h};
+    if (w > h) return {static_cast<UINT>(budget / h), h};
+    return {w, static_cast<UINT>(budget / w)};
+}
+
+bool IsMemoryError(HRESULT error) {
+    return error == E_OUTOFMEMORY || error == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_MEMORY) ||
+           error == HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT);
+}
+
+ImportedImage DecodePicture(const wchar_t* filename, int megapixels) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                  __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.put()));
+    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(filename, nullptr, GENERIC_READ,
+                                                               WICDecodeMetadataCacheOnDemand, decoder.put());
+    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.put());
+    UINT width = 0, height = 0;
+    if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
+    if (FAILED(hr) || !width || !height) return {};
+
+    std::uint64_t budget = megapixels > 0 ? std::min(MaxImagePixels, std::uint64_t(megapixels) * 1000000u)
+                                         : MaxImagePixels;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const Dimensions target = FitPixels(width, height, budget);
+        const bool scaled = target.width != width || target.height != height;
+        Image image = Image::Allocate(target.width, target.height);
+        if (image) {
+            ComPtr<IWICBitmapScaler> scaler;
+            ComPtr<IWICFormatConverter> converter;
+            IWICBitmapSource* source = frame.get();
+            hr = S_OK;
+            if (scaled) {
+                hr = factory->CreateBitmapScaler(scaler.put());
+                if (SUCCEEDED(hr)) hr = scaler->Initialize(source, target.width, target.height, WICBitmapInterpolationModeFant);
+                if (SUCCEEDED(hr)) source = scaler.get();
+            }
+            if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(converter.put());
+            if (SUCCEEDED(hr))
+                hr = converter->Initialize(source, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone,
+                                           nullptr, 0, WICBitmapPaletteTypeCustom);
+            if (SUCCEEDED(hr))
+                hr = converter->CopyPixels(nullptr, target.width * 4, static_cast<UINT>(image.bytes()),
+                                           reinterpret_cast<BYTE*>(image.pixels));
+            if (SUCCEEDED(hr)) return {std::move(image), scaled};
+            if (!IsMemoryError(hr)) break;
+        }
+        const auto pixels = std::uint64_t(target.width) * target.height;
+        if (pixels <= 16384) break;
+        budget = pixels / 4;
+    }
+    return {};
+}
+
 }  // namespace
 
 Image::~Image() { reset(); }
@@ -132,8 +199,7 @@ void Image::reset() {
 
 Image Image::Allocate(int width, int height) {
     Image image;
-    constexpr std::uint64_t maxBytes = 192ull * 1024 * 1024;
-    if (width <= 0 || height <= 0 || std::uint64_t(width) * height * 4 > maxBytes) return image;
+    if (width <= 0 || height <= 0 || std::uint64_t(width) * height > MaxImagePixels) return image;
 
     image.dc = CreateCompatibleDC(nullptr);
     if (!image.dc) return {};
@@ -235,6 +301,14 @@ bool EnsureFolder(const std::wstring& folder) {
 std::wstring JoinPath(const std::wstring& folder, const std::wstring& name) {
     if (folder.empty() || folder.back() == L'\\' || folder.back() == L'/') return folder + name;
     return folder + L'\\' + name;
+}
+
+ImportedImage LoadPicture(const wchar_t* filename, int megapixels) {
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    auto result = (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE)
+        ? DecodePicture(filename, megapixels) : ImportedImage{};
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return result;
 }
 
 bool SaveImage(const Image& image, const std::wstring& folder, const std::wstring& name, ExportOptions options) {

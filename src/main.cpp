@@ -61,6 +61,7 @@ struct Settings {
     bool startup = false;
     std::wstring folder;
     ExportOptions output;
+    int importMegapixels = DefaultImportMegapixels;
     Appearance appearance;
     std::array<std::wstring, std::size(Actions)> keys;
 };
@@ -361,6 +362,10 @@ void App::readSettings() {
         if (format == ImageFormats[i].name) settings_.output.format = static_cast<ImageFormat>(i);
     }
     settings_.output.jpegQuality = ReadNumber(setting(L"JpegQuality", L"100"), 100, 1, 100);
+    const int megapixels = ReadNumber(setting(L"ImportMegapixels", L"8"), DefaultImportMegapixels, 0, 32);
+    for (const auto& size : ImportSizes) {
+        if (size.megapixels == megapixels) settings_.importMegapixels = megapixels;
+    }
     auto& appearance = settings_.appearance;
     appearance.theme = static_cast<Theme>(ReadNumber(setting(L"Theme", L"0"), 0, 0, int(Theme::Count) - 1));
     appearance.accent = ReadColor(setting(L"Accent", L""), DefaultAccent);
@@ -390,6 +395,7 @@ bool App::writeSettings(const Settings& settings) {
     add(L"Folder", settings.folder);
     add(L"ImageFormat", ImageFormats[static_cast<int>(settings.output.format)].name);
     add(L"JpegQuality", std::to_wstring(settings.output.jpegQuality));
+    add(L"ImportMegapixels", std::to_wstring(settings.importMegapixels));
     const auto& appearance = settings.appearance;
     add(L"Theme", std::to_wstring(static_cast<int>(appearance.theme)));
     add(L"Accent", std::to_wstring(appearance.accent));
@@ -578,14 +584,14 @@ void App::start(Action action, HWND foreground) {
         return;
     }
     if (IsEditorOpen()) {
-        OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, EditorComplete);
+        OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, settings_.importMegapixels, EditorComplete);
         return;
     }
     switch (action) {
-    case Action::Inline: OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, EditorComplete); break;
-    case Action::Quick: OpenEditor(instance_, Mode::Quick, false, settings_.appearance, EditorComplete); break;
-    case Action::After: OpenEditor(instance_, Mode::After, false, settings_.appearance, EditorComplete); break;
-    case Action::Scroll: OpenEditor(instance_, Mode::Scroll, false, settings_.appearance, EditorComplete); break;
+    case Action::Inline: OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
+    case Action::Quick: OpenEditor(instance_, Mode::Quick, false, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
+    case Action::After: OpenEditor(instance_, Mode::After, false, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
+    case Action::Scroll: OpenEditor(instance_, Mode::Scroll, false, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
     case Action::Window: {
         if (!foreground) foreground = GetForegroundWindow();
         if (!foreground || foreground == hwnd_ || IsIconic(foreground)) {
@@ -844,7 +850,7 @@ constexpr int CaptureFields[] = {
 };
 constexpr int ImageFields[] = {
     IDC_SECTION_IMAGE, IDC_LABEL_FORMAT, IDC_FORMAT, IDC_FORMAT_HINT, IDC_LABEL_QUALITY,
-    IDC_QUALITY, IDC_QUALITY_HINT,
+    IDC_QUALITY, IDC_QUALITY_HINT, IDC_LABEL_IMPORT_SIZE, IDC_IMPORT_SIZE, IDC_IMPORT_HINT,
 };
 constexpr int StyleFields[] = {
     IDC_SECTION_THEME, IDC_LABEL_THEME, IDC_THEME, IDC_ACCENT, IDC_PANEL_COLOR, IDC_THEME_PREVIEW,
@@ -949,7 +955,7 @@ void PaintSettingsBackground(HWND window, HDC dc, int page) {
         card({10, 32, 396, 118}, {20, 43, 22, 52});
         card({10, 122, 396, 241}, {20, 133, 22, 142});
     } else {
-        card({10, 32, 396, 194}, {20, 43, 22, 52});
+        card({10, 32, 396, 247}, {20, 43, 22, 52});
     }
     SelectObject(dc, oldPen);
     SelectObject(dc, oldBrush);
@@ -1006,6 +1012,12 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             SendDlgItemMessageW(window, IDC_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
         for (const auto* theme : {L"Графит", L"Светлая", L"Как в Windows"})
             SendDlgItemMessageW(window, IDC_THEME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(theme));
+        for (std::size_t i = 0; i < std::size(ImportSizes); ++i) {
+            SendDlgItemMessageW(window, IDC_IMPORT_SIZE, CB_ADDSTRING, 0,
+                                reinterpret_cast<LPARAM>(ImportSizes[i].name));
+            if (ImportSizes[i].megapixels == settings.importMegapixels)
+                SendDlgItemMessageW(window, IDC_IMPORT_SIZE, CB_SETCURSEL, i, 0);
+        }
         SendDlgItemMessageW(window, IDC_FORMAT, CB_SETCURSEL, static_cast<int>(settings.output.format), 0);
         SendDlgItemMessageW(window, IDC_QUALITY, EM_SETLIMITTEXT, 3, 0);
         SendDlgItemMessageW(window, IDC_PEN_SIZE, EM_SETLIMITTEXT, 2, 0);
@@ -1103,6 +1115,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             update.folder = Trim(DialogText(window, IDC_FOLDER));
             for (std::size_t i = 0; i < update.keys.size(); ++i)
                 update.keys[i] = Trim(DialogText(window, Actions[i].control));
+            update.importMegapixels = ImportSizes[ReadCombo(window, IDC_IMPORT_SIZE, int(std::size(ImportSizes)))].megapixels;
             update.output = app->settings_.output;
             update.output.format = static_cast<ImageFormat>(ReadCombo(window, IDC_FORMAT, int(ImageFormat::Count)));
             const int quality = ReadNumber(DialogText(window, IDC_QUALITY), 0, 1, 100);
@@ -1212,6 +1225,10 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         } else if (wparam >= FirstHotkey && wparam < FirstHotkey + std::size(Actions) * KeysPerAction) {
             start(static_cast<Action>((wparam - FirstHotkey) / KeysPerAction));
         }
+        return 0;
+    case WM_DISPLAYCHANGE:
+        CloseEditor();
+        endScroll(false);
         return 0;
     case SaveMessage:
         if (saving_ && saving_->sequence == wparam) {

@@ -4,7 +4,6 @@
 
 #include <windowsx.h>
 #include <commdlg.h>
-#include <wincodec.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -24,6 +23,9 @@ struct Mark {
     int number = 0;
     std::vector<POINT> points;
     std::wstring text;
+    int textSize = 0, textAlign = 0;
+    bool textBold = true;
+    COLORREF textColor = CLR_INVALID;
     std::shared_ptr<Image> image;
 };
 
@@ -291,9 +293,24 @@ bool IsEffect(Tool tool) {
            tool == Tool::Eraser || tool == Tool::Magnify;
 }
 
+constexpr int MinTextPixels = 8;
+constexpr int MaxTextPixels = 144;
+constexpr UINT TextAlignments[]{DT_LEFT, DT_CENTER, DT_RIGHT};
+
+bool IsLettering(Tool tool) { return tool == Tool::Text || tool == Tool::Callout; }
+
+int TextPixels(const Mark& mark) {
+    return mark.textSize ? mark.textSize : 12 + mark.size * (mark.tool == Tool::Callout ? 2 : 3);
+}
+
+COLORREF TextInk(const Mark& mark) {
+    if (mark.textColor != CLR_INVALID) return mark.textColor;
+    return mark.tool == Tool::Callout ? RGB(25, 31, 44) : mark.color;
+}
+
 void TextMark(HDC dc, RECT rect, const std::wstring& text, int size, COLORREF color, UINT format,
-              const wchar_t* face) {
-    HFONT font = CreateFontW(-size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+              const wchar_t* face, bool bold = true) {
+    HFONT font = CreateFontW(-size, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                              DEFAULT_PITCH, face);
     HGDIOBJ previous = font ? SelectObject(dc, font) : nullptr;
@@ -371,7 +388,8 @@ void PaintMark(HDC dc, const Mark& mark, const wchar_t* face, const Palette& pal
         break;
     case Tool::Text:
         if (mark.text.empty()) Frame(dc, area, palette.accent);
-        else TextMark(dc, area, mark.text, 12 + mark.size * 3, mark.color, DT_WORDBREAK, face);
+        else TextMark(dc, area, mark.text, TextPixels(mark), TextInk(mark),
+                      DT_WORDBREAK | TextAlignments[mark.textAlign], face, mark.textBold);
         break;
     case Tool::Step: {
         const int radius = 10 + mark.size;
@@ -393,7 +411,8 @@ void PaintMark(HDC dc, const Mark& mark, const wchar_t* face, const Palette& pal
         POINT tail[]{{x, box.bottom - 2}, {x + 6, area.bottom}, {x + 14, box.bottom - 2}};
         Polygon(dc, tail, 3);
         InflateRect(&box, -8, -5);
-        TextMark(dc, box, mark.text, 12 + mark.size * 2, RGB(25, 31, 44), DT_WORDBREAK, face);
+        TextMark(dc, box, mark.text, TextPixels(mark), TextInk(mark),
+                 DT_WORDBREAK | TextAlignments[mark.textAlign], face, mark.textBold);
         break;
     }
     default: break;
@@ -406,27 +425,67 @@ void PaintMark(HDC dc, const Mark& mark, const wchar_t* face, const Palette& pal
     }
 }
 
+struct TextDraft {
+    Mark& mark;
+    COLORREF color;
+    COLORREF palette[16]{};
+};
+
 INT_PTR CALLBACK TextDialog(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         SetWindowLongPtrW(hwnd, DWLP_USER, lparam);
+        const auto& mark = reinterpret_cast<const TextDraft*>(lparam)->mark;
         SendDlgItemMessageW(hwnd, IDC_TEXT, EM_SETLIMITTEXT, 1024, 0);
-        SetDlgItemTextW(hwnd, IDC_TEXT, reinterpret_cast<const std::wstring*>(lparam)->c_str());
+        SendDlgItemMessageW(hwnd, IDC_TEXT_SIZE, EM_SETLIMITTEXT, 3, 0);
+        SetDlgItemTextW(hwnd, IDC_TEXT, mark.text.c_str());
+        SetDlgItemInt(hwnd, IDC_TEXT_SIZE, TextPixels(mark), FALSE);
+        CheckDlgButton(hwnd, IDC_TEXT_BOLD, mark.textBold ? BST_CHECKED : BST_UNCHECKED);
+        for (const auto* label : {L"Слева", L"По центру", L"Справа"})
+            SendDlgItemMessageW(hwnd, IDC_TEXT_ALIGN, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        SendDlgItemMessageW(hwnd, IDC_TEXT_ALIGN, CB_SETCURSEL, mark.textAlign, 0);
         return TRUE;
     }
-    if (message == WM_COMMAND && (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL)) {
-        if (LOWORD(wparam) == IDOK) {
-            auto* text = reinterpret_cast<std::wstring*>(GetWindowLongPtrW(hwnd, DWLP_USER));
-            wchar_t buffer[1025]{};
-            GetDlgItemTextW(hwnd, IDC_TEXT, buffer, 1025);
-            *text = buffer;
+    if (message != WM_COMMAND) return FALSE;
+    auto* data = reinterpret_cast<TextDraft*>(GetWindowLongPtrW(hwnd, DWLP_USER));
+    if (!data) return FALSE;
+    auto& draft = *data;
+    switch (LOWORD(wparam)) {
+    case IDC_TEXT_COLOR:
+        PickColor(hwnd, draft.color, draft.palette);
+        return TRUE;
+    case IDOK: {
+        BOOL valid = FALSE;
+        const UINT size = GetDlgItemInt(hwnd, IDC_TEXT_SIZE, &valid, FALSE);
+        if (!valid || size < MinTextPixels || size > MaxTextPixels) {
+            MessageBoxW(hwnd, L"Размер текста должен быть от 8 до 144 пикселей.",
+                        L"Текст на снимке", MB_OK | MB_ICONINFORMATION);
+            SetFocus(GetDlgItem(hwnd, IDC_TEXT_SIZE));
+            return TRUE;
         }
-        EndDialog(hwnd, LOWORD(wparam));
+        wchar_t buffer[1025]{};
+        GetDlgItemTextW(hwnd, IDC_TEXT, buffer, static_cast<int>(std::size(buffer)));
+        if (!*buffer) {
+            SetFocus(GetDlgItem(hwnd, IDC_TEXT));
+            return TRUE;
+        }
+        const auto alignment = SendDlgItemMessageW(hwnd, IDC_TEXT_ALIGN, CB_GETCURSEL, 0, 0);
+        draft.mark.text = buffer;
+        draft.mark.textSize = static_cast<int>(size);
+        draft.mark.textAlign = alignment >= 0 && alignment < 3 ? static_cast<int>(alignment) : 0;
+        draft.mark.textBold = IsDlgButtonChecked(hwnd, IDC_TEXT_BOLD) == BST_CHECKED;
+        if (draft.color != TextInk(draft.mark)) draft.mark.textColor = draft.color;
+        EndDialog(hwnd, IDOK);
         return TRUE;
     }
-    return FALSE;
+    case IDCANCEL:
+        EndDialog(hwnd, IDCANCEL);
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
-std::shared_ptr<Image> LoadInsertion(HWND owner) {
+ImportedImage LoadInsertion(HWND owner, int megapixels) {
     wchar_t filename[MAX_PATH]{};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
@@ -435,41 +494,12 @@ std::shared_ptr<Image> LoadInsertion(HWND owner) {
     dialog.lpstrFile = filename;
     dialog.nMaxFile = MAX_PATH;
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (!GetOpenFileNameW(&dialog)) return {};
+    if (!GetOpenFileNameW(&dialog) || !IsWindow(owner)) return {};
 
-    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    IWICImagingFactory* factory = nullptr;
-    IWICBitmapDecoder* decoder = nullptr;
-    IWICBitmapFrameDecode* frame = nullptr;
-    IWICFormatConverter* converter = nullptr;
-    auto result = std::make_shared<Image>();
-    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                  __uuidof(IWICImagingFactory), reinterpret_cast<void**>(&factory));
-    if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(filename, nullptr, GENERIC_READ,
-                                                               WICDecodeMetadataCacheOnDemand, &decoder);
-    if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, &frame);
-    if (SUCCEEDED(hr)) hr = factory->CreateFormatConverter(&converter);
-    if (SUCCEEDED(hr)) hr = converter->Initialize(frame, GUID_WICPixelFormat32bppBGR,
-                                                  WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom);
-    UINT width = 0, height = 0;
-    if (SUCCEEDED(hr)) hr = converter->GetSize(&width, &height);
-    if (SUCCEEDED(hr) && width && height && std::uint64_t(width) * height <= 8u * 1024 * 1024) {
-        *result = Image::Allocate(width, height);
-        hr = *result ? converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(result->bytes()),
-                                             reinterpret_cast<BYTE*>(result->pixels)) : E_OUTOFMEMORY;
-    } else if (SUCCEEDED(hr)) {
-        hr = E_OUTOFMEMORY;
-    }
-    if (converter) converter->Release();
-    if (frame) frame->Release();
-    if (decoder) decoder->Release();
-    if (factory) factory->Release();
-    if (SUCCEEDED(initialized)) CoUninitialize();
-    if (FAILED(hr)) {
-        MessageBoxW(owner, L"Не удалось открыть картинку. Максимальный размер — 8 мегапикселей.",
+    auto result = LoadPicture(filename, megapixels);
+    if (!result.image)
+        MessageBoxW(owner, L"Не удалось открыть картинку. Проверь формат и свободную память.",
                     L"Кадр", MB_OK | MB_ICONWARNING);
-        return {};
-    }
     return result;
 }
 
@@ -504,6 +534,9 @@ struct Editor {
     bool manipulating = false;
     std::size_t index = 0;
     std::shared_ptr<Image> insertion;
+    int importMegapixels = DefaultImportMegapixels;
+    bool insertionScaled = false;
+    bool finishing = false;
     bool rightButton = true, choosing = false, selecting = false, drawing = false, hidden = false;
     POINT anchor{};
     SIZE measured{};
@@ -517,8 +550,7 @@ struct Editor {
     const Image& image() const { return rendered ? rendered : original; }
 
     void renderMark(HDC dc, const Mark& mark, Image* target = nullptr) {
-        if (!annotationFace && (mark.tool == Tool::Step ||
-            ((mark.tool == Tool::Text || mark.tool == Tool::Callout) && !mark.text.empty()))) {
+        if (!annotationFace && (mark.tool == Tool::Step || (IsLettering(mark.tool) && !mark.text.empty()))) {
             annotationFace = textResource.load(textFont.file) ? textFont.face.c_str() : DefaultFont;
         }
         PaintMark(dc, mark, annotationFace ? annotationFace : DefaultFont, palette, target);
@@ -607,7 +639,8 @@ struct Editor {
             const RECT icon{x, y, x + iconSize, y + iconSize};
             const std::size_t tone = primary ? 3 : chosenTool ? 1 : disabled ? 2 : 0;
             if (!pens[tone]) pens[tone] = CreatePen(PS_SOLID, stroke, inks[tone]);
-            const COLORREF swatch = selected != NoLayer ? layers[selected]->color : color;
+            const COLORREF swatch = canEditText() ? TextInk(*layers[selected])
+                                  : selected != NoLayer ? layers[selected]->color : color;
             PaintToolIcon(dc, button.tool, icon, pens[tone], stroke, inks[tone], swatch);
             if (primary) {
                 RECT label = button.rect;
@@ -620,6 +653,11 @@ struct Editor {
         for (auto pen : pens) if (pen) DeleteObject(pen);
         if (RectVisible(dc, &footer)) paintCaption(dc);
         if (font) SelectObject(dc, previousFont);
+    }
+
+    RECT editButton() const {
+        return {footer.left, footer.top + scale(4),
+                std::min<LONG>(footer.right, footer.left + scale(149)), footer.top + scale(25)};
     }
 
     void paintCaption(HDC dc) const {
@@ -640,9 +678,13 @@ struct Editor {
             const bool geometric = element && (selectedTool == Tool::Insert || selectedTool == Tool::Crop);
             const wchar_t* name = element && hover < 0 && selectedTool == Tool::Insert
                 ? L"Картинка" : ToolName(element && hover < 0 ? selectedTool : described);
-            if (!geometric && (hover == -1 || described == Tool::Smaller || described == Tool::Larger)) {
+            if (tool == Tool::Insert && insertion && hover < 0) {
+                std::swprintf(status, std::size(status), L"%d × %d%ls", insertion->width, insertion->height,
+                              insertionScaled ? L" · вписано" : L" px");
+                title = status;
+            } else if (!geometric && (hover == -1 || described == Tool::Smaller || described == Tool::Larger)) {
                 std::swprintf(status, std::size(status), L"%ls  ·  %d px", name,
-                              element ? layers[selected]->size : size);
+                              canEditText() ? TextPixels(*layers[selected]) : element ? layers[selected]->size : size);
                 title = status;
             } else {
                 title = name;
@@ -674,8 +716,15 @@ struct Editor {
             label.right = std::min<LONG>(label.left + scale(164), label.right);
             guide.left = label.right + scale(8);
         }
-        SetTextColor(dc, hasTools() ? palette.accentText : palette.text);
-        DrawTextW(dc, title, -1, &label, singleLine);
+        if (canEditText()) {
+            RECT edit = editButton();
+            PaintRounded(dc, edit, scale(8), palette.selected, palette.selectedBorder);
+            SetTextColor(dc, palette.accentText);
+            DrawTextW(dc, L"Править текст · F2", -1, &edit, singleLine | DT_CENTER);
+        } else {
+            SetTextColor(dc, hasTools() ? palette.accentText : palette.text);
+            DrawTextW(dc, title, -1, &label, singleLine);
+        }
         SetTextColor(dc, palette.muted);
         DrawTextW(dc, hint, -1, &guide, singleLine | (twoLines ? DT_LEFT : DT_RIGHT));
     }
@@ -761,6 +810,10 @@ struct Editor {
     }
 
     void finish(EditorResult result, RECT box = {}) {
+        if (!hwnd || finishing) return;
+        finishing = true;
+        const RECT desktop = DesktopBounds();
+        if (!EqualRect(&desktop, &screen)) result = EditorResult::Cancelled;
         Image output;
         RECT screenBox = box;
         if (result == EditorResult::Captured) {
@@ -821,6 +874,10 @@ struct Editor {
         record({layers.size(), {}, layer});
         if (layer->tool == Tool::Crop) crop = Normalized(layer->start, layer->end);
         else renderMark(rendered.dc, *layer, &rendered);
+        if (IsLettering(layer->tool)) {
+            tool = Tool::Select;
+            selectLayer(layers.size() - 1);
+        }
     }
 
     static POINT Corner(RECT rect, int handle) {
@@ -943,15 +1000,30 @@ struct Editor {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
+    bool canEditText() const {
+        return selected != NoLayer && IsLettering(layers[selected]->tool);
+    }
+
+    bool showTextDialog(Mark& mark) {
+        TextDraft draft{mark, TextInk(mark)};
+        return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_TEXT), hwnd, TextDialog,
+                               reinterpret_cast<LPARAM>(&draft)) == IDOK && hwnd;
+    }
+
+    void editSelectedText() {
+        if (!canEditText()) return;
+        const auto old = layers[selected];
+        Mark update = *old;
+        if (!showTextDialog(update) || selected == NoLayer || layers[selected] != old) return;
+        if (update.text != old->text || TextPixels(update) != TextPixels(*old) ||
+            update.textAlign != old->textAlign || update.textBold != old->textBold ||
+            update.textColor != old->textColor) replaceSelected(std::move(update));
+    }
+
     bool editText(POINT point) {
-        if (tool != Tool::Select || selecting || drawing) return false;
-        if (selected == NoLayer || !HitsMark(*layers[selected], point)) return false;
-        const auto& old = *layers[selected];
-        if (old.tool != Tool::Text && old.tool != Tool::Callout) return false;
-        Mark update = old;
-        if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_TEXT), hwnd, TextDialog,
-                            reinterpret_cast<LPARAM>(&update.text)) == IDOK && !update.text.empty() &&
-                            update.text != old.text) replaceSelected(std::move(update));
+        if (tool != Tool::Select || selecting || drawing || !canEditText() ||
+            !HitsMark(*layers[selected], point)) return false;
+        editSelectedText();
         return true;
     }
 
@@ -966,7 +1038,13 @@ struct Editor {
         case Tool::Color: {
             if (selected != NoLayer && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
                 Mark update = *layers[selected];
-                if (PickColor(hwnd, update.color, customColors)) replaceSelected(std::move(update));
+                if (IsLettering(update.tool)) {
+                    auto color = TextInk(update);
+                    if (PickColor(hwnd, color, customColors) && hwnd) {
+                        update.textColor = color;
+                        replaceSelected(std::move(update));
+                    }
+                } else if (PickColor(hwnd, update.color, customColors) && hwnd) replaceSelected(std::move(update));
             } else PickColor(hwnd, color, customColors);
             break;
         }
@@ -975,8 +1053,13 @@ struct Editor {
             const int step = action == Tool::Larger ? 1 : -1;
             if (selected != NoLayer && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
                 Mark update = *layers[selected];
-                update.size = std::clamp(update.size + step, 1, 28);
-                if (update.size != layers[selected]->size) replaceSelected(std::move(update));
+                if (IsLettering(update.tool)) {
+                    update.textSize = std::clamp(TextPixels(update) + step, MinTextPixels, MaxTextPixels);
+                    if (update.textSize != TextPixels(*layers[selected])) replaceSelected(std::move(update));
+                } else {
+                    update.size = std::clamp(update.size + step, 1, 28);
+                    if (update.size != layers[selected]->size) replaceSelected(std::move(update));
+                }
             } else size = std::clamp(size + step, 1, 28);
             break;
         }
@@ -995,10 +1078,11 @@ struct Editor {
             }
             break;
         case Tool::Insert: {
-            auto loaded = LoadInsertion(hwnd);
-            if (loaded) {
+            auto loaded = LoadInsertion(hwnd, importMegapixels);
+            if (hwnd && loaded.image) {
                 selectLayer(NoLayer);
-                insertion = std::move(loaded);
+                insertionScaled = loaded.scaled;
+                insertion = std::make_shared<Image>(std::move(loaded.image));
                 tool = action;
             }
             break;
@@ -1008,6 +1092,7 @@ struct Editor {
             tool = action;
             break;
         }
+        if (!hwnd) return;
         const bool redrawImage = action == Tool::Undo || action == Tool::Redo;
         InvalidateRect(hwnd, redrawImage ? nullptr : &panel, FALSE);
     }
@@ -1021,6 +1106,11 @@ struct Editor {
     void down(POINT point, bool right) {
         if (selecting || drawing || manipulating) return;
         if (!right && !hidden && PtInRect(&panel, point)) {
+            const RECT edit = editButton();
+            if (canEditText() && PtInRect(&edit, point)) {
+                editSelectedText();
+                return;
+            }
             const auto it = std::find_if(buttons.begin(), buttons.end(),
                                          [&point](const Button& b) { return PtInRect(&b.rect, point); });
             if (it != buttons.end()) click(it->tool);
@@ -1137,7 +1227,7 @@ struct Editor {
             if (mode == Mode::Scroll && (Width(chosen) < 64 || Height(chosen) < 64)) {
                 MessageBoxW(hwnd, L"Для склейки выдели область размером хотя бы 64 × 64.", L"Кадр",
                             MB_OK | MB_ICONINFORMATION);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
                 return;
             }
             finish(mode == Mode::Scroll ? EditorResult::Scroll : EditorResult::Captured, chosen);
@@ -1150,17 +1240,18 @@ struct Editor {
                     active.end.x = std::min<LONG>(original.width - 1, active.start.x + 275);
                 if (Height(Normalized(active.start, active.end)) < 22)
                     active.end.y = std::min<LONG>(original.height - 1, active.start.y + 90);
-                DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_TEXT), hwnd, TextDialog,
-                                reinterpret_cast<LPARAM>(&active.text));
-                if (active.text.empty()) {
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                if (!showTextDialog(active)) {
+                    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
                     return;
                 }
             }
             if (active.tool == Tool::Insert && active.image &&
                 Width(Normalized(active.start, active.end)) < 4 && Height(Normalized(active.start, active.end)) < 4) {
-                active.end.x = std::min<LONG>(original.width - 1, active.start.x + active.image->width - 1);
-                active.end.y = std::min<LONG>(original.height - 1, active.start.y + active.image->height - 1);
+                const RECT bounds = IsRectEmpty(&baseCrop) ? original.bounds() : baseCrop;
+                const double factor = std::min({1.0, double(bounds.right - active.start.x) / active.image->width,
+                                                double(bounds.bottom - active.start.y) / active.image->height});
+                active.end.x = active.start.x + std::max(1, int(active.image->width * factor)) - 1;
+                active.end.y = active.start.y + std::max(1, int(active.image->height * factor)) - 1;
             }
             commit();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1170,7 +1261,7 @@ struct Editor {
     bool selectingWithRight = false;
 };
 
-Editor* editor = nullptr;
+std::shared_ptr<Editor> editor;
 
 LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_NCCREATE) {
@@ -1182,6 +1273,9 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     }
     auto* state = reinterpret_cast<Editor*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (!state) return DefWindowProcW(hwnd, message, wparam, lparam);
+    // Common dialogs have their own message loop. A display broadcast can close the overlay
+    // before the dialog call returns, so keep the Editor and its dialog data alive.
+    const auto keepAlive = editor.get() == state ? editor : nullptr;
     const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     switch (message) {
     case WM_ERASEBKGND: return 1;
@@ -1245,19 +1339,21 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             state->click(wparam == 'Z' ? Tool::Undo : Tool::Redo);
             return 0;
         }
+        if (wparam == VK_F2 && state->canEditText()) { state->editSelectedText(); return 0; }
         if (wparam == VK_DELETE && state->tool == Tool::Select) { state->removeSelected(); return 0; }
         if (wparam == 'S') { state->click(Tool::Select); return 0; }
         if (wparam == 'V' && state->mode == Mode::Inline) { state->click(Tool::Region); return 0; }
         if (wparam == 'B') { state->click(Tool::Blur); return 0; }
         if (wparam == 'P') { state->click(Tool::Pen); return 0; }
         break;
+    case WM_DISPLAYCHANGE:
+        if (keepAlive) state->finish(EditorResult::Cancelled);
+        return 0;
     case WM_CLOSE: state->finish(EditorResult::Cancelled); return 0;
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        if (editor == state) {
-            editor = nullptr;
-            delete state;
-        }
+        state->hwnd = nullptr;
+        if (editor.get() == state) editor.reset();
         break;
     default: break;
     }
@@ -1266,12 +1362,13 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
 
 }  // namespace
 
-void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, EditorCallback callback) {
+void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, int importMegapixels,
+                EditorCallback callback) {
     if (editor) {
         SetForegroundWindow(editor->hwnd);
         return;
     }
-    auto state = std::make_unique<Editor>();
+    auto state = std::make_shared<Editor>();
     state->previousForeground = GetForegroundWindow();
     state->screen = DesktopBounds();
     state->original = Image::Capture(state->screen);
@@ -1280,6 +1377,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->palette = UsePalette(appearance);
     state->color = appearance.pen;
     state->size = appearance.penSize;
+    state->importMegapixels = importMegapixels;
     if (mode == Mode::Inline || mode == Mode::After) state->textFont = appearance.textFont;
     state->choosing = mode != Mode::Inline;
     state->tool = rightButton ? Tool::Pen : Tool::Region;
@@ -1308,32 +1406,40 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
                                 WS_POPUP, state->screen.left, state->screen.top,
                                 state->original.width, state->original.height, nullptr, nullptr, instance, state.get());
     if (!hwnd) { callback(EditorResult::Failed, {}, {}); return; }
-    editor = state.release();
+    editor = state;
+    const RECT desktop = DesktopBounds();
+    if (!EqualRect(&desktop, &state->screen)) {
+        state->finish(EditorResult::Cancelled);
+        return;
+    }
     using DpiFunction = UINT (WINAPI*)(HWND);
     FARPROC findDpi = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
     DpiFunction dpiForWindow = nullptr;
     static_assert(sizeof(findDpi) == sizeof(dpiForWindow));
     std::memcpy(&dpiForWindow, &findDpi, sizeof(findDpi));
     if (dpiForWindow) {
-        editor->dpi = std::clamp<int>(dpiForWindow(hwnd), 96, 192);
+        state->dpi = std::clamp<int>(dpiForWindow(hwnd), 96, 192);
     } else if (HDC dc = GetDC(hwnd)) {
-        editor->dpi = std::clamp(GetDeviceCaps(dc, LOGPIXELSX), 96, 192);
+        state->dpi = std::clamp(GetDeviceCaps(dc, LOGPIXELSX), 96, 192);
         ReleaseDC(hwnd, dc);
     }
-    const auto* face = editor->toolbarResource.load(appearance.toolbarFont.file)
+    const auto* face = state->toolbarResource.load(appearance.toolbarFont.file)
         ? appearance.toolbarFont.face.c_str() : DefaultFont;
-    editor->font = CreateFontW(-editor->scale(13), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+    state->font = CreateFontW(-state->scale(13), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
-    editor->layout();
+    state->layout();
     ShowWindow(hwnd, SW_SHOW);
+    if (!state->hwnd) return;
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
     UpdateWindow(hwnd);
 }
 
 void CloseEditor() {
-    if (editor) DestroyWindow(editor->hwnd);
+    if (auto state = editor) {
+        if (state->hwnd) DestroyWindow(state->hwnd);
+    }
 }
 
 bool IsEditorOpen() { return editor != nullptr; }
