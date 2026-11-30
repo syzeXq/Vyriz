@@ -1,0 +1,74 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+
+IDI_KADR ICON "kadr.ico"
+1 RT_MANIFEST "app.manifest"
+
+IDD_TEXT DIALOGEX 0, 0, 230, 102
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Текст на снимке"
+FONT 9, "Segoe UI"
+BEGIN
+    EDITTEXT IDC_TEXT, 9, 9, 212, 61, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON "Добавить", IDOK, 105, 79, 56, 15
+    PUSHBUTTON "Отмена", IDCANCEL, 165, 79, 56, 15
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 340, 257
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Настройки · Кадр"
+FONT 9, "Segoe UI"
+BEGIN
+    GROUPBOX "После снимка", -1, 9, 7, 322, 58
+    AUTOCHECKBOX "Копировать в буфер", IDC_COPY, 19, 21, 128, 12
+    AUTOCHECKBOX "Сохранять PNG", IDC_SAVE, 169, 21, 132, 12
+    LTEXT "Папка", -1, 19, 44, 36, 10
+    EDITTEXT IDC_FOLDER, 58, 41, 209, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON "Обзор…", IDC_BROWSE, 273, 41, 49, 15
+
+    GROUPBOX "Горячие клавиши", -1, 9, 70, 322, 129
+    LTEXT "Область с рисованием", -1, 19, 85, 131, 11
+    EDITTEXT IDC_INLINE, 151, 82, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Область сразу", -1, 19, 101, 131, 11
+    EDITTEXT IDC_QUICK, 151, 98, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Область, затем редактор", -1, 19, 117, 131, 11
+    EDITTEXT IDC_EDITOR, 151, 114, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Активное окно", -1, 19, 133, 131, 11
+    EDITTEXT IDC_WINDOW, 151, 130, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Весь рабочий стол", -1, 19, 149, 131, 11
+    EDITTEXT IDC_SCREEN, 151, 146, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Снимок с прокруткой", -1, 19, 165, 131, 11
+    EDITTEXT IDC_SCROLL, 151, 162, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Через запятую — несколько. Пустое поле отключает.", -1, 19, 183, 240, 10
+    PUSHBUTTON "Сбросить", IDC_RESET_KEYS, 270, 179, 52, 15
+
+    AUTOCHECKBOX "Выделять область ПКМ в редакторе", IDC_RIGHT, 12, 205, 181, 12
+    AUTOCHECKBOX "Показывать уведомления", IDC_NOTIFY, 198, 205, 128, 12
+    AUTOCHECKBOX "Запускать вместе с Windows", IDC_STARTUP, 12, 222, 154, 12
+    DEFPUSHBUTTON "Сохранить", IDOK, 212, 234, 55, 15
+    PUSHBUTTON "Отмена", IDCANCEL, 273, 234, 55, 15
+END
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041904b0"
+        BEGIN
+            VALUE "FileDescription", "Кадр — скриншоты\0"
+            VALUE "InternalName", "Kadr\0"
+            VALUE "ProductName", "Кадр\0"
+            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "FileVersion", "0.1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0419, 1200
+    END
+END
