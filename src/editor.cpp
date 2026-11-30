@@ -1,4 +1,5 @@
 #include "editor.h"
+#include "editor_icons.h"
 #include "resource.h"
 
 #include <windowsx.h>
@@ -7,19 +8,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
+#include <iterator>
 #include <vector>
 
 namespace {
 
 constexpr wchar_t EditorClass[] = L"Kadr.Editor";
-constexpr COLORREF Accent = RGB(107, 229, 206);
-constexpr COLORREF Panel = RGB(25, 31, 44);
-constexpr COLORREF White = RGB(240, 248, 250);
-
-enum class Tool {
-    Region, Pen, Line, Arrow, Rectangle, Ellipse, Text, Highlight, Step, Crop,
-    Blur, Pixelate, Eraser, Callout, Magnify, Insert, Color, Smaller, Larger, Undo, Redo, Done, Cancel
-};
+constexpr UINT_PTR MeasureTimer = 1;
+constexpr COLORREF Accent = RGB(119, 232, 205);
+constexpr COLORREF Panel = RGB(23, 29, 38);
+constexpr COLORREF PanelBorder = RGB(64, 77, 91);
+constexpr COLORREF White = RGB(236, 242, 248);
+constexpr COLORREF Muted = RGB(172, 186, 199);
 
 struct Mark {
     Tool tool = Tool::Pen;
@@ -35,20 +36,30 @@ struct Mark {
 struct Button {
     Tool tool;
     const wchar_t* text;
-    int width;
+    int group;
+    int width = 33;
     RECT rect{};
 };
 
 constexpr Button Tools[] = {
-    {Tool::Region, L"Область", 69}, {Tool::Pen, L"Карандаш", 77}, {Tool::Line, L"Линия", 56},
-    {Tool::Arrow, L"Стрелка", 65}, {Tool::Rectangle, L"Рамка", 58}, {Tool::Ellipse, L"Овал", 49},
-    {Tool::Text, L"Текст", 49}, {Tool::Highlight, L"Маркер", 63}, {Tool::Step, L"Номер", 58},
-    {Tool::Callout, L"Выноска", 71}, {Tool::Crop, L"Обрезка", 67}, {Tool::Blur, L"Размыть", 70},
-    {Tool::Pixelate, L"Пиксели", 68}, {Tool::Eraser, L"Стиралка", 75}, {Tool::Magnify, L"Лупа", 50},
-    {Tool::Insert, L"Картинка", 72}, {Tool::Color, L"Цвет", 57}, {Tool::Smaller, L"−", 27},
-    {Tool::Larger, L"+", 27}, {Tool::Undo, L"Отмена", 63}, {Tool::Redo, L"Повтор", 62},
-    {Tool::Done, L"Готово", 65}, {Tool::Cancel, L"Закрыть", 68},
+    {Tool::Region, L"Область", 0},
+    {Tool::Pen, L"Карандаш", 1}, {Tool::Line, L"Линия", 1}, {Tool::Arrow, L"Стрелка", 1},
+    {Tool::Rectangle, L"Рамка", 1}, {Tool::Ellipse, L"Овал", 1}, {Tool::Text, L"Текст", 1},
+    {Tool::Callout, L"Выноска", 1}, {Tool::Step, L"Номер", 1},
+    {Tool::Highlight, L"Маркер", 2}, {Tool::Blur, L"Размытие", 2}, {Tool::Pixelate, L"Пикселизация", 2},
+    {Tool::Eraser, L"Умная стиралка", 2}, {Tool::Magnify, L"Лупа", 2}, {Tool::Crop, L"Обрезка", 2},
+    {Tool::Insert, L"Вставить картинку", 2},
+    {Tool::Color, L"Цвет", 3}, {Tool::Smaller, L"Тоньше", 3}, {Tool::Larger, L"Толще", 3},
+    {Tool::Undo, L"Отменить действие", 4}, {Tool::Redo, L"Повторить действие", 4},
+    {Tool::Done, L"Готово", 5, 77}, {Tool::Cancel, L"Закрыть", 5},
 };
+
+const wchar_t* ToolName(Tool tool) {
+    for (const auto& button : Tools) {
+        if (button.tool == tool) return button.text;
+    }
+    return L"";
+}
 
 RECT Normalized(POINT start, POINT end) {
     return {std::min(start.x, end.x), std::min(start.y, end.y),
@@ -69,6 +80,16 @@ void PaintRect(HDC dc, RECT rect, COLORREF color) {
 void Frame(HDC dc, RECT rect, COLORREF color) {
     SetDCBrushColor(dc, color);
     FrameRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+void PaintRounded(HDC dc, RECT rect, int diameter, COLORREF fill, COLORREF border) {
+    const HGDIOBJ pen = SelectObject(dc, GetStockObject(DC_PEN));
+    const HGDIOBJ brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCPenColor(dc, border);
+    SetDCBrushColor(dc, fill);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, diameter, diameter);
+    SelectObject(dc, brush);
+    SelectObject(dc, pen);
 }
 
 std::uint32_t Pixel(COLORREF color) {
@@ -388,7 +409,7 @@ struct Editor {
     HWND previousForeground = nullptr;
     HINSTANCE instance = nullptr;
     EditorCallback callback = nullptr;
-    RECT screen{}, monitor{}, panel{}, crop{}, baseCrop{}, area{};
+    RECT screen{}, monitor{}, panel{}, footer{}, crop{}, baseCrop{}, area{}, shownMeter{};
     Image original, rendered;
     Mode mode = Mode::Inline;
     Tool tool = Tool::Pen;
@@ -398,12 +419,15 @@ struct Editor {
     int dpi = 96;
     HFONT font = nullptr;
     std::vector<Button> buttons;
+    std::vector<RECT> separators;
     int hover = -1;
     std::vector<Mark> history;
     std::size_t index = 0;
     std::shared_ptr<Image> insertion;
     bool rightButton = true, choosing = false, selecting = false, drawing = false, hidden = false;
     POINT anchor{};
+    SIZE measured{};
+    bool measurePending = false;
     Mark active{};
 
     ~Editor() { if (font) DeleteObject(font); }
@@ -414,27 +438,214 @@ struct Editor {
 
     void layout() {
         buttons.clear();
+        separators.clear();
         hover = -1;
-        const int gap = scale(4), margin = scale(10), h = scale(29);
-        const int available = std::min<int>(Width(monitor) - 2 * margin, scale(1000));
+        const int margin = scale(14), inset = scale(12), gap = scale(3);
+        const int groupGap = scale(14), rowHeight = scale(34), rowGap = scale(5);
+        const int desired = scale(hasTools() ? 980 : 555);
+        const int available = std::max(1, std::min(Width(monitor) - 2 * margin, desired));
         const int left = monitor.left + (Width(monitor) - available) / 2;
         const int top = monitor.top + margin;
-        int x = left + margin, y = top + margin;
+        const int start = left + inset, end = left + available - inset;
+        int x = start, y = top + inset;
+
         if (hasTools()) {
-            for (auto button : Tools) {
-                if (button.tool == Tool::Region && mode != Mode::Inline) continue;
-                const int width = scale(button.width);
-                if (x + width > left + available - margin) {
-                    x = left + margin;
-                    y += h + gap;
+            const int first = mode == Mode::Inline ? 0 : 1;
+            for (int i = first; i < static_cast<int>(std::size(Tools)); ++i) {
+                auto button = Tools[i];
+                if (i > first && button.group != Tools[i - 1].group && x > start) {
+                    int groupWidth = 0;
+                    for (int j = i; j < static_cast<int>(std::size(Tools)) && Tools[j].group == button.group; ++j)
+                        groupWidth += scale(Tools[j].width) + gap;
+                    if (x + groupGap + groupWidth - gap > end) {
+                        x = start;
+                        y += rowHeight + rowGap;
+                    } else {
+                        const int middle = x + (groupGap - gap) / 2;
+                        separators.push_back({middle, y + scale(7), middle + 1, y + rowHeight - scale(7)});
+                        x += groupGap;
+                    }
                 }
-                button.rect = {x, y, x + width, y + h};
+                const int width = scale(button.width);
+                if (x > start && x + width > end) {
+                    x = start;
+                    y += rowHeight + rowGap;
+                }
+                button.rect = {x, y, x + width, y + rowHeight};
                 buttons.push_back(button);
                 x += width + gap;
             }
-            y += h + gap;
+            y += rowHeight + scale(8);
         }
-        panel = {left, top, left + available, y + scale(25)};
+
+        const bool twoLines = !hasTools() || available < scale(640);
+        const int footerHeight = scale(twoLines ? 44 : 29);
+        footer = {start, y, end, y + footerHeight};
+        panel = {left, top, left + available, footer.bottom + scale(5)};
+    }
+
+    void paintToolbar(HDC dc) const {
+        if (hidden || selecting || !RectVisible(dc, &panel)) return;
+        PaintRounded(dc, panel, scale(18), Panel, PanelBorder);
+        for (const auto& divider : separators)
+            if (RectVisible(dc, &divider)) PaintRect(dc, divider, PanelBorder);
+
+        HGDIOBJ previousFont = font ? SelectObject(dc, font) : nullptr;
+        SetBkMode(dc, TRANSPARENT);
+        constexpr COLORREF inks[]{White, Accent, RGB(110, 123, 138), RGB(12, 39, 34)};
+        HPEN pens[std::size(inks)]{};
+        const int stroke = std::max(1, scale(2));
+        for (std::size_t i = 0; i < buttons.size(); ++i) {
+            const auto& button = buttons[i];
+            if (!RectVisible(dc, &button.rect)) continue;
+            const bool selected = tool == button.tool;
+            const bool hovered = static_cast<int>(i) == hover;
+            const bool primary = button.tool == Tool::Done;
+            const bool disabled = (button.tool == Tool::Undo && !index) ||
+                                  (button.tool == Tool::Redo && index == history.size());
+            if (primary) {
+                const COLORREF fill = hovered ? RGB(170, 251, 230) : Accent;
+                PaintRounded(dc, button.rect, scale(12), fill, fill);
+            } else if (selected || (hovered && !disabled)) {
+                const COLORREF fill = selected ? RGB(30, 66, 63) : RGB(43, 54, 67);
+                const COLORREF border = selected ? RGB(64, 116, 107) : fill;
+                PaintRounded(dc, button.rect, scale(12), fill, border);
+            }
+
+            const int iconSize = scale(20);
+            const int x = primary ? button.rect.left + scale(8)
+                                  : button.rect.left + (Width(button.rect) - iconSize) / 2;
+            const int y = button.rect.top + (Height(button.rect) - iconSize) / 2;
+            const RECT icon{x, y, x + iconSize, y + iconSize};
+            const std::size_t tone = primary ? 3 : selected ? 1 : disabled ? 2 : 0;
+            if (!pens[tone]) pens[tone] = CreatePen(PS_SOLID, stroke, inks[tone]);
+            PaintToolIcon(dc, button.tool, icon, pens[tone], stroke, inks[tone], color);
+            if (primary) {
+                RECT label = button.rect;
+                label.left = icon.right + scale(3);
+                SetTextColor(dc, inks[tone]);
+                DrawTextW(dc, button.text, -1, &label, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            }
+        }
+
+        for (auto pen : pens) if (pen) DeleteObject(pen);
+        if (RectVisible(dc, &footer)) paintCaption(dc);
+        if (font) SelectObject(dc, previousFont);
+    }
+
+    void paintCaption(HDC dc) const {
+        constexpr UINT singleLine = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        const bool twoLines = Height(footer) > scale(30);
+        const wchar_t* title = nullptr;
+        const wchar_t* hint = nullptr;
+        wchar_t status[96]{};
+        RECT label = footer, guide = footer;
+
+        if (hasTools()) {
+            PaintRect(dc, {footer.left, footer.top, footer.right, footer.top + 1}, PanelBorder);
+            label.top += scale(4);
+            guide.top += scale(4);
+            const Tool described = hover >= 0 ? buttons[hover].tool : tool;
+            const wchar_t* name = ToolName(described);
+            if (hover == -1 || described == Tool::Smaller || described == Tool::Larger) {
+                std::swprintf(status, std::size(status), L"%ls  ·  %d px", name, size);
+                title = status;
+            } else {
+                title = name;
+            }
+            if (mode == Mode::Inline) {
+                hint = rightButton ? L"ЛКМ рисовать   ·   ПКМ выделить и снять   ·   Tab скрыть панель"
+                                   : L"Область + ЛКМ снять   ·   Tab скрыть панель";
+            } else {
+                hint = L"Enter готово   ·   Esc отмена   ·   Tab скрыть панель";
+            }
+        } else if (mode == Mode::Scroll) {
+            title = L"Выдели область для прокрутки";
+            hint = L"Исключи неподвижные панели. После прокрутки нажми F8.";
+        } else if (mode == Mode::After) {
+            title = L"Выдели область для редактора";
+            hint = L"Перетащи ЛКМ, чтобы открыть инструменты. Esc — отмена.";
+        } else {
+            title = L"Выдели область для снимка";
+            hint = L"Перетащи и отпусти ЛКМ. Esc — отмена.";
+        }
+
+        if (twoLines) {
+            label.bottom = label.top + scale(19);
+            guide.top = label.bottom;
+        } else {
+            label.right = std::min<LONG>(label.left + scale(164), label.right);
+            guide.left = label.right + scale(8);
+        }
+        SetTextColor(dc, hasTools() ? Accent : White);
+        DrawTextW(dc, title, -1, &label, singleLine);
+        SetTextColor(dc, Muted);
+        DrawTextW(dc, hint, -1, &guide, singleLine | (twoLines ? DT_LEFT : DT_RIGHT));
+    }
+
+    RECT meterRect() const {
+        if (Width(area) < 2 || Height(area) < 2) return {};
+        const int width = std::min(original.width, scale(110));
+        const int height = std::min(original.height, scale(25));
+        const int gap = scale(5);
+        const int x = std::clamp<int>(anchor.x + gap, 0, original.width - width);
+        const int above = anchor.y - gap - height;
+        const int below = anchor.y + gap;
+        const bool belowAnchor = area.top < anchor.y;
+        const int ideal = belowAnchor || above < 0 ? below : above;
+        const int y = std::clamp<int>(ideal, 0, original.height - height);
+        return {x, y, x + width, y + height};
+    }
+
+    void updateMeasurement() {
+        if (measurePending) {
+            KillTimer(hwnd, MeasureTimer);
+            measurePending = false;
+        }
+        const RECT next = selecting ? meterRect() : RECT{};
+        const RECT dirty = Unite(shownMeter, next);
+        shownMeter = next;
+        measured = {Width(area), Height(area)};
+        if (!IsRectEmpty(&dirty)) InvalidateRect(hwnd, &dirty, FALSE);
+    }
+
+    void paintSelection(HDC dc, RECT selection) const {
+        if (IsRectEmpty(&selection)) return;
+        Frame(dc, selection, RGB(10, 20, 29));
+        InflateRect(&selection, -1, -1);
+        Frame(dc, selection, Accent);
+    }
+
+    void paintMeasurement(HDC dc, const RECT& invalid) const {
+        if (!selecting || IsRectEmpty(&shownMeter) ||
+            invalid.left >= shownMeter.right || invalid.right <= shownMeter.left ||
+            invalid.top >= shownMeter.bottom || invalid.bottom <= shownMeter.top) return;
+        const RECT& meter = shownMeter;
+        wchar_t measurement[48]{};
+        const int length = std::swprintf(measurement, std::size(measurement), L"%d × %d",
+                                         int(measured.cx), int(measured.cy));
+        HGDIOBJ previousFont = font ? SelectObject(dc, font) : nullptr;
+        const UINT previousAlignment = SetTextAlign(dc, TA_CENTER | TA_TOP | TA_NOUPDATECP);
+        SetBkColor(dc, Panel);
+        SetTextColor(dc, White);
+        ExtTextOutW(dc, meter.left + Width(meter) / 2, meter.top + scale(4),
+                    ETO_OPAQUE | ETO_CLIPPED, &meter, measurement, std::max(0, length), nullptr);
+        SetTextAlign(dc, previousAlignment);
+        if (font) SelectObject(dc, previousFont);
+    }
+
+    void setHover(int next) {
+        if (next == hover) return;
+        if (hover >= 0) InvalidateRect(hwnd, &buttons[hover].rect, FALSE);
+        if (next >= 0) {
+            InvalidateRect(hwnd, &buttons[next].rect, FALSE);
+            if (hover < 0) {
+                TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&track);
+            }
+        }
+        hover = next;
+        InvalidateRect(hwnd, &footer, FALSE);
     }
 
     void paint() {
@@ -445,57 +656,9 @@ struct Editor {
                invalid.left, invalid.top, SRCCOPY);
 
         if (drawing) PaintMark(dc, active);
-        const RECT selection = selecting ? area : crop;
-        if (!IsRectEmpty(&selection)) {
-            Frame(dc, selection, RGB(10, 20, 29));
-            RECT inner = selection;
-            InflateRect(&inner, -1, -1);
-            Frame(dc, inner, Accent);
-        }
-
-        if (!hidden && !selecting) {
-            PaintRect(dc, panel, Panel);
-            Frame(dc, panel, RGB(57, 73, 88));
-            HGDIOBJ previousFont = font ? SelectObject(dc, font) : nullptr;
-            SetBkMode(dc, TRANSPARENT);
-            POINT cursor{};
-            GetCursorPos(&cursor);
-            ScreenToClient(hwnd, &cursor);
-            for (const auto& button : buttons) {
-                const bool selected = tool == button.tool || button.tool == Tool::Done;
-                const bool underCursor = PtInRect(&button.rect, cursor);
-                const bool disabled = (button.tool == Tool::Undo && !index) ||
-                                      (button.tool == Tool::Redo && index == history.size());
-                COLORREF fill = selected ? Accent : underCursor ? RGB(67, 83, 101) : RGB(42, 54, 71);
-                RECT label = button.rect;
-                PaintRect(dc, label, fill);
-                if (button.tool == Tool::Color) {
-                    RECT swatch{label.left + scale(7), label.top + scale(9),
-                                label.left + scale(17), label.bottom - scale(9)};
-                    PaintRect(dc, swatch, color);
-                    label.left += scale(12);
-                }
-                SetTextColor(dc, disabled ? RGB(142, 156, 170) : selected ? Panel : White);
-                DrawTextW(dc, button.text, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            }
-            std::wstring hint;
-            if (mode == Mode::Scroll)
-                hint = L"Выдели область без неподвижных панелей. Листай вниз небольшими шагами. F8 — готово, Esc — отмена.";
-            else if (choosing)
-                hint = L"Выдели область левой кнопкой. Esc — отмена.";
-            else if (mode == Mode::Inline)
-                hint = rightButton ? L"ЛКМ — рисовать   ·   ПКМ — выделить и снять   ·   Tab — скрыть панель"
-                                   : L"«Область» + ЛКМ — выделить и снять   ·   Tab — скрыть панель";
-            else
-                hint = L"Enter — готово   ·   Esc — отмена   ·   Tab — скрыть панель";
-            if (hasTools()) hint += L"   ·   Толщина " + std::to_wstring(size);
-            RECT caption{panel.left + scale(10), panel.bottom - scale(25),
-                         panel.right - scale(10), panel.bottom - scale(4)};
-            SetTextColor(dc, RGB(202, 217, 231));
-            DrawTextW(dc, hint.c_str(), -1, &caption,
-                      DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-            if (font) SelectObject(dc, previousFont);
-        }
+        paintSelection(dc, selecting ? area : crop);
+        paintMeasurement(dc, invalid);
+        paintToolbar(dc);
         EndPaint(hwnd, &ps);
     }
 
@@ -590,7 +753,8 @@ struct Editor {
         }
         default: tool = action; break;
         }
-        InvalidateRect(hwnd, nullptr, FALSE);
+        const bool redrawImage = action == Tool::Undo || action == Tool::Redo;
+        InvalidateRect(hwnd, redrawImage ? nullptr : &panel, FALSE);
     }
 
     POINT limit(POINT p, bool toSelection = false) const {
@@ -610,6 +774,7 @@ struct Editor {
         const bool chooseWithEditor = mode == Mode::Inline &&
             ((right && rightButton) || (!right && tool == Tool::Region));
         if ((!right && choosing) || chooseWithEditor) {
+            if (!IsRectEmpty(&crop)) InvalidateRect(hwnd, &crop, FALSE);
             selecting = true;
             selectingWithRight = right;
             anchor = limit(point);
@@ -639,10 +804,33 @@ struct Editor {
 
     void move(POINT point) {
         if (selecting) {
-            RECT before = area;
+            const RECT before = area;
             area = Normalized(anchor, limit(point));
-            RECT dirty = Unite(before, area);
-            InvalidateRect(hwnd, &dirty, FALSE);
+            if (!EqualRect(&before, &area)) {
+                const RECT span = Unite(before, area);
+                // The anchor is fixed. Only the moving edges and their old positions need repainting.
+                if (before.left != area.left || before.right != area.right) {
+                    RECT vertical = span;
+                    if (before.left == area.left)
+                        vertical.left = std::max(span.left, std::min(before.right, area.right) - 2);
+                    if (before.right == area.right)
+                        vertical.right = std::min(span.right, std::max(before.left, area.left) + 2);
+                    InvalidateRect(hwnd, &vertical, FALSE);
+                }
+                if (before.top != area.top || before.bottom != area.bottom) {
+                    RECT horizontal = span;
+                    if (before.top == area.top)
+                        horizontal.top = std::max(span.top, std::min(before.bottom, area.bottom) - 2);
+                    if (before.bottom == area.bottom)
+                        horizontal.bottom = std::min(span.bottom, std::max(before.top, area.top) + 2);
+                    InvalidateRect(hwnd, &horizontal, FALSE);
+                }
+                // Coalesce fast mouse input into one small label repaint per display frame.
+                if (!measurePending) {
+                    measurePending = SetTimer(hwnd, MeasureTimer, 24, nullptr) != 0;
+                    if (!measurePending) updateMeasurement();
+                }
+            }
         } else if (drawing) {
             point = limit(point, true);
             RECT before = Normalized(active.start, active.end);
@@ -659,15 +847,7 @@ struct Editor {
             const auto it = std::find_if(buttons.begin(), buttons.end(),
                                          [&point](const Button& button) { return PtInRect(&button.rect, point); });
             const int next = it == buttons.end() ? -1 : static_cast<int>(it - buttons.begin());
-            if (next != hover) {
-                if (hover >= 0) InvalidateRect(hwnd, &buttons[hover].rect, FALSE);
-                hover = next;
-                if (hover >= 0) {
-                    InvalidateRect(hwnd, &buttons[hover].rect, FALSE);
-                    TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
-                    TrackMouseEvent(&track);
-                }
-            }
+            setHover(next);
         }
     }
 
@@ -675,6 +855,7 @@ struct Editor {
         if (selecting && right == selectingWithRight) {
             move(point);
             selecting = false;
+            updateMeasurement();
             ReleaseCapture();
             const RECT chosen = area;
             area = {};
@@ -742,11 +923,11 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     switch (message) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: state->paint(); return 0;
-    case WM_MOUSELEAVE:
-        if (state->hover >= 0) InvalidateRect(hwnd, &state->buttons[state->hover].rect, FALSE);
-        state->hover = -1;
-        return 0;
+    case WM_MOUSELEAVE: state->setHover(-1); return 0;
     case WM_MOUSEMOVE: state->move(point); return 0;
+    case WM_TIMER:
+        if (wparam == MeasureTimer) { state->updateMeasurement(); return 0; }
+        break;
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
         state->down(point, message == WM_RBUTTONDOWN);
@@ -756,6 +937,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_CAPTURECHANGED:
         if (state->drawing || state->selecting) {
             state->drawing = state->selecting = false;
+            state->updateMeasurement();
             state->area = {};
             InvalidateRect(hwnd, nullptr, FALSE);
         }

@@ -277,6 +277,8 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
     HWND settingsWindow_ = nullptr;
+    HFONT settingsHeading_ = nullptr;
+    bool settingsHighContrast_ = false;
     HICON icon_ = nullptr;
     UINT taskbarCreated_ = 0;
     Settings settings_;
@@ -790,6 +792,34 @@ void App::menu() {
     }
 }
 
+void PaintSettingsBackground(HWND window, HDC dc) {
+    RECT canvas{};
+    GetClientRect(window, &canvas);
+    const HBRUSH stock = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, RGB(241, 245, 249));
+    FillRect(dc, &canvas, stock);
+
+    HGDIOBJ oldBrush = SelectObject(dc, stock);
+    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, GetSysColor(COLOR_WINDOW));
+    SetDCPenColor(dc, RGB(215, 224, 231));
+    const RECT cards[] = {{10, 10, 166, 138}, {10, 145, 166, 225}, {176, 10, 396, 225}};
+    RECT radius{0, 0, 8, 6};
+    MapDialogRect(window, &radius);
+    for (auto card : cards) {
+        MapDialogRect(window, &card);
+        RoundRect(dc, card.left, card.top, card.right, card.bottom, radius.right, radius.bottom);
+    }
+    SetDCBrushColor(dc, RGB(40, 147, 130));
+    const RECT accents[] = {{20, 21, 22, 30}, {20, 156, 22, 165}, {186, 21, 188, 30}};
+    for (auto accent : accents) {
+        MapDialogRect(window, &accent);
+        FillRect(dc, &accent, stock);
+    }
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+}
+
 void App::showSettings() {
     if (scroll_) return;
     if (settingsWindow_) {
@@ -810,6 +840,20 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         auto* app = reinterpret_cast<App*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
         SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app->icon_));
+        HIGHCONTRASTW contrast{};
+        contrast.cbSize = sizeof(contrast);
+        app->settingsHighContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                                     (contrast.dwFlags & HCF_HIGHCONTRASTON);
+        LOGFONTW heading{};
+        const HFONT font = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0));
+        if (font && GetObjectW(font, sizeof(heading), &heading)) {
+            heading.lfWeight = FW_SEMIBOLD;
+            app->settingsHeading_ = CreateFontIndirectW(&heading);
+            if (app->settingsHeading_) {
+                for (int id : {IDC_SECTION_OUTPUT, IDC_SECTION_BEHAVIOR, IDC_SECTION_KEYS})
+                    SendDlgItemMessageW(window, id, WM_SETFONT, reinterpret_cast<WPARAM>(app->settingsHeading_), FALSE);
+            }
+        }
         const auto& settings = app->settings_;
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
@@ -827,6 +871,21 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, DWLP_USER));
     if (!app) return FALSE;
     switch (message) {
+    case WM_ERASEBKGND:
+        if (app->settingsHighContrast_) return FALSE;
+        PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam));
+        return TRUE;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+        if (app->settingsHighContrast_) return FALSE;
+        const int control = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
+        if (message == WM_CTLCOLORBTN && control != IDC_COPY && control != IDC_SAVE &&
+            control != IDC_RIGHT && control != IDC_NOTIFY && control != IDC_STARTUP) return FALSE;
+        const HDC dc = reinterpret_cast<HDC>(wparam);
+        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
+        SetTextColor(dc, control == IDC_KEY_HINT ? RGB(68, 84, 101) : GetSysColor(COLOR_WINDOWTEXT));
+        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+    }
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
         case IDC_RESET_KEYS:
@@ -861,7 +920,11 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         }
         break;
     case WM_CLOSE: DestroyWindow(window); return TRUE;
-    case WM_NCDESTROY: app->settingsWindow_ = nullptr; break;
+    case WM_NCDESTROY:
+        if (app->settingsHeading_) DeleteObject(app->settingsHeading_);
+        app->settingsHeading_ = nullptr;
+        app->settingsWindow_ = nullptr;
+        break;
     default: break;
     }
     return FALSE;

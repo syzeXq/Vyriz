@@ -15,44 +15,46 @@ BEGIN
     PUSHBUTTON "Отмена", IDCANCEL, 165, 79, 56, 15
 END
 
-IDD_SETTINGS DIALOGEX 0, 0, 340, 257
+IDD_SETTINGS DIALOGEX 0, 0, 406, 256
 STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Настройки · Кадр"
 FONT 9, "Segoe UI"
 BEGIN
-    GROUPBOX "После снимка", -1, 9, 7, 322, 58
-    AUTOCHECKBOX "Копировать в буфер", IDC_COPY, 19, 21, 128, 12
-    AUTOCHECKBOX "Сохранять PNG", IDC_SAVE, 169, 21, 132, 12
-    LTEXT "Папка", -1, 19, 44, 36, 10
-    EDITTEXT IDC_FOLDER, 58, 41, 209, 15, ES_AUTOHSCROLL | WS_TABSTOP
-    PUSHBUTTON "Обзор…", IDC_BROWSE, 273, 41, 49, 15
+    LTEXT "После снимка", IDC_SECTION_OUTPUT, 24, 20, 120, 13
+    AUTOCHECKBOX "Копировать в буфер", IDC_COPY, 20, 41, 134, 12
+    AUTOCHECKBOX "Сохранять PNG", IDC_SAVE, 20, 57, 134, 12
+    LTEXT "Папка для PNG", -1, 20, 78, 135, 10
+    EDITTEXT IDC_FOLDER, 20, 92, 135, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON "Выбрать папку…", IDC_BROWSE, 20, 112, 135, 16
 
-    GROUPBOX "Горячие клавиши", -1, 9, 70, 322, 129
-    LTEXT "Область с рисованием", -1, 19, 85, 131, 11
-    EDITTEXT IDC_INLINE, 151, 82, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Область сразу", -1, 19, 101, 131, 11
-    EDITTEXT IDC_QUICK, 151, 98, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Область, затем редактор", -1, 19, 117, 131, 11
-    EDITTEXT IDC_EDITOR, 151, 114, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Активное окно", -1, 19, 133, 131, 11
-    EDITTEXT IDC_WINDOW, 151, 130, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Весь рабочий стол", -1, 19, 149, 131, 11
-    EDITTEXT IDC_SCREEN, 151, 146, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Снимок с прокруткой", -1, 19, 165, 131, 11
-    EDITTEXT IDC_SCROLL, 151, 162, 171, 14, ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT "Через запятую — несколько. Пустое поле отключает.", -1, 19, 183, 240, 10
-    PUSHBUTTON "Сбросить", IDC_RESET_KEYS, 270, 179, 52, 15
+    LTEXT "Поведение", IDC_SECTION_BEHAVIOR, 24, 155, 125, 13
+    AUTOCHECKBOX "Выделять область ПКМ", IDC_RIGHT, 20, 176, 135, 12
+    AUTOCHECKBOX "Показывать уведомления", IDC_NOTIFY, 20, 193, 135, 12
+    AUTOCHECKBOX "Запускать вместе с Windows", IDC_STARTUP, 20, 210, 135, 12
 
-    AUTOCHECKBOX "Выделять область ПКМ в редакторе", IDC_RIGHT, 12, 205, 181, 12
-    AUTOCHECKBOX "Показывать уведомления", IDC_NOTIFY, 198, 205, 128, 12
-    AUTOCHECKBOX "Запускать вместе с Windows", IDC_STARTUP, 12, 222, 154, 12
-    DEFPUSHBUTTON "Сохранить", IDOK, 212, 234, 55, 15
-    PUSHBUTTON "Отмена", IDCANCEL, 273, 234, 55, 15
+    LTEXT "Горячие клавиши", IDC_SECTION_KEYS, 190, 20, 191, 13
+    LTEXT "Область с рисованием", -1, 186, 43, 110, 11
+    EDITTEXT IDC_INLINE, 299, 40, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Область сразу", -1, 186, 64, 110, 11
+    EDITTEXT IDC_QUICK, 299, 61, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Область, затем редактор", -1, 186, 85, 110, 11
+    EDITTEXT IDC_EDITOR, 299, 82, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Активное окно", -1, 186, 106, 110, 11
+    EDITTEXT IDC_WINDOW, 299, 103, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Весь рабочий стол", -1, 186, 127, 110, 11
+    EDITTEXT IDC_SCREEN, 299, 124, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Снимок с прокруткой", -1, 186, 148, 110, 11
+    EDITTEXT IDC_SCROLL, 299, 145, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT "Разделяй сочетания запятыми.\nПустое поле отключает горячую клавишу.", IDC_KEY_HINT, 186, 172, 199, 23
+    PUSHBUTTON "Сбросить клавиши", IDC_RESET_KEYS, 289, 202, 96, 16
+
+    DEFPUSHBUTTON "Сохранить", IDOK, 251, 231, 72, 18
+    PUSHBUTTON "Отмена", IDCANCEL, 327, 231, 68, 18
 END
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -63,8 +65,8 @@ BEGIN
             VALUE "FileDescription", "Кадр — скриншоты\0"
             VALUE "InternalName", "Kadr\0"
             VALUE "ProductName", "Кадр\0"
-            VALUE "ProductVersion", "0.1.0\0"
-            VALUE "FileVersion", "0.1.0\0"
+            VALUE "ProductVersion", "0.2.0\0"
+            VALUE "FileVersion", "0.2.0\0"
         END
     END
     BLOCK "VarFileInfo"
