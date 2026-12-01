@@ -1,0 +1,279 @@
+#include "recording.h"
+#include "i18n.h"
+#include <algorithm>
+#include <cwchar>
+#include <memory>
+#include <objbase.h>
+#include <dshow.h>
+#include <shlwapi.h>
+
+namespace {
+std::wstring Quote(const std::wstring& text) {
+    std::wstring quoted=L"\"";
+    unsigned slashes=0;
+    for(wchar_t ch:text) {
+        if(ch==L'\\') { ++slashes; continue; }
+        quoted.append(ch==L'"' ? slashes*2+1 : slashes,L'\\');
+        quoted+=ch;
+        slashes=0;
+    }
+    quoted.append(slashes*2,L'\\');
+    return quoted+L"\"";
+}
+}
+namespace {
+template<class T> struct ComRelease {
+    void operator()(T* pointer) const { if (pointer) pointer->Release(); }
+};
+std::vector<std::wstring> AudioDevices() {
+    std::vector<std::wstring> devices;
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return devices;
+    {
+        ICreateDevEnum* raw = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_ICreateDevEnum, reinterpret_cast<void**>(&raw)))) {
+            std::unique_ptr<ICreateDevEnum, ComRelease<ICreateDevEnum>> enumerator(raw);
+            IEnumMoniker* list = nullptr;
+            if (enumerator->CreateClassEnumerator(CLSID_AudioInputDeviceCategory, &list, 0) == S_OK) {
+                std::unique_ptr<IEnumMoniker, ComRelease<IEnumMoniker>> items(list);
+                IMoniker* entry = nullptr;
+                while (items->Next(1, &entry, nullptr) == S_OK) {
+                    std::unique_ptr<IMoniker, ComRelease<IMoniker>> device(entry);
+                    IPropertyBag* properties = nullptr;
+                    if (FAILED(device->BindToStorage(nullptr, nullptr, IID_IPropertyBag,
+                                                     reinterpret_cast<void**>(&properties)))) continue;
+                    VARIANT name{};
+                    if (SUCCEEDED(properties->Read(L"FriendlyName", &name, nullptr)) && name.vt == VT_BSTR && name.bstrVal) {
+                        std::wstring value(name.bstrVal);
+                        // DirectShow's input syntax uses colons as delimiters.
+                        std::replace(value.begin(), value.end(), L':', L'_');
+                        if (value.find_first_of(L"\r\n") == value.npos) devices.push_back(std::move(value));
+                    }
+                    VariantClear(&name);
+                    properties->Release();
+                }
+            }
+        }
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    return devices;
+}
+}
+
+bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings) {
+    const auto devices = AudioDevices();
+    std::vector<std::wstring> audio{L"Off"};
+    audio.insert(audio.end(), devices.begin(), devices.end());
+    const auto savedDevice = std::find(devices.begin(), devices.end(), settings.audio);
+    const auto deviceIndex = savedDevice == devices.end() ? 0 : 1 + (savedDevice - devices.begin());
+    std::vector<InputField> fields{
+        {L"Encoder", std::to_wstring(settings.codec),
+         {L"MPEG-4 · MP4", L"Motion JPEG · MOV", L"H.264 software · MP4", L"H.264 hardware · MP4"}},
+        {L"Maximum width (0 = original)", std::to_wstring(settings.width), {}},
+        {L"Maximum height (0 = original)", std::to_wstring(settings.height), {}},
+        {L"Frames per second (1–60)", std::to_wstring(settings.fps), {}},
+        {L"Video bitrate (kb/s)", std::to_wstring(settings.bitrate), {}},
+        {L"MJPEG quality (2 best, 31 smallest)", std::to_wstring(settings.quality), {}},
+        {L"Encoder threads (1–4)", std::to_wstring(settings.threads), {}},
+        {L"Time limit in seconds (0 = off)", std::to_wstring(settings.limitSeconds), {}},
+        {L"Include pointer", settings.cursor ? L"1" : L"0", {L"Off", L"On"}},
+        {L"Audio input", std::to_wstring(deviceIndex), audio},
+        {L"Video folder (blank = screenshots)", settings.folder, {}}
+    };
+    while (EditFields(owner, appearance, L"Recording settings", fields)) {
+        VideoSettings value = settings;
+        value.codec = FieldNumber(fields[0].value, 0, 3, 0);
+        value.width = FieldNumber(fields[1].value, 0, 8192, -1);
+        value.height = FieldNumber(fields[2].value, 0, 8192, -1);
+        value.fps = FieldNumber(fields[3].value, 1, 60, -1);
+        value.bitrate = FieldNumber(fields[4].value, 64, 100000, -1);
+        value.quality = FieldNumber(fields[5].value, 2, 31, -1);
+        value.threads = FieldNumber(fields[6].value, 1, 4, -1);
+        value.limitSeconds = FieldNumber(fields[7].value, 0, 86400, -1);
+        value.cursor = fields[8].value == L"1";
+        const int selection = FieldNumber(fields[9].value, 0, static_cast<int>(devices.size()), 0);
+        value.audio = selection ? devices[selection - 1] : L"";
+        value.folder = fields[10].value;
+        if (value.width < 0 || value.width == 1 || value.height < 0 || value.height == 1 ||
+            value.fps < 0 || value.bitrate < 0 || value.quality < 0 || value.threads < 0 ||
+            value.limitSeconds < 0 || (!value.folder.empty() && PathIsRelativeW(value.folder.c_str()))) {
+            MessageBoxW(owner, Tr(L"Use a full folder path and dimensions of 0 or 2–8192. Check the numeric ranges."),
+                        L"Kadr", MB_OK | MB_ICONWARNING);
+            continue;
+        }
+        settings = std::move(value);
+        return true;
+    }
+    return false;
+}
+
+bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& settings) {
+    std::vector<InputField> fields{
+        {L"Recording source", std::to_wstring(settings.source),
+         {L"Region", L"Monitor under pointer", L"Entire desktop"}},
+        {L"Recording profile", L"0",
+         {L"Use saved settings", L"Low load · 480p, 10 FPS", L"Standard · 720p, 24 FPS",
+          L"Customize this recording…"}}
+    };
+    if (!EditFields(owner, appearance, L"Start screen recording", fields)) return false;
+    VideoSettings selected = settings;
+    selected.source = FieldNumber(fields[0].value, 0, 2, 0);
+    const int preset = FieldNumber(fields[1].value, 0, 3, 0);
+    if (preset == 3 && !ChooseVideo(owner, appearance, selected)) return false;
+    if (preset == 1 || preset == 2) {
+        selected.codec = 0;
+        selected.width = preset == 1 ? 854 : 1280;
+        selected.height = preset == 1 ? 480 : 720;
+        selected.fps = preset == 1 ? 10 : 24;
+        selected.bitrate = preset == 1 ? 1600 : 3500;
+        selected.threads = preset == 1 ? 1 : 2;
+    }
+    settings = std::move(selected);
+    return true;
+}
+bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& folder,std::wstring& error) {
+    if(active()) return false;
+    error=Tr(L"Could not start recording.");
+    wchar_t module[MAX_PATH]{};
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!moduleLength || moduleLength >= MAX_PATH) return false;
+    const std::wstring location(module, moduleLength);
+    const std::wstring encoder = JoinPath(location.substr(0, location.find_last_of(L"\\/")),
+                                          sizeof(void*) == 8 ? L"recorder-x64.exe" : L"recorder-x86.exe");
+    if(GetFileAttributesW(encoder.c_str())==INVALID_FILE_ATTRIBUTES) {
+        error=Tr(L"Extract the recorder executable beside Kadr.");
+        return false;
+    }
+    RECT desktop=DesktopBounds(),clipped{};
+    if(!IntersectRect(&clipped,&desktop,&region) || !EqualRect(&clipped,&region) ||
+       Width(region)<2 || Height(region)<2 || !EnsureFolder(folder)) return false;
+    if (std::uint64_t(Width(region)) * Height(region) > 16ull * 1024 * 1024) {
+        error = Tr(L"Select a smaller recording area.");
+        return false;
+    }
+    const int captureWidth = Width(region), captureHeight = Height(region);
+    const int maxWidth = s.width ? std::min(captureWidth, s.width) : captureWidth;
+    const int maxHeight = s.height ? std::min(captureHeight, s.height) : captureHeight;
+    const bool widthLimited = std::int64_t(maxWidth) * captureHeight <= std::int64_t(maxHeight) * captureWidth;
+    const int w = std::max(2, (widthLimited ? maxWidth : MulDiv(captureWidth, maxHeight, captureHeight)) & ~1);
+    const int h = std::max(2, (widthLimited ? MulDiv(captureHeight, maxWidth, captureWidth) : maxHeight) & ~1);
+    if (w > 8192 || h > 8192) return false;
+    GUID guid{};
+    if(FAILED(CoCreateGuid(&guid))) return false;
+    wchar_t id[40]{};
+    StringFromGUID2(guid,id,40);
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    wchar_t prefix[80]{};
+    swprintf(prefix,80,L"Kadr_%04u-%02u-%02u_%02u-%02u-%02u_",time.wYear,time.wMonth,time.wDay,
+             time.wHour,time.wMinute,time.wSecond);
+    const auto stem=JoinPath(folder,std::wstring(prefix)+std::wstring(id+1,8));
+    destination_=stem+(s.codec==1?L".mov":L".mp4");
+    temporary_=stem+L".recording";
+    log_=stem+L".log";
+    const auto n=[](int i){return std::to_wstring(i);};
+    std::vector<std::wstring> args{encoder,L"-hide_banner",L"-loglevel",L"error",L"-n",L"-stdin",
+        L"-filter_threads",L"1",L"-thread_queue_size",L"2",L"-f",L"gdigrab",L"-draw_mouse",s.cursor?L"1":L"0",
+        L"-framerate",n(s.fps),L"-offset_x",n(region.left),L"-offset_y",n(region.top),L"-video_size",
+        n(Width(region))+L"x"+n(Height(region)),L"-i",L"desktop"};
+    if(!s.audio.empty()) args.insert(args.end(),{L"-f",L"dshow",L"-rtbufsize",L"8M",L"-thread_queue_size",L"4",L"-i",L"audio="+s.audio,
+        L"-map",L"0:v:0",L"-map",L"1:a:0",L"-c:a",L"aac",L"-b:a",L"96k"});
+    else args.push_back(L"-an");
+    args.insert(args.end(),{L"-vf",L"scale="+n(w)+L":"+n(h)+L":flags=fast_bilinear",
+        L"-threads",n(s.threads),L"-c:v",s.codec==0?L"mpeg4":s.codec==1?L"mjpeg":L"h264_mf",
+        L"-pix_fmt",s.codec==1?L"yuvj420p":s.codec>=2?L"nv12":L"yuv420p",L"-fps_mode",L"vfr"});
+    if(s.codec==1) args.insert(args.end(),{L"-q:v",n(s.quality)});
+    else args.insert(args.end(),{L"-b:v",n(s.bitrate)+L"k"});
+    if(s.codec==3) args.insert(args.end(),{L"-hw_encoding",L"1"});
+    if(s.limitSeconds) args.insert(args.end(),{L"-t",n(s.limitSeconds)});
+    args.insert(args.end(),{L"-g",n(s.fps*2),L"-movflags",L"+frag_keyframe+empty_moov+default_base_moof",
+        L"-f",s.codec==1?L"mov":L"mp4",temporary_});
+    std::wstring command;
+    for(const auto& arg:args) { if(!command.empty()) command+=L' '; command+=Quote(arg); }
+    SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+    HANDLE read=nullptr;
+    if(!CreatePipe(&read,&input_,&sa,0)) return false;
+    SetHandleInformation(input_,HANDLE_FLAG_INHERIT,0);
+    HANDLE log=CreateFileW(log_.c_str(),GENERIC_WRITE,FILE_SHARE_READ,&sa,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    STARTUPINFOW si{};
+    si.cb=sizeof(si);
+    si.dwFlags=STARTF_USESTDHANDLES;
+    si.hStdInput=read;
+    si.hStdOutput=si.hStdError=log;
+    PROCESS_INFORMATION pi{};
+    job_=CreateJobObjectW(nullptr,nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    const bool ready=job_ && SetInformationJobObject(job_,JobObjectExtendedLimitInformation,&limits,sizeof(limits));
+    const bool created=ready && log!=INVALID_HANDLE_VALUE && CreateProcessW(encoder.c_str(),command.data(),
+        nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED|BELOW_NORMAL_PRIORITY_CLASS,nullptr,nullptr,&si,&pi);
+    if(log!=INVALID_HANDLE_VALUE) CloseHandle(log);
+    CloseHandle(read);
+    if(created) {
+        if(AssignProcessToJobObject(job_,pi.hProcess) && ResumeThread(pi.hThread)!=DWORD(-1)) process_=pi.hProcess;
+        else { TerminateProcess(pi.hProcess,1); CloseHandle(pi.hProcess); }
+        CloseHandle(pi.hThread);
+    }
+    if (process_) {
+        startedAt_ = GetTickCount64();
+        stoppedAt_ = 0;
+        return true;
+    }
+    CloseHandle(input_); input_=nullptr;
+    if(job_) CloseHandle(job_);
+    job_=nullptr;
+    DeleteFileW(log_.c_str());
+    return false;
+}
+bool Recorder::finished() const { return active() && WaitForSingleObject(process_,0)==WAIT_OBJECT_0; }
+void Recorder::requestStop() {
+    if (!input_) return;
+    stoppedAt_ = std::max<ULONGLONG>(1, GetTickCount64());
+    DWORD written=0;
+    WriteFile(input_,"q\n",2,&written,nullptr);
+    CloseHandle(input_);
+    input_=nullptr;
+}
+RecordingResult Recorder::complete(bool shuttingDown) {
+    if (!active()) return {};
+    if (shuttingDown) {
+        requestStop();
+        WaitForSingleObject(process_, 8000);
+    }
+    if (stoppedAt_ && GetTickCount64() - stoppedAt_ >= 8000 && !finished()) {
+        TerminateJobObject(job_, 1);
+        if (shuttingDown) WaitForSingleObject(process_, 1000);
+    }
+    if (!finished()) return {};
+
+    DWORD status = 1;
+    GetExitCodeProcess(process_, &status);
+    if (input_) CloseHandle(input_);
+    CloseHandle(process_);
+    CloseHandle(job_);
+    input_ = process_ = job_ = nullptr;
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    const bool hasData = GetFileAttributesExW(temporary_.c_str(), GetFileExInfoStandard, &data) &&
+                         (data.nFileSizeHigh || data.nFileSizeLow > 256);
+    if (!status && hasData && MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(log_.c_str());
+        return {destination_, {}, true};
+    }
+
+    std::wstring partial;
+    if (hasData) {
+        const auto recovered = destination_.substr(0, destination_.find_last_of(L'.')) +
+                               L".partial" + destination_.substr(destination_.find_last_of(L'.'));
+        partial = MoveFileExW(temporary_.c_str(), recovered.c_str(), MOVEFILE_WRITE_THROUGH)
+            ? recovered : temporary_;
+    } else DeleteFileW(temporary_.c_str());
+    return {partial, log_, false};
+}
+
+Recorder::~Recorder() {
+    complete(true);
+    if (input_) CloseHandle(input_);
+    if (job_) CloseHandle(job_);
+    if (process_) CloseHandle(process_);
+}

@@ -1,0 +1,32 @@
+#pragma once
+#include "form.h"
+#include "image.h"
+
+struct VideoSettings {
+    int codec = 0, width = 854, height = 480, fps = 10, bitrate = 1600;
+    int threads = 1, limitSeconds = 0, quality = 7, source = 0;
+    bool cursor = true;
+    std::wstring folder;
+    std::wstring audio;
+};
+bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings);
+bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& settings);
+struct RecordingResult {
+    std::wstring file, details;
+    bool saved = false;
+};
+class Recorder {
+public:
+    bool start(RECT region,const VideoSettings& settings,const std::wstring& folder,std::wstring& error);
+    bool active() const { return process_!=nullptr; }
+    bool finished() const;
+    void requestStop();
+    RecordingResult complete(bool shuttingDown = false);
+    bool stopping() const { return stoppedAt_ != 0; }
+    ULONGLONG elapsed() const { return active() ? (GetTickCount64() - startedAt_) / 1000 : 0; }
+    ~Recorder();
+private:
+    HANDLE process_ = nullptr, input_ = nullptr, job_ = nullptr;
+    ULONGLONG startedAt_ = 0, stoppedAt_ = 0;
+    std::wstring temporary_, destination_, log_;
+};

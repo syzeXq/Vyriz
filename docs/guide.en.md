@@ -1,4 +1,4 @@
-# Kadr 4.0 user guide
+# Kadr 4.0.1 user guide
 
 ## Install and set up
 
@@ -90,3 +90,22 @@ In Windows 10, use **Settings → Time & Language → Language → Add a preferr
 Settings live at `%LOCALAPPDATA%\Kadr\settings.ini`. The tray’s **Maintenance** menu exports and imports them as a local INI file. That file records paths, so update folder or custom font paths after moving it to another computer. Choose **Save local diagnostic report** to save the version, architecture, display sizes, capture mode, output format and save status as a text file. Review or share it manually if needed.
 
 If settings or an image format fail, verify the save folder is writable and check free disk space. If a display change interrupts capture, press the shortcut again. If OCR cannot start, check the Windows OCR language features and whether local policy allows Windows PowerShell.
+
+## Screen recording
+
+Press **Ctrl + Alt + R** or choose **Record screen** from the tray. Pick a region, the monitor under the pointer at confirmation, or the whole desktop. For a region, left-drag and release. The icon tooltip shows the elapsed time. Press the shortcut again or select **Stop recording** to finalize the file. Use **Show last video in Explorer** to find it.
+
+**Recording settings** in the tray saves defaults. The start dialog also offers a one-time override. Set a maximum width and height, using **0** on an axis to remove that limit. Kadr fits the capture within the requested dimensions, preserves its proportions, and rounds to even dimensions. The FPS range is 1–60. Set a duration limit, include the pointer and choose a destination folder. By default, videos go to the screenshots folder. **Advanced → Recording hotkey** changes the start and stop shortcut.
+
+- **Low load** starts with MPEG-4 in MP4, up to 854 × 480, 10 FPS, 1,600 kb/s and one encoder thread. For an older CPU, a tightly selected region also reduces the work required to read the desktop.
+- **Standard** uses up to 1280 × 720 and 24 FPS. MPEG-4 and H.264 use the bitrate field. Motion JPEG uses its quality field, where 2 is highest and 31 is smallest.
+- **Motion JPEG (MOV)** compresses each frame separately. Files can be large. **H.264 software** and **H.264 hardware** use Windows Media Foundation. Hardware encoding requires a compatible driver and encoder. The MPEG-4 and Motion JPEG options work without a dedicated graphics card.
+- **Audio input** lists DirectShow capture devices. Pick a microphone or Stereo Mix if your Windows audio driver exposes it. Choose **Off** for silent recording. One audio input is recorded at a time.
+
+The ZIP includes the recorder for each architecture. Keep the matching recorder executable next to Kadr. If the display configuration changes, Kadr stops recording and finalizes the video. When the encoder reports a failure, Kadr shows the log path and keeps a partial file when it has captured data.
+
+### Capture status and editing during a display change
+
+**Capture status** in the tray reports clipboard and file results separately. It shows the latest saved screenshot and any files still in the queue. If a file cannot be saved, **Retry last save** keeps one failed screenshot in memory and lets you choose a new folder. **Show last screenshot in Explorer** selects the newest file saved in the current session.
+
+During a display change, an editor with annotations or an already selected editing region moves into a normal window. The original canvas, layers and history remain available. Use the scrollbars to reach edges outside the window. An unfinished capture selection can be restarted on the new display layout.

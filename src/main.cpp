@@ -1,6 +1,7 @@
 #include "i18n.h"
 #include "options.h"
 #include "ocr.h"
+#include "recording.h"
 #include "editor.h"
 #include "resource.h"
 #include "stitch.h"
@@ -34,6 +35,7 @@ constexpr UINT ScrollTimer = 1;
 constexpr UINT TrayClickTimer = 2;
 constexpr UINT ClipboardTimer = 3;
 constexpr UINT DelayTimer = 4;
+constexpr UINT RecordingTimer = 5;
 constexpr int FinishScrollKey = 70;
 constexpr int CancelScrollKey = 71;
 constexpr int UndoScrollKey = 72;
@@ -42,7 +44,7 @@ constexpr int FirstHotkey = 100;
 constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -60,6 +62,7 @@ constexpr ActionInfo Actions[]{
     {L"Window under pointer", L"PickWindow", L"", IDC_PICK_WINDOW},
     {L"Monitor under pointer", L"Monitor", L"", IDC_MONITOR},
     {L"Repeat last region", L"Repeat", L"", IDC_REPEAT},
+    {L"Record screen…", L"Record", L"Ctrl+Alt+R", IDC_RECORD_HOTKEY},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -74,6 +77,7 @@ struct Settings {
     ExportOptions output;
     int importMegapixels = DefaultImportMegapixels;
     Appearance appearance;
+    VideoSettings video;
     AdvancedOptions advanced;
     std::array<std::wstring, std::size(Actions)> keys;
 };
@@ -81,6 +85,8 @@ struct Binding {
     UINT mods = 0, key = 0;
     int id = 0, profile = 0;
 };
+
+enum class ClipboardState { Idle, Pending, Copied, Failed };
 
 struct SaveJob {
     Image image;
@@ -341,7 +347,15 @@ private:
     std::vector<Binding> bindings_;
     std::optional<ScrollSession> scroll_;
     std::deque<std::unique_ptr<SaveJob>> pending_;
-    std::unique_ptr<SaveJob> saving_;
+    std::unique_ptr<SaveJob> saving_, failedSave_;
+    std::wstring lastSaved_;
+    bool saveFailed_ = false;
+    ClipboardState clipboardState_ = ClipboardState::Idle;
+    Recorder recorder_;
+    VideoSettings recordingOptions_;
+    std::wstring lastVideo_;
+    bool choosingRecording_ = false;
+    ULONGLONG lastRecordingSecond_ = 0;
     HANDLE worker_ = nullptr;
     UINT_PTR nextSequence_ = 0;
     std::shared_ptr<Image> clipboard_;
@@ -379,6 +393,13 @@ private:
     void enqueue(std::unique_ptr<SaveJob> job);
     void startSave();
     void completeSave(bool notify);
+    void saveOutcome(std::unique_ptr<SaveJob> result, bool notify);
+    void showOutputStatus();
+    void retrySave();
+    void beginRecording(RECT area);
+    void checkRecording();
+    void stopRecording();
+    void configureRecording();
     void tryClipboard();
     void readSettings();
     Settings loadSettings(const std::wstring& path) const;
@@ -481,6 +502,21 @@ Settings App::loadSettings(const std::wstring& path) const {
         profile.output.jpegQuality = ReadNumber(setting((key + L"Quality").c_str(), L""),
             profile.output.jpegQuality, 1, 100);
     }
+    candidate.video.codec = ReadNumber(setting(L"VideoEncoder", L""), 0, 0, 3);
+    candidate.video.width = ReadNumber(setting(L"VideoWidth", L""), 854, 0, 8192);
+    candidate.video.height = ReadNumber(setting(L"VideoHeight", L""), 480, 0, 8192);
+    candidate.video.fps = ReadNumber(setting(L"VideoFPS", L""), 10, 1, 60);
+    candidate.video.bitrate = ReadNumber(setting(L"VideoBitrate", L""), 1600, 64, 100000);
+    candidate.video.threads = ReadNumber(setting(L"VideoThreads", L""), 1, 1, 4);
+    candidate.video.limitSeconds = ReadNumber(setting(L"VideoSeconds", L""), 0, 0, 86400);
+    candidate.video.quality = ReadNumber(setting(L"VideoQuality", L""), 7, 2, 31);
+    candidate.video.cursor = ReadNumber(setting(L"VideoCursor", L""), 1, 0, 1);
+    candidate.video.source = ReadNumber(setting(L"VideoSource", L""), 0, 0, 2);
+
+    candidate.video.audio = setting(L"VideoAudio", L"");
+    candidate.video.folder = setting(L"VideoFolder", L"");
+    if (candidate.video.width == 1) candidate.video.width = 854;
+    if (candidate.video.height == 1) candidate.video.height = 480;
     return candidate;
 }
 
@@ -494,6 +530,19 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
         data += value;
         data += L"\r\n";
     };
+    add(L"VideoEncoder", std::to_wstring(settings.video.codec));
+    add(L"VideoWidth", std::to_wstring(settings.video.width));
+    add(L"VideoHeight", std::to_wstring(settings.video.height));
+    add(L"VideoFPS", std::to_wstring(settings.video.fps));
+    add(L"VideoBitrate", std::to_wstring(settings.video.bitrate));
+    add(L"VideoThreads", std::to_wstring(settings.video.threads));
+    add(L"VideoSeconds", std::to_wstring(settings.video.limitSeconds));
+    add(L"VideoQuality", std::to_wstring(settings.video.quality));
+    add(L"VideoCursor", std::to_wstring(settings.video.cursor));
+    add(L"VideoSource", std::to_wstring(settings.video.source));
+
+    add(L"VideoAudio", settings.video.audio);
+    add(L"VideoFolder", settings.video.folder);
     add(L"Onboarded", L"1");
     add(L"Language", std::to_wstring(static_cast<int>(settings.language)));
     add(L"Copy", settings.copy ? L"1" : L"0");
@@ -643,7 +692,12 @@ void App::updateTray() {
     icon.hWnd = hwnd_;
     icon.uID = TrayId;
     icon.uFlags = NIF_TIP;
-    if (scroll_)
+    if (recorder_.active()) {
+        const auto seconds = recorder_.elapsed();
+        swprintf(icon.szTip, std::size(icon.szTip), L"Kadr · %ls · %02u:%02u",
+                 Tr(recorder_.stopping() ? L"Finishing video" : L"Recording"),
+                 unsigned(seconds / 60), unsigned(seconds % 60));
+    } else if (scroll_)
         swprintf(icon.szTip, std::size(icon.szTip), L"%ls · %zu / %d px · %ls",
                  Tr(L"Scrolling capture"), scroll_->strips.size(), scroll_->height,
                  scroll_->paused ? Tr(L"F6 resume") : Tr(L"F7 undo · F8 finish"));
@@ -718,11 +772,16 @@ void App::EditorComplete(EditorResult result, Image image, RECT area) {
         active->output(std::move(image), result);
     }
     if (result == EditorResult::Scroll) active->beginScroll(area);
+    if (result == EditorResult::Record) active->beginRecording(area);
     if (result == EditorResult::Failed) active->report(Tr(L"Could not capture the screen."), true);
 }
 
 void App::start(Action action, HWND foreground, int profile, bool delayed) {
-    if (exiting_) return;
+    if (exiting_ || choosingRecording_) return;
+    if (recorder_.active()) {
+        if (action == Action::Record) stopRecording();
+        return;
+    }
     if (scroll_) {
         if (action == Action::Scroll) endScroll(true);
         return;
@@ -730,7 +789,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (settingsWindow_) { SetForegroundWindow(settingsWindow_); return; }
     if (IsEditorOpen()) { FocusEditor(); return; }
     if (!foreground) foreground = GetForegroundWindow();
-    if (settings_.advanced.delay && !delayed) {
+    if (settings_.advanced.delay && !delayed && action != Action::Record) {
         delayed_ = Delayed{action, foreground, profile};
         if (!SetTimer(hwnd_, DelayTimer, settings_.advanced.delay * 1000, nullptr)) {
             delayed_.reset();
@@ -754,6 +813,27 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     };
     const bool cursor = settings_.advanced.cursor;
     switch (action) {
+    case Action::Record: {
+        choosingRecording_ = true;
+        recordingOptions_ = settings_.video;
+        const bool confirmed = PickVideoSource(hwnd_, settings_.appearance, recordingOptions_);
+        choosingRecording_ = false;
+        if (!confirmed || exiting_) return;
+        if (recordingOptions_.source == 0) {
+            open(Mode::Recording);
+        } else {
+            RECT area = DesktopBounds();
+            if (recordingOptions_.source == 1) {
+                POINT mouse{};
+                GetCursorPos(&mouse);
+                MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
+                if (GetMonitorInfoW(MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST), &monitor))
+                    area = monitor.rcMonitor;
+            }
+            beginRecording(area);
+        }
+        break;
+    }
     case Action::Inline: open(Mode::Inline, settings_.right); break;
     case Action::Quick: open(Mode::Quick); break;
     case Action::After: open(Mode::After); break;
@@ -852,6 +932,7 @@ void App::output(Image image, EditorResult result) {
     auto shared = copy ? std::make_shared<Image>(std::move(image)) : nullptr;
     if (shared) {
         clipboard_ = shared;
+        clipboardState_ = ClipboardState::Pending;
         clipboardRetries_ = 8;
         tryClipboard();
     }
@@ -865,8 +946,6 @@ void App::output(Image image, EditorResult result) {
         job->options = outputOptions;
         job->notify = hwnd_;
         enqueue(std::move(job));
-    } else if (copy && settings_.notify && !clipboard_) {
-        report(Tr(L"Screenshot copied to the clipboard."));
     }
 }
 
@@ -875,11 +954,14 @@ void App::tryClipboard() {
     if (CopyImage(hwnd_, *clipboard_)) {
         clipboard_.reset();
         KillTimer(hwnd_, ClipboardTimer);
+        clipboardState_ = ClipboardState::Copied;
+        if (settings_.notify) report(Tr(L"Screenshot copied to the clipboard."));
         return;
     }
     if (--clipboardRetries_ > 0 && SetTimer(hwnd_, ClipboardTimer, 30, nullptr)) return;
     clipboard_.reset();
     KillTimer(hwnd_, ClipboardTimer);
+    clipboardState_ = ClipboardState::Failed;
     report(Tr(L"Could not copy the screenshot. Another app may be using the clipboard."), true);
 }
 
@@ -887,13 +969,10 @@ void App::enqueue(std::unique_ptr<SaveJob> job) {
     std::size_t queuedBytes = job->source().bytes();
     if (saving_) queuedBytes += saving_->source().bytes();
     for (const auto& queued : pending_) queuedBytes += queued->source().bytes();
-    if (queuedBytes > 96u * 1024 * 1024 || pending_.size() >= 6) {
-        completeSave(!exiting_);
-        for (const auto& queued : pending_) {
-            const bool saved = SaveJobImage(*queued);
-            if (!saved) report(Tr(L"Could not save the screenshot. Check the folder and available space."), true);
-        }
-        pending_.clear();
+    if ((saving_ || !pending_.empty()) && (queuedBytes > 96u * 1024 * 1024 || pending_.size() >= 6)) {
+        job->error = ERROR_BUSY;
+        saveOutcome(std::move(job), true);
+        return;
     }
     job->sequence = ++nextSequence_;
     pending_.push_back(std::move(job));
@@ -919,18 +998,120 @@ void App::completeSave(bool notify) {
         CloseHandle(worker_);
         worker_ = nullptr;
     }
-    lastSaveError_ = saving_->error;
-    if (!saving_->saved) report(Tr(L"Could not save the screenshot. Check the folder and available space."), true);
-    else {
-        const auto& path = saving_->savedPath;
-        if (!path.empty()) {
-            recent_.erase(std::remove(recent_.begin(), recent_.end(), path), recent_.end());
-            recent_.push_front(path);
-            if (recent_.size() > 8) recent_.pop_back();
-        }
-        if (notify && settings_.notify) report(Tr(L"Screenshot saved."));
+    saveOutcome(std::move(saving_), notify);
+}
+
+void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
+    lastSaveError_ = result->error;
+    saveFailed_ = !result->saved;
+    if (saveFailed_) {
+        const bool busy = result->error == ERROR_BUSY;
+        failedSave_ = std::move(result);
+        report(Tr(busy ? L"Save queue is full. Retry the last screenshot from the tray."
+                       : L"Save failed. Use Retry last save in the tray to recover the screenshot."), true);
+        return;
     }
-    saving_.reset();
+    lastSaved_ = result->savedPath;
+    if (!lastSaved_.empty()) {
+        recent_.erase(std::remove(recent_.begin(), recent_.end(), lastSaved_), recent_.end());
+        recent_.push_front(lastSaved_);
+        if (recent_.size() > 8) recent_.pop_back();
+    }
+    if (notify && settings_.notify) {
+        auto message = std::wstring(Tr(L"Screenshot saved.")) + L" " + lastSaved_;
+        report(message.c_str());
+    }
+}
+
+void App::showOutputStatus() {
+    constexpr const wchar_t* clipboardLabels[]{
+        L"No clipboard action this session.", L"Waiting for the clipboard.", L"Screenshot copied to the clipboard.",
+        L"Clipboard copy failed."
+    };
+    auto status = std::wstring(Tr(clipboardLabels[static_cast<int>(clipboardState_)]));
+    status += L"\n\n";
+    if (saving_ || !pending_.empty()) {
+        status += Tr(L"Screenshots waiting to save");
+        status += L" " + std::to_wstring(pending_.size() + bool(saving_));
+        status += L"\n";
+    }
+    if (saveFailed_) status += Tr(L"The last save failed.");
+    else if (!lastSaved_.empty()) status += Tr(L"Screenshot saved.");
+    else status += Tr(L"No screenshot saved this session.");
+    if (!lastSaved_.empty()) status += L"\n" + lastSaved_;
+    if (failedSave_) status += L"\n\n" + std::wstring(Tr(L"Retry last save is available in the tray."));
+    if (!lastVideo_.empty()) status += L"\n\n" + std::wstring(Tr(L"Video saved")) + L"\n" + lastVideo_;
+    MessageBoxW(hwnd_, status.c_str(), Tr(L"Capture status"), MB_OK | MB_ICONINFORMATION);
+}
+
+void App::retrySave() {
+    if (!failedSave_) return;
+    // Claim this job before invoking the folder picker, which runs a nested message loop.
+    auto job = std::move(failedSave_);
+    const auto folder = SelectFolder(hwnd_, job->folder);
+    if (folder.empty()) {
+        if (!failedSave_) failedSave_ = std::move(job);
+        return;
+    }
+    job->folder = folder;
+    job->path.clear();
+    job->error = 0;
+    enqueue(std::move(job));
+}
+
+void App::beginRecording(RECT area) {
+    if (exiting_ || recorder_.active()) return;
+    std::wstring error;
+    const auto& folder = recordingOptions_.folder.empty() ? settings_.folder : recordingOptions_.folder;
+    DwmFlush();
+    if (!recorder_.start(area, recordingOptions_, folder, error)) {
+        MessageBoxW(hwnd_, error.c_str(), Tr(L"Recording"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    lastRecordingSecond_ = 0;
+    if (!SetTimer(hwnd_, RecordingTimer, 250, nullptr)) {
+        auto result = recorder_.complete(true);
+        const wchar_t* reason = Tr(L"Could not monitor the recording.");
+        MessageBoxW(hwnd_, reason, Title, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    updateTray();
+}
+
+void App::configureRecording() {
+    if (recorder_.active() || choosingRecording_) return;
+    choosingRecording_ = true;
+    const bool confirmed = ChooseVideo(hwnd_, settings_.appearance, settings_.video);
+    choosingRecording_ = false;
+    if (confirmed && !writeSettings(settings_)) report(Tr(L"Could not write settings to LocalAppData."), true);
+}
+
+void App::stopRecording() {
+    recorder_.requestStop();
+    updateTray();
+}
+
+void App::checkRecording() {
+    auto result = recorder_.complete();
+    if (recorder_.active()) {
+        const auto seconds = recorder_.elapsed();
+        if (lastRecordingSecond_ != seconds) {
+            lastRecordingSecond_ = seconds;
+            updateTray();
+        }
+        return;
+    }
+    KillTimer(hwnd_, RecordingTimer);
+    updateTray();
+    if (result.saved) {
+        lastVideo_ = result.file;
+        const auto message = std::wstring(Tr(L"Video saved")) + L"\n" + result.file;
+        report(message.c_str());
+    } else if (!result.details.empty()) {
+        auto message = std::wstring(Tr(L"Recording failed. Encoder log")) + L"\n" + result.details;
+        if (!result.file.empty()) message += L"\n\n" + std::wstring(Tr(L"Partial video")) + L"\n" + result.file;
+        MessageBoxW(hwnd_, message.c_str(), Tr(L"Recording"), MB_OK | MB_ICONWARNING);
+    }
 }
 
 void App::beginScroll(RECT area) {
@@ -1191,7 +1372,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffKadr 4.0.0\r\n";
+    std::wstring data = L"\ufeffKadr 4.0.1\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1244,8 +1425,13 @@ void App::menu() {
     const auto add = [&](int id, const wchar_t* title, bool enabled = true) {
         AppendMenuW(entries, MF_STRING | (enabled ? 0 : MF_GRAYED), id, Tr(title));
     };
+    constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46,
+                  stopVideoItem = 47, showVideoItem = 48, showSavedItem = 49;
     std::vector<std::wstring> recent;
-    if (scroll_) {
+    const bool recording = recorder_.active();
+    if (recording) {
+        add(stopVideoItem, recorder_.stopping() ? L"Finishing video" : L"Stop recording", !recorder_.stopping());
+    } else if (scroll_) {
         auto stats = std::to_wstring(scroll_->strips.size()) + L" " + Tr(L"frames") +
             L" · " + std::to_wstring(scroll_->height) + L" px";
         AppendMenuW(entries, MF_STRING | MF_GRAYED, 0, stats.c_str());
@@ -1268,16 +1454,21 @@ void App::menu() {
         add(projectItem, L"Open editable project…");
         add(compareItem, L"Compare images…");
         add(historyItem, L"Recent captures…");
+        add(videoSettingsItem, L"Recording settings");
+        add(showVideoItem, L"Show last video in Explorer", !lastVideo_.empty());
+        add(showSavedItem, L"Show last screenshot in Explorer", !lastSaved_.empty());
     }
     AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
-    add(settingsItem, L"Settings…", !scroll_);
-    add(folderItem, L"Open screenshots folder", !scroll_);
+    if (!recording) add(statusItem, L"Capture status");
+    if (failedSave_ && !recording && !scroll_) add(retryItem, L"Retry last save…");
+    add(settingsItem, L"Settings…", !scroll_ && !recording);
+    add(folderItem, L"Open screenshots folder", !scroll_ && !recording);
     HMENU backup = CreatePopupMenu();
     if (backup) {
         AppendMenuW(backup, MF_STRING, exportItem, Tr(L"Export settings…"));
         AppendMenuW(backup, MF_STRING, importItem, Tr(L"Import settings…"));
         AppendMenuW(backup, MF_STRING, diagnosticItem, Tr(L"Save local diagnostic report…"));
-        AppendMenuW(entries, MF_POPUP | (scroll_ ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(backup), Tr(L"Maintenance"));
+        AppendMenuW(entries, MF_POPUP | ((scroll_ || recording) ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(backup), Tr(L"Maintenance"));
     }
     AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
     add(exitItem, L"Exit");
@@ -1296,6 +1487,14 @@ void App::menu() {
         if (foreground && foreground != hwnd_) SetForegroundWindow(foreground);
         DwmFlush();
         start(static_cast<Action>(choice - 1), foreground);
+    } else if (choice == stopVideoItem) stopRecording();
+    else if (choice == videoSettingsItem) configureRecording();
+    else if (choice == statusItem) showOutputStatus();
+    else if (choice == retryItem) retrySave();
+    else if (choice == showSavedItem || choice == showVideoItem) {
+        const auto& file = choice == showVideoItem ? lastVideo_ : lastSaved_;
+        PIDLIST_ABSOLUTE item = ILCreateFromPathW(file.c_str());
+        if (item) { SHOpenFolderAndSelectItems(item, 0, nullptr, 0); ILFree(item); }
     } else if (choice == settingsItem) showSettings();
     else if (choice == folderItem) {
         if (EnsureFolder(settings_.folder)) ShellExecuteW(hwnd_, L"open", settings_.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1638,7 +1837,7 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             {IDC_ADV_SIZE_LABEL, L"Export scale, %"}, {IDC_ADV_WIDTH_LABEL, L"Export width, px (0 = auto)"},
             {IDC_ADV_MEMORY_LABEL, L"Layer / undo memory, MiB"}, {IDC_ADV_BUTTON_LABEL, L"Toolbar button size, px"},
             {IDC_ADV_PICK_LABEL, L"Window under pointer"}, {IDC_ADV_MONITOR_LABEL, L"Monitor under pointer"},
-            {IDC_ADV_REPEAT_LABEL, L"Repeat last region"}, {IDC_ADV_NAME_LABEL, L"Filename template"},
+            {IDC_ADV_REPEAT_LABEL, L"Repeat last region"}, {IDC_RECORD_LABEL, L"Recording hotkey"}, {IDC_ADV_NAME_LABEL, L"Filename template"},
             {IDC_ADV_HELP, L"Filename fields: {date}, {time}, {window}, {counter}. Add @2 or @3 after a shortcut for a capture profile."},
             {IDC_ADV_PROFILES, L"Capture profiles…"}, {IDC_ADV_TOOLBAR, L"Toolbar buttons…"},
             {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"}});
@@ -1657,7 +1856,7 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
         }
         SetDlgItemTextW(window, IDC_ADV_NAME, options.filename.c_str());
         SendDlgItemMessageW(window, IDC_ADV_NAME, EM_SETLIMITTEXT, 96, 0);
-        for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat}) {
+        for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat, Action::Record}) {
             const int i = static_cast<int>(action);
             SetDlgItemTextW(window, Actions[i].control, draft.settings.keys[i].c_str());
         }
@@ -1707,7 +1906,7 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             options.delay = DelaySeconds[ReadCombo(window, IDC_ADV_DELAY, int(std::size(DelaySeconds)))];
             options.filename = Trim(DialogText(window, IDC_ADV_NAME));
             if (options.filename.empty()) options.filename = AdvancedOptions{}.filename;
-            for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat}) {
+            for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat, Action::Record}) {
                 const int i = static_cast<int>(action);
                 draft->settings.keys[i] = Trim(DialogText(window, Actions[i].control));
             }
@@ -1808,7 +2007,7 @@ void PaintSettingsBackground(HWND window, HDC dc, int page, const Palette& palet
 }
 
 void App::showSettings() {
-    if (scroll_) return;
+    if (scroll_ || recorder_.active() || choosingRecording_) return;
     if (settingsWindow_) {
         SetForegroundWindow(settingsWindow_);
         return;
@@ -1980,6 +2179,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         }
         case IDOK: {
             Settings update;
+            update.video = app->settings_.video;
             update.advanced = app->advancedDraft_;
             update.language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
             update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
@@ -2038,6 +2238,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
 void App::shutdown() {
     if (exiting_) return;
     exiting_ = true;
+    recorder_.complete(true);
     if (ocrWorker_) {
         SetEvent(cancelOcr_);
         WaitForSingleObject(ocrWorker_, INFINITE);
@@ -2106,6 +2307,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     case WM_TIMER:
+        if (wparam == RecordingTimer) checkRecording();
         if (wparam == DelayTimer) {
             KillTimer(hwnd_, DelayTimer);
             if (delayed_) {
@@ -2141,7 +2343,8 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     case WM_DISPLAYCHANGE:
-        CloseEditor();
+        if (recorder_.active()) stopRecording();
+        RefreshEditorDisplay();
         endScroll(false);
         lastRegion_ = {};
         return 0;
