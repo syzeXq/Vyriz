@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="4.3.0.0" processorArchitecture="*" name="Kadr.Screenshot" type="win32"/>
-  <description>Kadr screenshot utility</description>
+  <assemblyIdentity version="4.4.0.0" processorArchitecture="*" name="Vyriz.Screenshot" type="win32"/>
+  <description>Vyriz screenshot utility</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>

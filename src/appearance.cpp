@@ -185,7 +185,7 @@ bool PickFontFile(HWND owner, FontChoice& choice) {
         }
     }
     MessageBoxW(owner, Tr(L"Could not load the font. Choose a TrueType (.ttf) or OpenType (.otf) file."),
-                L"Kadr", MB_OK | MB_ICONWARNING);
+                L"Vyriz", MB_OK | MB_ICONWARNING);
     return false;
 }
 

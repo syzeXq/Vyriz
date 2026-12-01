@@ -1,6 +1,6 @@
 #pragma once
 
-#define IDI_KADR 101
+#define IDI_VYRIZ 101
 #define IDD_TEXT 102
 #define IDC_TEXT 103
 #define IDD_SETTINGS 104

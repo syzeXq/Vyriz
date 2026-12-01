@@ -99,7 +99,7 @@ bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settin
             value.fps < 0 || value.bitrate < 0 || value.quality < 0 || value.threads < 0 ||
             value.limitSeconds < 0 || (!value.folder.empty() && PathIsRelativeW(value.folder.c_str()))) {
             MessageBoxW(owner, Tr(L"Use a full folder path and dimensions of 0 or 2–8192. Check the numeric ranges."),
-                        L"Kadr", MB_OK | MB_ICONWARNING);
+                        L"Vyriz", MB_OK | MB_ICONWARNING);
             continue;
         }
         settings = std::move(value);
@@ -142,7 +142,7 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     const std::wstring encoder = JoinPath(location.substr(0, location.find_last_of(L"\\/")),
                                           sizeof(void*) == 8 ? L"recorder-x64.exe" : L"recorder-x86.exe");
     if(GetFileAttributesW(encoder.c_str())==INVALID_FILE_ATTRIBUTES) {
-        error=Tr(L"Extract the recorder executable beside Kadr.");
+        error=Tr(L"Extract the recorder executable beside Vyriz.");
         return false;
     }
     RECT desktop=DesktopBounds(),clipped{};
@@ -166,7 +166,7 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     SYSTEMTIME time{};
     GetLocalTime(&time);
     wchar_t prefix[80]{};
-    swprintf(prefix,80,L"Kadr_%04u-%02u-%02u_%02u-%02u-%02u_",time.wYear,time.wMonth,time.wDay,
+    swprintf(prefix,80,L"Vyriz_%04u-%02u-%02u_%02u-%02u-%02u_",time.wYear,time.wMonth,time.wDay,
              time.wHour,time.wMinute,time.wSecond);
     const auto stem=JoinPath(folder,std::wstring(prefix)+std::wstring(id+1,8));
     destination_=stem+(s.codec==1?L".mov":L".mp4");

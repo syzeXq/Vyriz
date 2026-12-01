@@ -176,8 +176,7 @@ BOOL CALLBACK FindFileEdit(HWND child, LPARAM data) {
     return FALSE;
 }
 
-void OpenPictureDialog(HWND tray, const std::wstring& file) {
-    PostMessageW(tray, WM_HOTKEY, 268, 0);
+void EnterFilePath(HWND tray, const std::wstring& file) {
     HWND window = nullptr;
     const auto deadline = GetTickCount64() + 8000;
     while (!window && GetTickCount64() < deadline) {
@@ -186,7 +185,7 @@ void OpenPictureDialog(HWND tray, const std::wstring& file) {
         }
         Pump(30);
     }
-    Check(window != nullptr, "ordinary image file picker opens from its configured shortcut");
+    Check(window != nullptr, "file picker opens");
     HWND edit = nullptr;
     for (int i = 0; i < 40 && !edit; ++i) {
         edit = GetDlgItem(window, edt1);
@@ -198,12 +197,17 @@ void OpenPictureDialog(HWND tray, const std::wstring& file) {
     PostMessageW(window, WM_COMMAND, IDOK, 0);
 }
 
+void OpenPictureDialog(HWND tray, const std::wstring& file) {
+    PostMessageW(tray, WM_HOTKEY, 268, 0);
+    EnterFilePath(tray, file);
+}
+
 void TestEditor(HWND tray, const std::wstring& folder, const std::wstring& config) {
     constexpr int width = 2200, height = 1400;
     const auto file = folder + L"\\canvas.bmp";
     CreatePicture(file, width, height);
     OpenPictureDialog(tray, file);
-    const auto editor = Await(L"Kadr.Editor", L"Kadr — canvas.bmp");
+    const auto editor = Await(L"Kadr.Editor", L"Vyriz — canvas.bmp");
     Check(editor != nullptr && (GetWindowLongPtrW(editor, GWL_STYLE) & WS_THICKFRAME),
           "ordinary BMP opens as a resizable canvas with its filename");
     Check(VisiblePixel(editor, 310, 350) == RGB(0xc2, 0xe4, 0xfa),
@@ -276,7 +280,7 @@ void TestEditor(HWND tray, const std::wstring& folder, const std::wstring& confi
           "saved region shortcut takes the same-sized capture directly");
 
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    const auto settings = Await(nullptr, L"Settings · Kadr");
+    const auto settings = Await(nullptr, L"Settings · Vyriz");
     Check(settings != nullptr, "settings dialog opens");
     PostMessageW(settings, WM_COMMAND, IDC_RECORD_SHORTCUT, 0);
     const auto recorder = Await(nullptr, L"Record shortcut…");
@@ -388,20 +392,63 @@ void OpenTrayMenu(HWND tray) {
     PostMessageW(tray, WM_APP + 1, 1, WM_RBUTTONUP);
 }
 
+void CheckTrayPalette(HWND tray, COLORREF expected) {
+    OpenTrayMenu(tray);
+    const auto popup = Await(L"#32768", nullptr, 3500);
+    Check(popup != nullptr, "compact tray menu opens");
+    Pump(140);
+    RECT bounds{};
+    GetWindowRect(popup, &bounds);
+    Check(bounds.bottom - bounds.top < 390, "main tray menu fits into a short list");
+    int matches = 0;
+    const auto dc = GetDC(nullptr);
+    for (int y = bounds.top + 8; y < bounds.bottom - 8; y += 4) {
+        if (GetPixel(dc, bounds.left + 9, y) == expected) ++matches;
+    }
+    ReleaseDC(nullptr, dc);
+    Check(matches >= 5, "menu background follows the selected appearance");
+    PressMenuKey(VK_ESCAPE);
+    Pump(180);
+}
+
+void CheckLegacyProject(HWND tray, const std::wstring& folder) {
+    const auto legacy = folder + L"\\old-project.kadr";
+    FILE* file = _wfopen(legacy.c_str(), L"wb");
+    Check(file != nullptr, "legacy project fixture opens for writing");
+    const char signature[]{'K', 'A', 'D', 'R', 4, 0, 0, 0};
+    const DWORD header[]{0, 0, 0, 0, 0, 32, 32}; // Crop, layer count, width, height.
+    std::vector<DWORD> pixels(32 * 32, 0xff2873a5);
+    const bool written = std::fwrite(signature, sizeof(signature), 1, file) == 1 &&
+        std::fwrite(header, sizeof(header), 1, file) == 1 &&
+        std::fwrite(pixels.data(), sizeof(DWORD), pixels.size(), file) == pixels.size();
+    Check(std::fclose(file) == 0 && written, "legacy project fixture written");
+    OpenTrayMenu(tray);
+    ChoosePopupItem(L"Tools", VK_HOME, VK_DOWN, 6, VK_RIGHT);
+    ChoosePopupItem(L"Open editable project…", VK_HOME, VK_DOWN, 1);
+    EnterFilePath(tray, legacy);
+    const auto editor = Await(L"Kadr.Editor", L"Vyriz — editable project", 4500);
+    Check(editor != nullptr, "Vyriz opens a .kadr project from the Tools submenu");
+    if (OpenClipboard(nullptr)) { EmptyClipboard(); CloseClipboard(); }
+    Shortcut(editor, 'C');
+    Check(ClipboardRegion(32, 32, 20, 20, 0x2873a5), "legacy project preserves canvas dimensions and pixels");
+    SendMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+}
+
 void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, HWND backdrop) {
+    CheckTrayPalette(tray, RGB(23, 29, 38));
     const auto file = FirstVideo(MonthFolder(folder), L".png");
     Check(!file.empty(), "automatic file export creates year and month subfolders");
     const auto filename = file.substr(file.find_last_of(L'\\') + 1);
+    Check(filename.rfind(L"Vyriz_", 0) == 0, "legacy default filename uses the new brand");
     PostMessageW(tray, WM_HOTKEY, 304, 0);
-    auto editor = Await(L"Kadr.Editor", (L"Kadr — " + filename).c_str(), 3500);
+    auto editor = Await(L"Kadr.Editor", (L"Vyriz — " + filename).c_str(), 3500);
     Check(editor != nullptr, "last saved capture reopens in the editor");
     SendMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
     Pump(200);
 
     for (const auto* command : {L"Copy path", L"Copy filename", L"Copy file"}) {
         OpenTrayMenu(tray);
-        // Recent captures follows the 18 capture actions, Open editable project, and Compare images.
-        ChoosePopupItem(L"Recent captures…", VK_HOME, VK_DOWN, 20);
+        ChoosePopupItem(L"Recent captures…", VK_HOME, VK_DOWN, 5, VK_RIGHT);
         ChoosePopupItem(filename, VK_HOME, VK_DOWN, 0, VK_RIGHT);
         const int step = std::wcscmp(command, L"Copy path") == 0 ? 2
                        : std::wcscmp(command, L"Copy filename") == 0 ? 1 : 0;
@@ -427,7 +474,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     }
 
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    auto settings = Await(nullptr, L"Settings · Kadr");
+    auto settings = Await(nullptr, L"Settings · Vyriz");
     Check(settings != nullptr, "settings are available for delayed copy-only capture");
     PostMessageW(settings, WM_COMMAND, IDC_ADVANCED, 0);
     const auto advanced = Await(nullptr, L"Advanced settings");
@@ -450,7 +497,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     Check(countdown && IsWindowVisible(countdown) && GetForegroundWindow() == backdrop,
           "visible countdown leaves the foreground window active");
     OpenTrayMenu(tray);
-    ChoosePopupItem(L"Cancel delayed capture", VK_HOME, VK_DOWN, 18);
+    ChoosePopupItem(L"Cancel delayed capture", VK_HOME, VK_DOWN, 0);
     Pump(2050);
     Check(!IsWindow(countdown) && !FindWindowW(L"Kadr.Editor", nullptr), "tray cancellation prevents capture");
 
@@ -472,7 +519,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     Check(!IsWindow(editor) && ClipboardRegion(171, 131), "delayed copy-only capture completes");
 
     PostMessageW(tray, WM_HOTKEY, 304, 0);
-    editor = Await(L"Kadr.Editor", L"Kadr — last capture", 3500);
+    editor = Await(L"Kadr.Editor", L"Vyriz — last capture", 3500);
     Check(editor != nullptr, "opted-in unsaved capture reopens");
     if (OpenClipboard(nullptr)) { EmptyClipboard(); CloseClipboard(); }
     Shortcut(editor, 'C');
@@ -484,7 +531,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     const auto picture = folder + L"\\colors.bmp";
     CreatePicture(picture, 2200, 1400);
     OpenPictureDialog(tray, picture);
-    editor = Await(L"Kadr.Editor", L"Kadr — colors.bmp");
+    editor = Await(L"Kadr.Editor", L"Vyriz — colors.bmp");
     Check(editor != nullptr, "color test image opens");
     Shortcut(editor, '0');
     SendMessageW(editor, WM_HSCROLL, SB_TOP, 0);
@@ -531,6 +578,19 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     Shortcut(editor, 'G');
     Check(VisiblePixel(editor, 180, 300) == before, "pixel grid is removed by the same shortcut");
     PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump(200);
+    PostMessageW(tray, WM_APP + 3, 0, 0);
+    settings = Await(nullptr, L"Settings · Vyriz");
+    Check(settings != nullptr, "Vyriz settings open again");
+    Pump(140);
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_STYLE, 0);
+    Check(SendDlgItemMessageW(settings, IDC_THEME, CB_SETCURSEL, 1, 0) == 1, "light theme selected");
+    SendMessageW(settings, WM_COMMAND, IDOK, 0);
+    Pump(200);
+    Check(!IsWindow(settings), "light theme applied without restarting");
+    CheckTrayPalette(tray, RGB(248, 251, 253));
+    CheckLegacyProject(tray, folder);
+
 }
 
 
@@ -639,7 +699,7 @@ void TestOcr(HWND tray, const std::wstring& folder, const std::wstring& config, 
     SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(155, 215));
     SendMessageW(editor, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(638, 454));
     PostMessageW(editor, WM_LBUTTONUP, 0, MAKELPARAM(638, 454));
-    auto dialog = Await(nullptr, L"OCR · Kadr");
+    auto dialog = Await(nullptr, L"OCR · Vyriz");
     Check(dialog != nullptr, "OCR result dialog opens");
     ShowWindow(backdrop, SW_HIDE);
     Check(WaitForReview(dialog), "Windows OCR completed");
@@ -739,7 +799,7 @@ int wmain(int argc, wchar_t** argv) {
                           L"OpenImage=Ctrl+Alt+I\r\nExactRegion=Ctrl+Alt+F9\r\nSavedRegion1=Ctrl+Alt+F8\r\n"
                           L"Copy=1\r\nSave=1\r\nFolder=" + folder + L"\r\nVideoWidth=320\r\nVideoHeight=180\r\n"
                           L"VideoFPS=10\r\nVideoBitrate=600\r\nVideoEncoder=" + std::to_wstring(codec) + L"\r\n";
-    if (codec == -3) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\n";
+    if (codec == -3) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\nFilename=Kadr_{date}_{time}\r\n";
     HANDLE file = CreateFileW(config.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     Check(file != INVALID_HANDLE_VALUE &&
@@ -793,7 +853,7 @@ int wmain(int argc, wchar_t** argv) {
     Check(editor != nullptr, "snapshot editor opens");
     Drag(editor, false, {170, 260}, {330, 330});
     PostMessageW(tray, WM_DISPLAYCHANGE, 32, MAKELPARAM(width, height));
-    Check(editor == Await(L"Kadr.Editor", L"Kadr — preserved capture"), "same editor survives display change");
+    Check(editor == Await(L"Kadr.Editor", L"Vyriz — preserved capture"), "same editor survives display change");
     PostMessageW(editor, WM_KEYDOWN, VK_RETURN, 0);
     Pump(500);
     Check(!IsWindow(editor) && ImageCopied(), "copy after display change includes original annotation");

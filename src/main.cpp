@@ -6,6 +6,7 @@
 #include "editor.h"
 #include "resource.h"
 #include "stitch.h"
+#include "tray_menu.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -26,8 +27,10 @@
 
 namespace {
 
-constexpr wchar_t Title[] = L"Kadr";
+constexpr wchar_t Title[] = L"Vyriz";
+// Keep the existing Windows and settings identifiers so an update reuses the same profile.
 constexpr wchar_t WindowClass[] = L"Kadr.Tray";
+constexpr wchar_t LegacyProfile[] = L"Kadr";
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT SaveMessage = WM_APP + 2;
 constexpr UINT WelcomeMessage = WM_APP + 6;
@@ -253,10 +256,10 @@ bool SetStartup(bool startup) {
             return false;
         }
         std::wstring command = L"\"" + std::wstring(exe, size) + L"\"";
-        status = RegSetValueExW(key, L"Kadr", 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
+        status = RegSetValueExW(key, LegacyProfile, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()),
                                static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
     } else {
-        status = RegDeleteValueW(key, L"Kadr");
+        status = RegDeleteValueW(key, LegacyProfile);
         if (status == ERROR_FILE_NOT_FOUND) status = ERROR_SUCCESS;
     }
     RegCloseKey(key);
@@ -312,11 +315,11 @@ std::wstring NewFilename(std::wstring name, const std::wstring& title, unsigned 
     if (name.size() > 96) name.resize(96);
     for (auto& ch : name) if (ch < 32 || std::wcschr(L"<>:\"/\\|?*", ch)) ch = L'_';
     while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
-    if (name.empty()) name = L"Kadr_" + std::to_wstring(number);
+    if (name.empty()) name = L"Vyriz_" + std::to_wstring(number);
     const auto base = Lower(name.substr(0, name.find(L'.')));
     if (base == L"con" || base == L"aux" || base == L"prn" || base == L"nul" ||
         (base.size() == 4 && (base.substr(0, 3) == L"com" || base.substr(0, 3) == L"lpt") &&
-         base.back() >= L'0' && base.back() <= L'9')) name.insert(0, L"Kadr_");
+         base.back() >= L'0' && base.back() <= L'9')) name.insert(0, L"Vyriz_");
     return name;
 }
 
@@ -334,6 +337,16 @@ unsigned __stdcall SaveWorker(void* data) {
     PostMessageW(job.notify, SaveMessage, job.sequence, 0);
     return 0;
 }
+
+constexpr int OpenCapturesFolder = 31, ShowLastVideo = 48, ShowLastScreenshot = 49;
+constexpr int RecentBase = 1000, RecentCommands = 6;
+struct TrayPopup {
+    TrayMenu menu;
+    HMENU history = nullptr;
+    bool loaded = false;
+    std::vector<std::wstring> recent;
+    explicit TrayPopup(const Appearance& appearance) : menu(appearance) {}
+};
 
 class App {
 public:
@@ -400,7 +413,7 @@ private:
         HWND display;
         unsigned secondsShown = 0;
     };
-    bool trayMenuOpen_ = false;
+    TrayPopup* trayPopup_ = nullptr;
     std::optional<Delayed> delayed_;
 
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
@@ -445,6 +458,7 @@ private:
     void addTray();
     void updateTray();
     void menu();
+    void fillRecentMenu(TrayPopup& popup);
     void report(const wchar_t* text, bool error = false);
     void beginScroll(RECT bounds);
     void sampleScroll();
@@ -467,11 +481,11 @@ COLORREF ReadColor(const std::wstring& text, COLORREF fallback) {
 void App::readSettings() {
     auto local = KnownFolder(FOLDERID_LocalAppData);
     if (!local.empty()) {
-        std::wstring configFolder = JoinPath(local, L"Kadr");
+        std::wstring configFolder = JoinPath(local, LegacyProfile);
         if (EnsureFolder(configFolder)) settingsFile_ = JoinPath(configFolder, L"settings.ini");
     }
-    welcomeNeeded_ = !GetPrivateProfileIntW(L"Kadr", L"Onboarded", 0, settingsFile_.c_str()) &&
-        GetPrivateProfileIntW(L"Kadr", L"Language", 99, settingsFile_.c_str()) == 99;
+    welcomeNeeded_ = !GetPrivateProfileIntW(LegacyProfile, L"Onboarded", 0, settingsFile_.c_str()) &&
+        GetPrivateProfileIntW(LegacyProfile, L"Language", 99, settingsFile_.c_str()) == 99;
     settings_ = loadSettings(settingsFile_);
     UiLanguage = settings_.language;
 }
@@ -481,7 +495,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     const auto setting = [&](const wchar_t* key, const wchar_t* fallback) {
         if (path.empty()) return std::wstring(fallback);
         wchar_t text[2048]{};
-        GetPrivateProfileStringW(L"Kadr", key, fallback, text, std::size(text), path.c_str());
+        GetPrivateProfileStringW(LegacyProfile, key, fallback, text, std::size(text), path.c_str());
         return std::wstring(text);
     };
     const auto language=setting(L"Language",L"");
@@ -518,6 +532,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     options.snap = setting(L"Snap", L"1") == L"1";
     options.toolbarBottom = setting(L"ToolbarBottom", L"0") == L"1";
     options.filename = setting(L"Filename", options.filename.c_str());
+    if (options.filename == L"Kadr_{date}_{time}") options.filename = AdvancedOptions{}.filename;
     options.toolbar = setting(L"Toolbar", L"");
     options.delay = ReadNumber(setting(L"Delay", L""), 0, 0, 10);
     options.scrollTop = ReadNumber(setting(L"ScrollTop", L""), 0, 0, 2000);
@@ -748,7 +763,7 @@ void App::addTray() {
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     icon.uCallbackMessage = TrayMessage;
     icon.hIcon = icon_;
-    wcscpy(icon.szTip, L"Kadr");
+    wcscpy(icon.szTip, L"Vyriz");
     trayReady_ = Shell_NotifyIconW(NIM_ADD, &icon);
 }
 
@@ -761,14 +776,14 @@ void App::updateTray() {
     icon.uFlags = NIF_TIP;
     if (recorder_.active()) {
         const auto seconds = recorder_.elapsed();
-        swprintf(icon.szTip, std::size(icon.szTip), L"Kadr · %ls · %02u:%02u",
+        swprintf(icon.szTip, std::size(icon.szTip), L"Vyriz · %ls · %02u:%02u",
                  Tr(recorder_.stopping() ? L"Finishing video" : L"Recording"),
                  unsigned(seconds / 60), unsigned(seconds % 60));
     } else if (scroll_)
         swprintf(icon.szTip, std::size(icon.szTip), L"%ls · %zu / %d px · %ls",
                  Tr(L"Scrolling capture"), scroll_->strips.size(), scroll_->height,
                  scroll_->paused ? Tr(L"F6 resume") : Tr(L"F7 undo · F8 finish"));
-    else wcscpy(icon.szTip, L"Kadr");
+    else wcscpy(icon.szTip, L"Vyriz");
     Shell_NotifyIconW(NIM_MODIFY, &icon);
 }
 
@@ -791,7 +806,7 @@ void App::report(const wchar_t* text, bool error) {
 bool App::initialize(HINSTANCE instance) {
     active = this;
     instance_ = instance;
-    icon_ = LoadIconW(instance, MAKEINTRESOURCEW(IDI_KADR));
+    icon_ = LoadIconW(instance, MAKEINTRESOURCEW(IDI_VYRIZ));
     InitCommonControls();
     taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSEXW type{};
@@ -806,6 +821,7 @@ bool App::initialize(HINSTANCE instance) {
     if (!hwnd_) return false;
 
     readSettings();
+    if (settings_.startup) SetStartup(true);
     addTray();
     if (!trayReady_) SetTimer(hwnd_, TrayClickTimer, 1500, nullptr);
     std::vector<Binding> desired;
@@ -857,7 +873,7 @@ void App::tickDelay() {
     if (!delayed_) return;
     auto& item = *delayed_;
     const auto now = GetTickCount64();
-    if (now >= item.deadline && !trayMenuOpen_) {
+    if (now >= item.deadline && !trayPopup_) {
         const auto launch = item;
         cancelDelay();
         if (launch.display) DwmFlush();
@@ -1599,7 +1615,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffKadr 4.3.0\r\n";
+    std::wstring data = L"\ufeffVyriz 4.4.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1618,7 +1634,7 @@ void App::diagnostic() {
 
 void App::openProject() {
     if (IsEditorOpen()) { FocusEditor(); return; }
-    const auto path = PickPath(hwnd_, false, L"Kadr project (*.kadr)\0*.kadr\0", L"kadr");
+    const auto path = PickPath(hwnd_, false, L"Vyriz projects (*.vyriz;*.kadr)\0*.vyriz;*.kadr\0", nullptr);
     if (path.empty()) return;
     activeProfile_ = 0;
     windowTitle_.clear();
@@ -1627,20 +1643,20 @@ void App::openProject() {
 }
 
 void App::settingsTransfer(bool save) {
-    const auto path = PickPath(hwnd_, save, L"Kadr settings (*.ini)\0*.ini\0", L"ini");
+    const auto path = PickPath(hwnd_, save, L"Vyriz settings (*.ini)\0*.ini\0", L"ini");
     if (path.empty()) return;
     if (save) {
         if (!writeSettings(settings_, path)) report(Tr(L"Could not export the settings."), true);
         return;
     }
-    if (!GetPrivateProfileIntW(L"Kadr", L"Onboarded", 0, path.c_str())) {
-        report(Tr(L"Choose a settings file exported by Kadr."), true);
+    if (!GetPrivateProfileIntW(LegacyProfile, L"Onboarded", 0, path.c_str())) {
+        report(Tr(L"Choose a settings file exported by Vyriz."), true);
         return;
     }
     const auto selected = loadSettings(path);
     std::wstring problem;
     if (!applySettings(selected, problem) || !problem.empty())
-        MessageBoxW(hwnd_, problem.c_str(), Tr(L"Settings · Kadr"), MB_ICONINFORMATION);
+        MessageBoxW(hwnd_, problem.c_str(), Tr(L"Settings · Vyriz"), MB_ICONINFORMATION);
 }
 
 BOOL CALLBACK CollectDisplayLayout(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
@@ -1785,7 +1801,7 @@ void App::recordShortcut(HWND owner) {
     if (exiting_) return;
     std::wstring registrationProblem;
     if (!setBindings(previous, registrationProblem))
-        MessageBoxW(owner, registrationProblem.c_str(), Tr(L"Hotkeys · Kadr"), MB_OK | MB_ICONWARNING);
+        MessageBoxW(owner, registrationProblem.c_str(), Tr(L"Hotkeys · Vyriz"), MB_OK | MB_ICONWARNING);
     if (!accepted || fields[1].value.empty() || !IsWindow(owner)) return;
 
     const int action = FieldNumber(fields[0].value, 0, static_cast<int>(Action::Count) - 1, 0);
@@ -1814,84 +1830,120 @@ void App::recordShortcut(HWND owner) {
             return;
         }
     }
-    MessageBoxW(owner, problem.c_str(), Tr(L"Hotkeys · Kadr"), MB_OK | MB_ICONWARNING);
+    MessageBoxW(owner, problem.c_str(), Tr(L"Hotkeys · Vyriz"), MB_OK | MB_ICONWARNING);
+}
+
+void App::fillRecentMenu(TrayPopup& popup) {
+    popup.loaded = true;
+    popup.recent = recentFiles();
+    if (!popup.recent.empty()) DeleteMenu(popup.history, 0, MF_BYPOSITION);
+    for (std::size_t i = 0; i < popup.recent.size(); ++i) {
+        const auto& path = popup.recent[i];
+        auto name = path.substr(path.find_last_of(L"\\/") + 1);
+        if (name.size() > 52) name = name.substr(0, 34) + L"…" + name.substr(name.size() - 14);
+        for (std::size_t p = 0; (p = name.find(L'&', p)) != name.npos; p += 2) name.insert(p, 1, L'&');
+        HMENU file = popup.menu.submenu(popup.history, name.c_str());
+        const auto id = static_cast<UINT>(RecentBase + i * RecentCommands);
+        popup.menu.add(file, id, Tr(L"Open"));
+        popup.menu.add(file, id + 1, Tr(L"Copy image"));
+        popup.menu.add(file, id + 2, Tr(L"Show in Explorer"));
+        popup.menu.separator(file);
+        popup.menu.add(file, id + 3, Tr(L"Copy path"));
+        popup.menu.add(file, id + 4, Tr(L"Copy filename"));
+        popup.menu.add(file, id + 5, Tr(L"Copy file"));
+    }
+    popup.menu.separator(popup.history);
+    popup.menu.add(popup.history, OpenCapturesFolder, Tr(L"Open screenshots folder"));
+    if (!lastSaved_.empty()) popup.menu.add(popup.history, ShowLastScreenshot, Tr(L"Show last screenshot in Explorer"));
+    if (!lastVideo_.empty()) popup.menu.add(popup.history, ShowLastVideo, Tr(L"Show last video in Explorer"));
 }
 
 void App::menu() {
-    if (reviewingOcr_) return;
-    HWND foreground = GetForegroundWindow();
-    HMENU entries = CreatePopupMenu();
-    constexpr int settingsItem = 30, folderItem = 31, exitItem = 32, finishItem = 33, cancelItem = 34;
+    if (reviewingOcr_ || trayPopup_) return;
+    const HWND foreground = GetForegroundWindow();
+    TrayPopup popup(settings_.appearance);
+    const HMENU root = popup.menu.root();
+    if (!root) return;
+    constexpr int settingsItem = 30, exitItem = 32, finishItem = 33, cancelItem = 34;
     constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
-    constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42, historyItem = 43, recentBase = 1000;
-    const auto add = [&](int id, const wchar_t* title, bool enabled = true) {
-        AppendMenuW(entries, MF_STRING | (enabled ? 0 : MF_GRAYED), id, Tr(title));
+    constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
+    constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47;
+    const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
+        popup.menu.add(parent, id, Tr(title), enabled);
     };
-    constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46,
-                  stopVideoItem = 47, showVideoItem = 48, showSavedItem = 49;
-    std::vector<std::wstring> recent;
-    const bool recording = recorder_.active();
-    if (recording) {
-        add(stopVideoItem, recorder_.stopping() ? L"Finishing video" : L"Stop recording", !recorder_.stopping());
+    const auto separator = [&](HMENU parent) { popup.menu.separator(parent); };
+    const auto submenu = [&](HMENU parent, const wchar_t* title) {
+        return popup.menu.submenu(parent, Tr(title));
+    };
+    const auto action = [&](HMENU parent, Action action, const wchar_t* label = nullptr) {
+        const auto index = static_cast<std::size_t>(action);
+        std::wstring title = Tr(label ? label : Actions[index].title);
+        if (action >= Action::Area1 && action <= Action::Area3) {
+            const auto& region = settings_.regions[index - static_cast<std::size_t>(Action::Area1)];
+            if (IsRectEmpty(&region.area)) return;
+            if (!region.name.empty()) {
+                title = region.name;
+                for (std::size_t at = 0; (at = title.find(L'&', at)) != title.npos; at += 2)
+                    title.insert(at, 1, L'&');
+            }
+        }
+        const int key = FirstHotkey + static_cast<int>(index) * KeysPerAction;
+        const auto registered = std::any_of(bindings_.begin(), bindings_.end(), [key](const Binding& item) {
+            return item.id == key;
+        });
+        if (registered) title += L"\t" + settings_.keys[index].substr(0, settings_.keys[index].find(L','));
+        popup.menu.add(parent, static_cast<UINT>(index + 1), std::move(title));
+    };
+
+    if (recorder_.active()) {
+        add(root, stopVideoItem, recorder_.stopping() ? L"Finishing video" : L"Stop recording", !recorder_.stopping());
     } else if (scroll_) {
         auto stats = std::to_wstring(scroll_->strips.size()) + L" " + Tr(L"frames") +
             L" · " + std::to_wstring(scroll_->height) + L" px";
-        AppendMenuW(entries, MF_STRING | MF_GRAYED, 0, stats.c_str());
-        add(undoItem, L"Undo last scrolling frame\tF7", scroll_->strips.size() > 1 && bool(scroll_->older));
-        add(resumeItem, L"Resume scrolling capture\tF6", scroll_->paused);
-        add(finishItem, L"Finish scrolling capture");
-        add(cancelItem, L"Cancel scrolling capture");
+        popup.menu.add(root, 0, std::move(stats), false);
+        add(root, finishItem, L"Finish scrolling capture");
+        add(root, cancelItem, L"Cancel scrolling capture");
+        add(root, undoItem, L"Undo last scrolling frame\tF7", scroll_->strips.size() > 1 && bool(scroll_->older));
+        if (scroll_->paused) add(root, resumeItem, L"Resume scrolling capture\tF6");
     } else {
-        for (std::size_t i = 0; i < std::size(Actions); ++i) {
-            std::wstring title = Tr(Actions[i].title);
-            if (i >= static_cast<std::size_t>(Action::Area1) && i <= static_cast<std::size_t>(Action::Area3)) {
-                const auto& region = settings_.regions[i - static_cast<std::size_t>(Action::Area1)];
-                if (!region.name.empty()) {
-                    title = region.name;
-                    for (std::size_t at = 0; (at = title.find(L'&', at)) != title.npos; at += 2)
-                        title.insert(at, 1, L'&');
-                }
-            }
-            const int firstKey = FirstHotkey + static_cast<int>(i) * KeysPerAction;
-            const auto registered = std::any_of(bindings_.begin(), bindings_.end(), [firstKey](const Binding& item) {
-                return item.id == firstKey;
-            });
-            if (registered) title += L"\t" + settings_.keys[i].substr(0, settings_.keys[i].find(L','));
-            AppendMenuW(entries, MF_STRING, i + 1, title.c_str());
-        }
-        if (delayed_) add(delayItem, L"Cancel delayed capture");
-        AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
-        add(projectItem, L"Open editable project…");
-        add(compareItem, L"Compare images…");
-        add(historyItem, L"Recent captures…");
-        add(videoSettingsItem, L"Recording settings");
-        add(showVideoItem, L"Show last video in Explorer", !lastVideo_.empty());
-        add(showSavedItem, L"Show last screenshot in Explorer", !lastSaved_.empty());
+        if (delayed_) add(root, delayItem, L"Cancel delayed capture");
+        if (failedSave_) add(root, retryItem, L"Retry last save…");
+        if (delayed_ || failedSave_) separator(root);
+        action(root, Action::Inline);
+        const HMENU modes = submenu(root, L"Capture modes");
+        for (const auto item : {Action::Quick, Action::After, Action::Window, Action::PickWindow, Action::Monitor,
+                                Action::Screen, Action::Scroll, Action::Exact, Action::Repeat,
+                                Action::Area1, Action::Area2, Action::Area3}) action(modes, item);
+        action(root, Action::Record);
+        action(root, Action::ReadText, L"Recognize text (OCR)");
+        separator(root);
+        action(root, Action::EditLast);
+        popup.history = submenu(root, L"Recent captures…");
+        add(popup.history, 0, L"No recent captures", false);
+        const HMENU tools = submenu(root, L"Tools");
+        action(tools, Action::OpenImage);
+        add(tools, projectItem, L"Open editable project…");
+        add(tools, compareItem, L"Compare images…");
+        action(tools, Action::RedactText);
+        separator(tools);
+        add(tools, statusItem, L"Capture status");
+        add(tools, videoSettingsItem, L"Recording settings");
+        const HMENU maintenance = submenu(tools, L"Maintenance");
+        add(maintenance, exportItem, L"Export settings…");
+        add(maintenance, importItem, L"Import settings…");
+        add(maintenance, diagnosticItem, L"Save local diagnostic report…");
+        separator(root);
+        add(root, settingsItem, L"Settings…");
     }
-    AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
-    if (!recording) add(statusItem, L"Capture status");
-    if (failedSave_ && !recording && !scroll_) add(retryItem, L"Retry last save…");
-    add(settingsItem, L"Settings…", !scroll_ && !recording);
-    add(folderItem, L"Open screenshots folder", !scroll_ && !recording);
-    HMENU backup = CreatePopupMenu();
-    if (backup) {
-        AppendMenuW(backup, MF_STRING, exportItem, Tr(L"Export settings…"));
-        AppendMenuW(backup, MF_STRING, importItem, Tr(L"Import settings…"));
-        AppendMenuW(backup, MF_STRING, diagnosticItem, Tr(L"Save local diagnostic report…"));
-        AppendMenuW(entries, MF_POPUP | ((scroll_ || recording) ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(backup), Tr(L"Maintenance"));
-    }
-    AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
-    add(exitItem, L"Exit");
+    add(root, exitItem, L"Exit");
 
     POINT mouse{};
     GetCursorPos(&mouse);
     if (scroll_) KillTimer(hwnd_, ScrollTimer);
     SetForegroundWindow(hwnd_);
-    trayMenuOpen_ = true;
-    const int choice = TrackPopupMenu(entries, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                                      mouse.x, mouse.y, 0, hwnd_, nullptr);
-    trayMenuOpen_ = false;
-    DestroyMenu(entries);
+    trayPopup_ = &popup;
+    const int choice = TrackPopupMenu(root, TPM_RIGHTBUTTON | TPM_RETURNCMD, mouse.x, mouse.y, 0, hwnd_, nullptr);
+    trayPopup_ = nullptr;
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     if (scroll_ && !scroll_->paused && choice != finishItem && choice != cancelItem && choice != exitItem && choice != undoItem)
         SetTimer(hwnd_, ScrollTimer, 220, nullptr);
@@ -1903,12 +1955,12 @@ void App::menu() {
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == statusItem) showOutputStatus();
     else if (choice == retryItem) retrySave();
-    else if (choice == showSavedItem || choice == showVideoItem) {
-        const auto& file = choice == showVideoItem ? lastVideo_ : lastSaved_;
-        PIDLIST_ABSOLUTE item = ILCreateFromPathW(file.c_str());
+    else if (choice == ShowLastVideo || choice == ShowLastScreenshot) {
+        const auto& path = choice == ShowLastVideo ? lastVideo_ : lastSaved_;
+        PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str());
         if (item) { SHOpenFolderAndSelectItems(item, 0, nullptr, 0); ILFree(item); }
     } else if (choice == settingsItem) showSettings();
-    else if (choice == folderItem) {
+    else if (choice == OpenCapturesFolder) {
         if (EnsureFolder(settings_.folder)) ShellExecuteW(hwnd_, L"open", settings_.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         else report(Tr(L"Could not open the screenshots folder."), true);
     } else if (choice == finishItem || choice == cancelItem) endScroll(choice == finishItem);
@@ -1922,36 +1974,9 @@ void App::menu() {
     else if (choice == importItem || choice == exportItem) settingsTransfer(choice == exportItem);
     else if (choice == diagnosticItem) diagnostic();
     else if (choice == exitItem) shutdown();
-    else if (choice == historyItem) {
-        recent = recentFiles();
-        HMENU files = CreatePopupMenu();
-        if (!files) return;
-        if (recent.empty()) AppendMenuW(files, MF_STRING | MF_GRAYED, 0, Tr(L"No recent captures"));
-        constexpr int recentCommands = 6;
-        for (std::size_t i = 0; i < recent.size(); ++i) {
-            HMENU file = CreatePopupMenu();
-            if (!file) break;
-            const auto id = recentBase + i * recentCommands;
-            AppendMenuW(file, MF_STRING, id, Tr(L"Open"));
-            AppendMenuW(file, MF_STRING, id + 1, Tr(L"Copy image"));
-            AppendMenuW(file, MF_STRING, id + 2, Tr(L"Show in Explorer"));
-            AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(file, MF_STRING, id + 3, Tr(L"Copy path"));
-            AppendMenuW(file, MF_STRING, id + 4, Tr(L"Copy filename"));
-            AppendMenuW(file, MF_STRING, id + 5, Tr(L"Copy file"));
-            auto name = recent[i].substr(recent[i].find_last_of(L"\\/") + 1);
-            for (std::size_t p = 0; (p = name.find(L'&', p)) != std::wstring::npos; p += 2) name.insert(p, 1, L'&');
-            AppendMenuW(files, MF_POPUP, reinterpret_cast<UINT_PTR>(file), name.c_str());
-        }
-        trayMenuOpen_ = true;
-        const int selected = TrackPopupMenu(files, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                                            mouse.x, mouse.y, 0, hwnd_, nullptr);
-        trayMenuOpen_ = false;
-        DestroyMenu(files);
-        PostMessageW(hwnd_, WM_NULL, 0, 0);
-        if (selected < recentBase || std::size_t((selected - recentBase) / recentCommands) >= recent.size()) return;
-        const auto& path = recent[(selected - recentBase) / recentCommands];
-        const int command = (selected - recentBase) % recentCommands;
+    else if (choice >= RecentBase && std::size_t((choice - RecentBase) / RecentCommands) < popup.recent.size()) {
+        const auto& path = popup.recent[(choice - RecentBase) / RecentCommands];
+        const int command = (choice - RecentBase) % RecentCommands;
         const auto finishCopy = [&](bool copied) {
             if (!copied) {
                 report(Tr(L"Could not copy the recent capture."), true);
@@ -2034,7 +2059,7 @@ void FillThemes(HWND window, int id, Theme theme) {
 }
 
 void LabelWelcome(HWND window) {
-    SetWindowTextW(window,Tr(L"Welcome to Kadr"));
+    SetWindowTextW(window,Tr(L"Welcome to Vyriz"));
     SetDlgItemTextW(window,IDC_LABEL_LANGUAGE,Tr(L"Interface language"));
     SetDlgItemTextW(window,IDC_WELCOME_LABEL_THEME,Tr(L"Theme"));
     SetDlgItemTextW(window,IDC_WELCOME_HINT,Tr(L"Press Print Screen to capture. Draw with the left button and capture an area with the right button."));
@@ -2648,15 +2673,15 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
                 ShowSettingsPage(window, app->settingsPage_);
                 MessageBoxW(window, jpegInvalid ? Tr(L"Enter a JPEG quality from 1 to 100.")
                                                 : Tr(L"Enter a pen thickness from 1 to 28."),
-                            Tr(L"Settings · Kadr"), MB_OK | MB_ICONINFORMATION);
+                            Tr(L"Settings · Vyriz"), MB_OK | MB_ICONINFORMATION);
                 SetFocus(GetDlgItem(window, jpegInvalid ? IDC_QUALITY : IDC_PEN_SIZE));
                 return TRUE;
             }
             std::wstring problem;
             if (!app->applySettings(update, problem)) {
-                MessageBoxW(window, problem.c_str(), Tr(L"Settings · Kadr"), MB_OK | MB_ICONWARNING);
+                MessageBoxW(window, problem.c_str(), Tr(L"Settings · Vyriz"), MB_OK | MB_ICONWARNING);
             } else {
-                if (!problem.empty()) MessageBoxW(window, problem.c_str(), Tr(L"Hotkeys · Kadr"), MB_OK | MB_ICONINFORMATION);
+                if (!problem.empty()) MessageBoxW(window, problem.c_str(), Tr(L"Hotkeys · Vyriz"), MB_OK | MB_ICONINFORMATION);
                 DestroyWindow(window);
             }
             return TRUE;
@@ -2729,6 +2754,16 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_APP + 3:
         showSettings();
         return 0;
+    case WM_INITMENUPOPUP:
+        if (trayPopup_ && trayPopup_->history == reinterpret_cast<HMENU>(wparam) && !trayPopup_->loaded)
+            fillRecentMenu(*trayPopup_);
+        return 0;
+    case WM_MEASUREITEM:
+        if (trayPopup_ && trayPopup_->menu.measure(*reinterpret_cast<MEASUREITEMSTRUCT*>(lparam))) return TRUE;
+        break;
+    case WM_DRAWITEM:
+        if (trayPopup_ && trayPopup_->menu.draw(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam))) return TRUE;
+        break;
     case TrayMessage:
         if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
             KillTimer(hwnd_, TrayClickTimer);
@@ -2793,9 +2828,9 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
-    default:
-        return DefWindowProcW(hwnd_, message, wparam, lparam);
+    default: break;
     }
+    return DefWindowProcW(hwnd_, message, wparam, lparam);
 }
 
 LRESULT CALLBACK App::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -2818,7 +2853,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\Kadr.Screenshot.1");
     if (!single) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND window = FindWindowW(WindowClass, Title);
+        HWND window = FindWindowW(WindowClass, nullptr);
         if (window) PostMessageW(window, WM_APP + 3, 0, 0);
         CloseHandle(single);
         return 0;

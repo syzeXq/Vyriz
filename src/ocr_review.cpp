@@ -231,7 +231,7 @@ INT_PTR CALLBACK ReviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         state = reinterpret_cast<Review*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
         state->window = window;
-        SetWindowTextW(window, Tr(L"OCR · Kadr"));
+        SetWindowTextW(window, Tr(L"OCR · Vyriz"));
         const std::pair<int, const wchar_t*> labels[]{
             {IDC_OCR_LANG_LABEL, L"OCR language"}, {IDC_OCR_AGAIN, L"Recognize again"}, {IDC_OCR_JOIN, L"Join lines"},
             {IDC_OCR_TEXT_LABEL, L"Recognized text"}, {IDC_OCR_SAVE, L"Save redacted PNG…"}, {IDCANCEL, L"Close"},

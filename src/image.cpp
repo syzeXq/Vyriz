@@ -494,7 +494,7 @@ void PinImage(HINSTANCE instance, Image image) {
     auto item = std::make_unique<Image>(std::move(image));
     RECT client = item->bounds();
     AdjustWindowRectEx(&client, WS_POPUP | WS_BORDER, FALSE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
-    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, type.lpszClassName, L"Kadr",
+    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, type.lpszClassName, L"Vyriz",
         WS_POPUP | WS_BORDER, work.left + 10, work.top + 10, Width(client), Height(client),
         nullptr, nullptr, instance, item.get());
     if (!window) return;

@@ -1,10 +1,14 @@
-# Kadr 4.3.0 user guide
+# Vyriz 4.4.0 user guide
 
 ## Install and set up
 
-Download the ZIP, extract it to a folder you can keep, and run `Kadr-x64.exe` on 64-bit Windows 10 or `Kadr-x86.exe` on 32-bit Windows 10. The welcome dialog offers English, Ukrainian and Russian. Choose Dark, Light or System, then select **Use these settings** or **Customize**. The defaults are English and Dark. To change them later, open **Settings** from the tray icon next to the clock. Double-clicking the icon also opens settings.
+Download the ZIP, extract it to a folder you can keep, and run `Vyriz-x64.exe` on 64-bit Windows 10 or `Vyriz-x86.exe` on 32-bit Windows 10. The welcome dialog offers English, Ukrainian and Russian. Choose Dark, Light or System, then select **Use these settings** or **Customize**. The defaults are English and Dark. To change them later, open **Settings** from the tray icon next to the clock. Double-clicking the icon also opens settings.
 
-The default destination is **Pictures → Kadr**. **Settings → Capture** controls whether to save to disk, copy to the clipboard, show save notifications, start with Windows, and capture with a right-drag. Copy and save are independent. If right-drag is disabled, use **Region** and drag with the left button.
+The default destination is **Pictures → Vyriz**. **Settings → Capture** controls whether to save to disk, copy to the clipboard, show save notifications, start with Windows, and capture with a right-drag. Copy and save are independent. If right-drag is disabled, use **Region** and drag with the left button.
+
+The main tray menu follows the app’s Dark, Light or System appearance. Open **Capture modes** for the other ways to take a screenshot. **Recent captures** lists files and includes the shortcuts to the output folder and the latest video. **Tools** contains image and project opening, comparisons, sensitive-data review, capture status, recording settings and maintenance.
+
+If you are updating from Kadr, exit it before launching Vyriz. Your preferences, shortcuts and save location carry over. Vyriz opens existing **.kadr** projects and uses **.vyriz** for new projects.
 
 ## Capture modes
 
@@ -19,21 +23,21 @@ The default destination is **Pictures → Kadr**. **Settings → Capture** contr
 
 The tray menu also offers **Window under pointer** to outline a window before you click, **Monitor under pointer** to capture a single display, and **Repeat last region** to capture new pixels from the previous coordinates in the current session. The window modes capture what is visible in the window bounds. Move other windows out of the way before capturing.
 
-Press **Esc** to cancel and **Tab** to hide or reveal the editor toolbar. The selection frame shows its pixel dimensions. In **Settings → Advanced**, enable the selection magnifier, include the cursor in still captures, or set a delay of 2, 5 or 10 seconds. Cancel a pending capture from the tray menu. For delayed active-window capture, Kadr uses the window that was active when you pressed the shortcut.
+Press **Esc** to cancel and **Tab** to hide or reveal the editor toolbar. The selection frame shows its pixel dimensions. In **Settings → Advanced**, enable the selection magnifier, include the cursor in still captures, or set a delay of 2, 5 or 10 seconds. Cancel a pending capture from the tray menu. For delayed active-window capture, Vyriz uses the window that was active when you pressed the shortcut.
 
 ### Hotkeys and profiles
 
 Enter multiple shortcuts separated by commas, for example `Ctrl+F9, Ctrl+Shift+F9`. Leave a field blank to disable its shortcut. The capture mode remains in the tray menu. The six default modes are configured under **Capture**. The three additional modes are under **Advanced**.
 
-The main settings are profile 1. In **Advanced → Capture profiles**, choose profile 2 or 3 and set its clipboard, save, folder, format and JPEG options. Blank profile folders inherit the main folder. Add `@2` or `@3` after a shortcut, for example `Ctrl+F9@2`, to use that profile for the capture. Profile 2 starts as copy only. Profile 3 starts as save-only JPEG at quality 95. If Windows reserves **Print Screen**, free it in the Windows keyboard settings or assign another shortcut in Kadr.
+The main settings are profile 1. In **Advanced → Capture profiles**, choose profile 2 or 3 and set its clipboard, save, folder, format and JPEG options. Blank profile folders inherit the main folder. Add `@2` or `@3` after a shortcut, for example `Ctrl+F9@2`, to use that profile for the capture. Profile 2 starts as copy only. Profile 3 starts as save-only JPEG at quality 95. If Windows reserves **Print Screen**, free it in the Windows keyboard settings or assign another shortcut in Vyriz.
 
 ### Scrolling capture
 
 1. Select at least 64 × 64 pixels. Exclude scrollbars, toolbars and sticky headers if possible. Under **Advanced**, enter top or bottom trims in pixels, or enable fixed-edge detection to retry failed alignment with likely sticky content removed.
-2. Wait briefly for the first frame. Scroll downward in small steps and let Kadr match each frame before continuing. The tray tooltip and menu show the accepted frame count and stitched height.
+2. Wait briefly for the first frame. Scroll downward in small steps and let Vyriz match each frame before continuing. The tray tooltip and menu show the accepted frame count and stitched height.
 3. Press **F8** to finish or **Esc** to cancel. **F7** removes the last stitched frame and pauses capture. Scroll back to the previous position, then press **F6** to resume. These commands are also available in the tray.
 
-Keep the content still between scroll steps. Kadr exports the assembled part if it hits the scrolling memory cap. After a display resolution or layout change, start a fresh capture using the new desktop bounds.
+Keep the content still between scroll steps. Vyriz exports the assembled part if it hits the scrolling memory cap. After a display resolution or layout change, start a fresh capture using the new desktop bounds.
 
 ## Annotate images
 
@@ -61,7 +65,7 @@ Use **Shift-click** or **Ctrl-click** to add or remove layers from a selection a
 
 ### Save and reopen editable work
 
-Choose **More actions → Save editable project** to write a `.kadr` file with the original canvas, crop and layers. Choose **Open editable project** in the tray to resume editing. Use **Save image** to export a flattened picture. For projects larger than the window, zoom out or scroll to reach the rest of the canvas. The full canvas is retained for export.
+Choose **More actions → Save editable project** to write a `.vyriz` file with the original canvas, crop and layers. Choose **Tools → Open editable project** in the tray to resume editing. Use **Save image** to export a flattened picture. For projects larger than the window, zoom out or scroll to reach the rest of the canvas. The full canvas is retained for export.
 
 ## Export and reuse
 
@@ -71,29 +75,29 @@ Choose **More actions → Save editable project** to write a `.kadr` file with t
 - **Advanced → Filename template** accepts `{date}`, `{time}`, `{window}` for the current window title, and `{counter}` for the current session’s export number. For example, `Guide_{date}_{counter}`. Existing files are kept with numbered suffixes.
 - **Recent captures** lists recent files from the output folders and files saved during the current session. Open one, copy it, or reveal it in Explorer. Choose **Open screenshots folder** to browse the main folder directly.
 - **More actions → Pin above other windows** displays the current image above the desktop. Drag it by the image and close it with **Esc** or right-click.
-- **Compare images** in the tray lets you choose two local images. Kadr compares RGB pixels at matching coordinates, reports the changed count, and highlights changes in pink. You can save a lossless difference image and view it in a pinned window.
+- **Tools → Compare images** in the tray lets you choose two local images. Vyriz compares RGB pixels at matching coordinates, reports the changed count, and highlights changes in pink. You can save a lossless difference image and view it in a pinned window.
 
 ### Reopen, organize and reuse captures
 
 - In the tray, select **Edit last capture** to reopen the latest capture. You can assign it a shortcut in **Settings → Capture → Record shortcut**.
-- In **Settings → Advanced**, turn on **Keep the last unsaved capture in memory** to reopen a capture you only copied or did not export. Kadr retains one image until the next capture or exit. The cache uses up to 64 MiB, or the layer and undo memory limit if it is lower.
+- In **Settings → Advanced**, turn on **Keep the last unsaved capture in memory** to reopen a capture you only copied or did not export. Vyriz retains one image until the next capture or exit. The cache uses up to 64 MiB, or the layer and undo memory limit if it is lower.
 - Turn on **Save captures in year/month folders** in **Advanced** to sort automatic saves and **Ctrl + S** under folders like **2026/12**. **Save image as** still uses the path you choose. The same setting applies to all capture profiles and their own folders.
 - In **Recent captures**, expand a filename and choose **Copy path** or **Copy filename** to paste text. Choose **Copy file** to paste the file into Explorer, or **Copy image** to paste the pixels into an editor.
 - The capture toolbar shows the active profile and its output, for example **Profile 1 · Clipboard + PNG**. If you set a capture delay, a countdown appears near the top-right of the current monitor. Use **Cancel delayed capture** in the tray to stop it.
 
 ### Recognize text locally
 
-Press **Ctrl + Alt + T** or choose **Read text from region (OCR)** in the tray. Left-drag a region and release. In the editor, **More actions → Recognize text (OCR)** reads the current canvas or its crop. Change the hotkey in **Settings → Capture → Record shortcut**.
+Press **Ctrl + Alt + T** or choose **Recognize text (OCR)** in the tray. Left-drag a region and release. In the editor, **More actions → Recognize text (OCR)** reads the current canvas or its crop. Change the hotkey in **Settings → Capture → Record shortcut**.
 
 - Review or edit the result. **Join lines** combines it into a paragraph. **Copy text** copies the current contents of the edit field.
-- Choose **Automatic (Windows)** or an installed OCR language. **Recognize again** re-runs OCR on the same frozen image. Kadr remembers the language after successful recognition.
+- Choose **Automatic (Windows)** or an installed OCR language. **Recognize again** re-runs OCR on the same frozen image. Vyriz remembers the language after successful recognition.
 - In Windows 10, use **Settings → Time & Language → Language** to install OCR language components. Windows supplies the available OCR languages.
 
 ### Review sensitive data
 
-Choose **Review sensitive data** in the OCR window or editor. You can also choose **Review sensitive data from region** in the tray. Kadr suggests likely email addresses, phone numbers, and IPv4 addresses. Select a row to locate it in the preview and check each item to cover. Review the full image for text OCR may have missed. The editor's **Opaque redaction** tool can cover regions manually.
+Choose **Review sensitive data** in the OCR window or editor. You can also choose **Tools → Review sensitive data from region** in the tray. Vyriz suggests likely email addresses, phone numbers, and IPv4 addresses. Select a row to locate it in the preview and check each item to cover. Review the full image for text OCR may have missed. The editor's **Opaque redaction** tool can cover regions manually.
 
-Use **Copy redacted image** or **Save redacted PNG** to share a flattened copy with the checked areas covered. OCR uses local Windows components. Kadr removes the temporary image and result files after recognition.
+Use **Copy redacted image** or **Save redacted PNG** to share a flattened copy with the checked areas covered. OCR uses local Windows components. Vyriz removes the temporary image and result files after recognition.
 
 [Microsoft’s Windows OCR language instructions](https://learn.microsoft.com/en-us/windows/powertoys/text-extractor#supported-languages)
 
@@ -101,15 +105,15 @@ Use **Copy redacted image** or **Save redacted PNG** to share a flattened copy w
 
 **Settings → Appearance** controls theme, panel and accent colors, the default pen and thickness, and independent fonts for the toolbar and annotations. Choose an installed font or a local **TTF / OTF** file you can use on Windows. Keep the file at the chosen path. The default is the Windows Segoe UI font. **Advanced** controls toolbar button size and position. **Toolbar buttons** shows, hides and reorders the tools. More actions, Done and Close stay available.
 
-**Settings → Image → Import size** sets a proportional limit of 2, 4, 8, 16 or 32 MP, or **Original if it fits**. A 32-bit pixel buffer needs about 4 bytes per pixel. At 8 MP that is about 32 MB. Kadr caps a single decoded buffer at 192 MiB. **Advanced → Layer / undo memory** limits inserted images and retained undo history to 16–192 MiB, with 96 MiB by default. Raise that limit for large layers if memory allows. When the undo budget is reached, older changes are discarded. For routine captures on a 2 GB PC, the default PNG and import limit are good starting points.
+**Settings → Image → Import size** sets a proportional limit of 2, 4, 8, 16 or 32 MP, or **Original if it fits**. A 32-bit pixel buffer needs about 4 bytes per pixel. At 8 MP that is about 32 MB. Vyriz caps a single decoded buffer at 192 MiB. **Advanced → Layer / undo memory** limits inserted images and retained undo history to 16–192 MiB, with 96 MiB by default. Raise that limit for large layers if memory allows. When the undo budget is reached, older changes are discarded. For routine captures on a 2 GB PC, the default PNG and import limit are good starting points.
 
-Settings live at `%LOCALAPPDATA%\Kadr\settings.ini`. The tray’s **Maintenance** menu exports and imports them as a local INI file. That file records paths, so update folder or custom font paths after moving it to another computer. Choose **Save local diagnostic report** to save the version, architecture, display sizes, capture mode, output format and save status as a text file. Review or share it manually if needed.
+Settings live at `%LOCALAPPDATA%\Kadr\settings.ini`. **Tools → Maintenance** in the tray exports and imports them as a local INI file. That file records paths, so update folder or custom font paths after moving it to another computer. Choose **Save local diagnostic report** to save the version, architecture, display sizes, capture mode, output format and save status as a text file. Review or share it manually if needed.
 
 If settings or an image format fail, verify the save folder is writable and check free disk space. If a display change interrupts capture, press the shortcut again. If OCR cannot start, check the Windows OCR language features and whether local policy allows Windows PowerShell.
 
 ## Zoom and open an image
 
-Choose **Open image** from the tray to edit a PNG, JPEG, BMP or TIFF. It opens in a resizable window and starts fitted to the available space. Editable projects use the same window. Save a new image with **Ctrl + S** or choose the filename and format with **Ctrl + Shift + S**. Use **Save editable project** to keep the layers. The window title identifies images reduced to fit the decoding budget.
+Choose **Tools → Open image** from the tray to edit a PNG, JPEG, BMP or TIFF. It opens in a resizable window and starts fitted to the available space. Editable projects use the same window. Save a new image with **Ctrl + S** or choose the filename and format with **Ctrl + Shift + S**. Use **Save editable project** to keep the layers. The window title identifies images reduced to fit the decoding budget.
 
 - **Ctrl + wheel** zooms toward the pointer. **Ctrl + +** and **Ctrl + −** zoom from the center.
 - **Ctrl + 0** restores 100%. **Ctrl + F** fits the canvas. Both are also in **More actions → View**.
@@ -119,37 +123,37 @@ Choose **Open image** from the tray to edit a PNG, JPEG, BMP or TIFF. It opens i
 ### Colors, pixel grid and original preview
 
 - Press **I** or open **More actions → Colors → Pick color from canvas**. Click a pixel to sample the color or press **Esc** to cancel.
-- **More actions → Colors → Edit HEX color** accepts a six-digit RGB value such as **#00A5FF**. The chosen color applies to the selected annotation if it can be recolored, or becomes the pen color. **Recent colors** keeps up to eight colors until Kadr exits.
+- **More actions → Colors → Edit HEX color** accepts a six-digit RGB value such as **#00A5FF**. The chosen color applies to the selected annotation if it can be recolored, or becomes the pen color. **Recent colors** keeps up to eight colors until Vyriz exits.
 - Use **Ctrl + G** or **More actions → View → Pixel grid**. Zoom to **600%** or higher to see the boundaries between pixels.
 - Hold **O** to preview the original pixels, then release it to see your edits. **View → Show original** keeps the preview visible until you select it again or press **Esc**. Copying or saving still exports the edited image.
 
 ## Exact and saved regions
 
-1. Choose **Exact region** from the tray and enter the top-left **X/Y**, width and height in screen pixels. Coordinates can be negative on a display to the left of or above the primary display.
+1. Choose **Capture modes → Exact region** from the tray and enter the top-left **X/Y**, width and height in screen pixels. Coordinates can be negative on a display to the left of or above the primary display.
 2. Use custom dimensions or a size preset. Square and 16:9 derive the height from the entered width. Choose a save slot and name to reuse the region.
 3. Apply to preview the outline. **Arrow keys** move it by one pixel and **Shift + arrow** moves it by ten. **Enter** captures and **Esc** cancels.
 
-You can save three named regions and assign each a hotkey and output profile. A saved region captures immediately on the same display layout. After a change to the layout, Kadr prompts you to verify the coordinates and preview the region. Use **Exact region** to overwrite a slot.
+You can save three named regions and assign each a hotkey and output profile. A saved region captures immediately on the same display layout. After a change to the layout, Vyriz prompts you to verify the coordinates and preview the region. Use **Exact region** to overwrite a slot.
 
 ## Record a shortcut
 
-Open **Settings → Capture → Record shortcut**. Pick the action, focus the **Shortcut** field and press the combination. Choose a capture profile and decide whether to append the binding or replace the action's list. Choose **Apply**, then **Save** in Settings. Kadr checks for duplicates and shortcuts that Windows reserves or another application owns. The comma-separated fields remain available.
+Open **Settings → Capture → Record shortcut**. Pick the action, focus the **Shortcut** field and press the combination. Choose a capture profile and decide whether to append the binding or replace the action's list. Choose **Apply**, then **Save** in Settings. Vyriz checks for duplicates and shortcuts that Windows reserves or another application owns. The comma-separated fields remain available.
 
 ## Screen recording
 
-Press **Ctrl + Alt + R** or choose **Record screen** from the tray. Pick a region, the monitor under the pointer at confirmation, or the whole desktop. For a region, left-drag and release. The icon tooltip shows the elapsed time. Press the shortcut again or select **Stop recording** to finalize the file. Use **Show last video in Explorer** to find it.
+Press **Ctrl + Alt + R** or choose **Record screen** from the tray. Pick a region, the monitor under the pointer at confirmation, or the whole desktop. For a region, left-drag and release. The icon tooltip shows the elapsed time. Press the shortcut again or select **Stop recording** to finalize the file. Use **Recent captures → Show last video in Explorer** to find it.
 
-**Recording settings** in the tray saves defaults. The start dialog also offers a one-time override. Set a maximum width and height, using **0** on an axis to remove that limit. Kadr fits the capture within the requested dimensions, preserves its proportions, and rounds to even dimensions. The FPS range is 1–60. Set a duration limit, include the pointer and choose a destination folder. By default, videos go to the screenshots folder. **Advanced → Recording hotkey** changes the start and stop shortcut.
+**Tools → Recording settings** in the tray saves defaults. The start dialog also offers a one-time override. Set a maximum width and height, using **0** on an axis to remove that limit. Vyriz fits the capture within the requested dimensions, preserves its proportions, and rounds to even dimensions. The FPS range is 1–60. Set a duration limit, include the pointer and choose a destination folder. By default, videos go to the screenshots folder. **Advanced → Recording hotkey** changes the start and stop shortcut.
 
 - **Low load** starts with MPEG-4 in MP4, up to 854 × 480, 10 FPS, 1,600 kb/s and one encoder thread. For an older CPU, a tightly selected region also reduces the work required to read the desktop.
 - **Standard** uses up to 1280 × 720 and 24 FPS. MPEG-4 and H.264 use the bitrate field. Motion JPEG uses its quality field, where 2 is highest and 31 is smallest.
 - **Motion JPEG (MOV)** compresses each frame separately. Files can be large. **H.264 software** and **H.264 hardware** use Windows Media Foundation. Hardware encoding requires a compatible driver and encoder. The MPEG-4 and Motion JPEG options work without a dedicated graphics card.
 - **Audio input** lists DirectShow capture devices. Pick a microphone or Stereo Mix if your Windows audio driver exposes it. Choose **Off** for silent recording. One audio input is recorded at a time.
 
-The ZIP includes the recorder for each architecture. Keep the matching recorder executable next to Kadr. If the display configuration changes, Kadr stops recording and finalizes the video. When the encoder reports a failure, Kadr shows the log path and keeps a partial file when it has captured data.
+The ZIP includes the recorder for each architecture. Keep the matching recorder executable next to Vyriz. If the display configuration changes, Vyriz stops recording and finalizes the video. When the encoder reports a failure, Vyriz shows the log path and keeps a partial file when it has captured data.
 
 ### Capture status and editing during a display change
 
-**Capture status** in the tray reports clipboard and file results separately. It shows the latest saved screenshot and any files still in the queue. If a file cannot be saved, **Retry last save** keeps one failed screenshot in memory and lets you choose a new folder. **Show last screenshot in Explorer** selects the newest file saved in the current session.
+**Tools → Capture status** in the tray reports clipboard and file results separately. It shows the latest saved screenshot and any files still in the queue. If a file cannot be saved, **Retry last save** keeps one failed screenshot in memory and lets you choose a new folder. **Recent captures → Show last screenshot in Explorer** selects the newest file saved in the current session.
 
 During a display change, an editor with annotations or an already selected editing region moves into a normal window. The original canvas, layers and history remain available. Use the scrollbars to reach edges outside the window. An unfinished capture selection can be restarted on the new display layout.

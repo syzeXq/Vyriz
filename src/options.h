@@ -14,7 +14,7 @@ struct AdvancedOptions {
     int delay = 0, scrollTop = 0, scrollBottom = 0, exportSize = 100, exportWidth = 0;
     int memoryMiB = 96, toolbarSize = 32;
     bool autoTrim = false, dateFolders = false, keepUnsaved = false;
-    std::wstring filename = L"Kadr_{date}_{time}";
+    std::wstring filename = L"Vyriz_{date}_{time}";
     std::wstring toolbar;
     std::array<CaptureProfile, 2> profiles{{{true, false, {}, {}}, {false, true, {}, {ImageFormat::Jpeg, 95}}}};
 };

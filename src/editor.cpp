@@ -589,11 +589,11 @@ ImportedImage LoadInsertion(HWND owner, int megapixels) {
     auto result = LoadPicture(filename, megapixels);
     if (!result.image)
         MessageBoxW(owner, Tr(L"Could not open the image. Check its format and available memory."),
-                    L"Kadr", MB_OK | MB_ICONWARNING);
+                    L"Vyriz", MB_OK | MB_ICONWARNING);
     return result;
 }
 
-constexpr wchar_t Projects[] = L"Kadr project (*.kadr)\0*.kadr\0";
+constexpr wchar_t Projects[] = L"Vyriz project (*.vyriz)\0*.vyriz\0";
 constexpr char ProjectMagic[]{'K','A','D','R',4,0,0,0};
 
 class ProjectFile {
@@ -1270,7 +1270,7 @@ struct Editor {
         panning = false;
         project = windowed = true;
         screen = current;
-        positionDocumentWindow(documentTitle.empty() ? Tr(L"Kadr — preserved capture") : documentTitle.c_str());
+        positionDocumentWindow(documentTitle.empty() ? Tr(L"Vyriz — preserved capture") : documentTitle.c_str());
     }
 
     void paintGrid(HDC dc, RECT dirty) const {
@@ -1459,14 +1459,14 @@ struct Editor {
                 return layer->image == active.image;
             });
             if (!used && trackedBytes(false) + active.image->bytes() > limit) {
-                MessageBoxW(hwnd, Tr(L"Imported images reach the editor memory limit."), L"Kadr", MB_OK | MB_ICONWARNING);
+                MessageBoxW(hwnd, Tr(L"Imported images reach the editor memory limit."), L"Vyriz", MB_OK | MB_ICONWARNING);
                 return;
             }
         }
         if (!rendered && active.tool != Tool::Crop) {
             rendered = original.crop(original.bounds());
             if (!rendered) {
-                MessageBoxW(hwnd, Tr(L"Not enough memory to edit the screenshot."), L"Kadr", MB_ICONWARNING);
+                MessageBoxW(hwnd, Tr(L"Not enough memory to edit the screenshot."), L"Vyriz", MB_ICONWARNING);
                 return;
             }
         }
@@ -1685,16 +1685,16 @@ struct Editor {
     }
 
     void copyProject() {
-        auto path = PickPath(hwnd, true, Projects, L"kadr");
+        auto path = PickPath(hwnd, true, Projects, L"vyriz");
         if (hwnd && !path.empty() && !SaveProject(path, original, baseCrop, layers))
-            MessageBoxW(hwnd, Tr(L"Could not save the project."), L"Kadr", MB_ICONWARNING);
+            MessageBoxW(hwnd, Tr(L"Could not save the project."), L"Vyriz", MB_ICONWARNING);
     }
 
     void deliver(EditorResult result) {
         if (!hwnd) return;
         auto snapshot = image().crop(outputArea());
         if (!snapshot) {
-            MessageBoxW(hwnd, Tr(L"Could not create an image from the current selection."), L"Kadr", MB_ICONWARNING);
+            MessageBoxW(hwnd, Tr(L"Could not create an image from the current selection."), L"Vyriz", MB_ICONWARNING);
             return;
         }
         callback(result, std::move(snapshot), {});
@@ -1703,7 +1703,7 @@ struct Editor {
     void paste() {
         auto image = ClipboardImage(hwnd, importMegapixels);
         if (!image) {
-            MessageBoxW(hwnd, Tr(L"The clipboard does not contain a supported image."), L"Kadr", MB_ICONINFORMATION);
+            MessageBoxW(hwnd, Tr(L"The clipboard does not contain a supported image."), L"Vyriz", MB_ICONINFORMATION);
             return;
         }
         const auto area = outputArea();
@@ -1859,7 +1859,7 @@ struct Editor {
                 applyColor(choice);
                 return;
             }
-            MessageBoxW(hwnd, Tr(L"Enter six hexadecimal digits, for example #00A5FF."), L"Kadr", MB_ICONINFORMATION);
+            MessageBoxW(hwnd, Tr(L"Enter six hexadecimal digits, for example #00A5FF."), L"Vyriz", MB_ICONINFORMATION);
         }
     }
 
@@ -2222,7 +2222,7 @@ struct Editor {
                 return;
             }
             if (mode == Mode::Scroll && (Width(chosen) < 64 || Height(chosen) < 64)) {
-                MessageBoxW(hwnd, Tr(L"Select a region of at least 64 × 64 pixels for scrolling capture."), L"Kadr",
+                MessageBoxW(hwnd, Tr(L"Select a region of at least 64 × 64 pixels for scrolling capture."), L"Vyriz",
                             MB_OK | MB_ICONINFORMATION);
                 if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
                 return;
@@ -2457,28 +2457,28 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->outputLabel = input.outputLabel;
     if (document) {
         state->original = std::move(document);
-        state->documentTitle = Tr(L"Kadr — last capture");
+        state->documentTitle = Tr(L"Vyriz — last capture");
     } else if (input.picture) {
         auto picture = LoadPicture(input.file.c_str(), 0);
         state->original = std::move(picture.image);
         if (!state->original) {
             MessageBoxW(nullptr, Tr(L"Could not open the image. Check its format and available memory."),
-                        L"Kadr", MB_OK | MB_ICONWARNING);
+                        L"Vyriz", MB_OK | MB_ICONWARNING);
             return;
         }
         const auto nameStart = input.file.find_last_of(L"\\/");
-        state->documentTitle = L"Kadr — " + input.file.substr(nameStart == input.file.npos ? 0 : nameStart + 1);
+        state->documentTitle = L"Vyriz — " + input.file.substr(nameStart == input.file.npos ? 0 : nameStart + 1);
         if (picture.scaled) state->documentTitle += Tr(L" (scaled to fit memory)");
     } else if (state->project) {
         if (!ReadProject(input.file, state->original, state->baseCrop, state->layers, options.memoryMiB)) {
-            MessageBoxW(nullptr, Tr(L"Could not open the project within the editor memory limit."), L"Kadr", MB_OK | MB_ICONWARNING);
+            MessageBoxW(nullptr, Tr(L"Could not open the project within the editor memory limit."), L"Vyriz", MB_OK | MB_ICONWARNING);
             return;
         }
         if (!state->layers.empty()) {
             state->rendered = state->original.crop(state->original.bounds());
             if (!state->rendered) { callback(EditorResult::Failed, {}, {}); return; }
         }
-        state->documentTitle = Tr(L"Kadr — editable project");
+        state->documentTitle = Tr(L"Vyriz — editable project");
     } else state->original = Image::Capture(state->screen, options.cursor && mode != Mode::Scroll &&
         mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive);
     if (!state->original) { callback(EditorResult::Failed, {}, {}); return; }
@@ -2530,7 +2530,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     type.hCursor = LoadCursorW(nullptr, IDC_CROSS);
     type.lpszClassName = EditorClass;
     RegisterClassExW(&type);
-    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, EditorClass, Tr(L"Kadr — capture"),
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, EditorClass, Tr(L"Vyriz — capture"),
                                 WS_POPUP, state->screen.left, state->screen.top,
                                 std::min(state->original.width, Width(state->screen)),
                                 std::min(state->original.height, Height(state->screen)),
