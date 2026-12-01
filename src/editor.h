@@ -4,8 +4,8 @@
 #include "appearance.h"
 #include <memory>
 
-enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick, Exact };
-enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record };
+enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick, Exact, ReadText, ReviewSensitive };
+enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record, ReviewSensitive };
 struct EditorInput {
     std::wstring file;
     bool picture = false;
@@ -19,5 +19,6 @@ void FocusEditor();
 void RefreshEditorDisplay();
 void CloseEditor();
 bool IsEditorOpen();
+HWND GetEditorWindow();
 const wchar_t* ToolbarLabel(int index);
 int ConfigurableTools();

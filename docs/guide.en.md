@@ -1,4 +1,4 @@
-# Kadr 4.1.0 user guide
+# Kadr 4.2.0 user guide
 
 ## Install and set up
 
@@ -75,9 +75,17 @@ Choose **More actions → Save editable project** to write a `.kadr` file with t
 
 ### Recognize text locally
 
-Choose **More actions → Recognize text (OCR)** to read the current canvas or crop. For a smaller text area, crop it first. Windows OCR copies the recognized text to the clipboard. Kadr uses the OCR pack matching Windows language preferences when available, so the interface language and OCR language can differ.
+Press **Ctrl + Alt + T** or choose **Read text from region (OCR)** in the tray. Left-drag a region and release. In the editor, **More actions → Recognize text (OCR)** reads the current canvas or its crop. Change the hotkey in **Settings → Capture → Record shortcut**.
 
-In Windows 10, use **Settings → Time & Language → Language → Add a preferred language**. Install the language components that include OCR and move the desired language higher in the Windows list. Recognize crisp, legible text for better results. OCR runs when requested and uses Windows PowerShell and a temporary local image that is removed after processing.
+- Review or edit the result. **Join lines** combines it into a paragraph. **Copy text** copies the current contents of the edit field.
+- Choose **Automatic (Windows)** or an installed OCR language. **Recognize again** re-runs OCR on the same frozen image. Kadr remembers the language after successful recognition.
+- In Windows 10, use **Settings → Time & Language → Language** to install OCR language components. Windows supplies the available OCR languages.
+
+### Review sensitive data
+
+Choose **Review sensitive data** in the OCR window or editor. You can also choose **Review sensitive data from region** in the tray. Kadr suggests likely email addresses, phone numbers, and IPv4 addresses. Select a row to locate it in the preview and check each item to cover. Review the full image for text OCR may have missed. The editor's **Opaque redaction** tool can cover regions manually.
+
+Use **Copy redacted image** or **Save redacted PNG** to share a flattened copy with the checked areas covered. OCR uses local Windows components. Kadr removes the temporary image and result files after recognition.
 
 [Microsoft’s Windows OCR language instructions](https://learn.microsoft.com/en-us/windows/powertoys/text-extractor#supported-languages)
 

@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 #include <commdlg.h>
+#include <commctrl.h>
 #include <dlgs.h>
 #include "../src/resource.h"
 
@@ -296,6 +297,186 @@ void TestEditor(HWND tray, const std::wstring& folder, const std::wstring& confi
     PostMessageW(fromShortcut, WM_KEYDOWN, VK_ESCAPE, 0);
 }
 
+LRESULT CALLBACK OcrBackdrop(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
+    PAINTSTRUCT paint{};
+    const HDC dc = BeginPaint(window, &paint);
+    FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    HFONT font = CreateFontW(-34, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    const auto old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0, 0, 0));
+    int y = 238;
+    for (const auto* line : {L"CHECK 7029", L"owner@example.org", L"+1 (202) 555-0104", L"198.51.100.17"}) {
+        TextOutW(dc, 175, y, line, int(wcslen(line)));
+        y += 46;
+    }
+    SelectObject(dc, old);
+    DeleteObject(font);
+    EndPaint(window, &paint);
+    return 0;
+}
+
+bool WaitForReview(HWND dialog) {
+    const auto deadline = GetTickCount64() + 25000;
+    while (IsWindow(dialog) && GetTickCount64() < deadline) {
+        if (ControlText(dialog, IDC_OCR_STATUS).find(L"Recognized language") == 0) return true;
+        Pump(80);
+    }
+    std::wprintf(L"OCR review status: %ls\n", ControlText(dialog, IDC_OCR_STATUS).c_str());
+    return false;
+}
+
+std::wstring ClipboardText() {
+    if (!OpenClipboard(nullptr)) return {};
+    HGLOBAL data = GetClipboardData(CF_UNICODETEXT);
+    const auto* text = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
+    auto value = text ? std::wstring(text) : L"";
+    if (text) GlobalUnlock(data);
+    CloseClipboard();
+    return value;
+}
+
+bool RedactionRows() {
+    if (!OpenClipboard(nullptr)) return false;
+    HGLOBAL data = GetClipboardData(CF_DIB);
+    const auto* bmp = data ? static_cast<const BITMAPINFOHEADER*>(GlobalLock(data)) : nullptr;
+    bool ok = false;
+    if (bmp && bmp->biBitCount == 32 && bmp->biWidth == 484 && bmp->biHeight == 240) {
+        const auto* pixels = reinterpret_cast<const DWORD*>(reinterpret_cast<const BYTE*>(bmp) + bmp->biSize);
+        const auto longestRun = [&](int first, int limit) {
+            int longest = 0;
+            for (int y = first; y < limit; ++y) {
+                const auto* row = pixels + std::size_t(bmp->biHeight - 1 - y) * bmp->biWidth;
+                int run = 0;
+                for (int x = 0; x < bmp->biWidth; ++x) {
+                    run = (row[x] & 0xffffff) == 0 ? run + 1 : 0;
+                    longest = std::max(longest, run);
+                }
+            }
+            return longest;
+        };
+        ok = longestRun(65, 116) >= 100 && longestRun(116, 162) < 50 && longestRun(162, 208) < 50;
+    }
+    if (bmp) GlobalUnlock(data);
+    CloseClipboard();
+    return ok;
+}
+
+HWND WaitOwnedPicker(HWND owner) {
+    const auto deadline = GetTickCount64() + 8000;
+    do {
+        for (HWND dialog = nullptr; (dialog = FindWindowExW(nullptr, dialog, L"#32770", nullptr));) {
+            if (GetWindow(dialog, GW_OWNER) == owner && IsWindowVisible(dialog)) return dialog;
+        }
+        Pump(30);
+    } while (GetTickCount64() < deadline);
+    return nullptr;
+}
+
+void TestOcr(HWND tray, const std::wstring& folder, const std::wstring& config, SIZE desktop) {
+    WNDCLASSW type{};
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpfnWndProc = OcrBackdrop;
+    type.lpszClassName = L"Kadr.OcrTestBackdrop";
+    RegisterClassW(&type);
+    const auto backdrop = CreateWindowExW(WS_EX_TOPMOST, type.lpszClassName, L"OCR test image", WS_POPUP | WS_VISIBLE,
+                                          0, 0, desktop.cx, desktop.cy, nullptr, nullptr, type.hInstance, nullptr);
+    Check(backdrop != nullptr, "OCR test image shown on the desktop");
+    SetForegroundWindow(backdrop);
+    UpdateWindow(backdrop);
+    Pump(220);
+
+    INPUT keys[6]{};
+    for (auto& key : keys) key.type = INPUT_KEYBOARD;
+    constexpr WORD hotkey[]{VK_CONTROL, VK_MENU, 'T'};
+    for (int i = 0; i < 3; ++i) {
+        keys[i].ki.wVk = keys[5 - i].ki.wVk = hotkey[i];
+        keys[5 - i].ki.dwFlags = KEYEVENTF_KEYUP;
+    }
+    Check(SendInput(6, keys, sizeof(INPUT)) == 6, "Ctrl+Alt+T pressed");
+    auto editor = Await(L"Kadr.Editor", nullptr, 5000);
+    Check(editor != nullptr, "real OCR hotkey opens region selection");
+    Pump(220);
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(155, 215));
+    SendMessageW(editor, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(638, 454));
+    PostMessageW(editor, WM_LBUTTONUP, 0, MAKELPARAM(638, 454));
+    auto dialog = Await(nullptr, L"OCR · Kadr");
+    Check(dialog != nullptr, "OCR result dialog opens");
+    ShowWindow(backdrop, SW_HIDE);
+    Check(WaitForReview(dialog), "Windows OCR completed");
+    const auto original = ControlText(dialog, IDC_OCR_TEXT);
+    Check(original.find(L"7029") != original.npos && original.find(L"\r\n") != original.npos,
+          "recognized text preserves line breaks");
+
+    const auto languages = SendDlgItemMessageW(dialog, IDC_OCR_LANGUAGE, CB_GETCOUNT, 0, 0);
+    Check(languages > 1, "installed OCR languages listed alongside automatic mode");
+    int english = -1;
+    for (LRESULT i = 1; i < languages; ++i) {
+        wchar_t label[256]{};
+        SendDlgItemMessageW(dialog, IDC_OCR_LANGUAGE, CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(label));
+        if (std::wstring(label).find(L"(en-US)") != std::wstring::npos) { english = int(i); break; }
+    }
+    Check(english > 0, "English language pack available for the test");
+    SendDlgItemMessageW(dialog, IDC_OCR_LANGUAGE, CB_SETCURSEL, english, 0);
+    SendMessageW(dialog, WM_COMMAND, IDC_OCR_AGAIN, 0);
+    Check(WaitForReview(dialog) && ControlText(dialog, IDC_OCR_TEXT).find(L"7029") != original.npos,
+          "explicit language recognizes the same frozen region");
+    SendMessageW(dialog, WM_COMMAND, IDC_OCR_JOIN, 0);
+    Check(ControlText(dialog, IDC_OCR_TEXT).find(L"\r\n") == original.npos, "join lines produces one paragraph");
+    const std::wstring edited = L"Edited OCR 7029";
+    const auto textEntry = GetDlgItem(dialog, IDC_OCR_TEXT);
+    SendMessageW(textEntry, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(edited.c_str()));
+    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+    Check(ClipboardText() == edited, "copy uses the edited text");
+
+    SendMessageW(dialog, WM_COMMAND, IDC_OCR_SWITCH, 0);
+    const auto list = GetDlgItem(dialog, IDC_OCR_FRAGMENTS);
+    Check(IsWindowVisible(list) && SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) == 3,
+          "email, phone and IPv4 each have a review item");
+    Check(!IsWindowEnabled(GetDlgItem(dialog, IDOK)) && !IsWindowEnabled(GetDlgItem(dialog, IDC_OCR_SAVE)),
+          "redacted output requires explicit selection");
+    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+    Check(ClipboardText() == edited, "unchecked results leave the clipboard untouched");
+
+    // The first item is selected by Kadr. Space toggles its check box.
+    SendMessageW(list, WM_KEYDOWN, VK_SPACE, 0);
+    SendMessageW(list, WM_KEYUP, VK_SPACE, 0);
+    Pump(100);
+    Check(IsWindowEnabled(GetDlgItem(dialog, IDOK)), "confirming email enables output");
+    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+    Check(RedactionRows(), "copy covers the confirmed email while preserving phone and IPv4 pixels");
+
+    PostMessageW(dialog, WM_COMMAND, IDC_OCR_SAVE, 0);
+    const auto picker = WaitOwnedPicker(dialog);
+    Check(picker != nullptr, "redacted PNG save dialog opens");
+    HWND filename = nullptr;
+    for (int i = 0; i < 30 && !filename; ++i) {
+        filename = GetDlgItem(picker, edt1);
+        if (!filename) EnumChildWindows(picker, FindFileEdit, reinterpret_cast<LPARAM>(&filename));
+        if (!filename) Pump(30);
+    }
+    Check(filename != nullptr, "PNG save dialog has a filename input");
+    const auto path = folder + L"\\redacted.png";
+    SendMessageW(filename, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(path.c_str()));
+    PostMessageW(picker, WM_COMMAND, IDOK, 0);
+    for (int i = 0; i < 36 && ControlText(dialog, IDC_OCR_STATUS) != L"Redacted PNG saved."; ++i) Pump(55);
+    FILE* file = _wfopen(path.c_str(), L"rb");
+    unsigned char header[8]{};
+    const bool png = file && fread(header, 1, sizeof(header), file) == sizeof(header) &&
+        header[0] == 0x89 && header[1] == 'P' && header[2] == 'N' && header[3] == 'G';
+    if (file) fclose(file);
+    Check(png, "confirmed redaction saves as PNG");
+    SendMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
+    Pump(220);
+    wchar_t savedLanguage[88]{};
+    GetPrivateProfileStringW(L"Kadr", L"OcrLanguage", L"", savedLanguage, 88, config.c_str());
+    Check(std::wstring(savedLanguage) == L"en-US", "chosen OCR language persists");
+    DestroyWindow(backdrop);
+    Check(IsWindow(tray), "tray stays alive after review");
+}
+
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -380,7 +561,8 @@ int wmain(int argc, wchar_t** argv) {
     Check(!IsWindow(editor) && ImageCopied(), "copy after display change includes original annotation");
     Check(!FirstVideo(folder, L".png").empty(), "save after display change produces a PNG");
 
-    if (codec < 0) TestEditor(tray, folder, config);
+    if (codec == -2) TestOcr(tray, folder, config, {width, height});
+    else if (codec < 0) TestEditor(tray, folder, config);
     else {
         SetForegroundWindow(backdrop);
         SetTimer(backdrop, 1, 100, nullptr);

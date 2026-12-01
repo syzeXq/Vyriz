@@ -1,5 +1,6 @@
 #pragma code_page(65001)
 #include <windows.h>
+#include <commctrl.h>
 #include "resource.h"
 
 IDI_KADR ICON "kadr.ico"
@@ -126,8 +127,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 4,1,0,0
-PRODUCTVERSION 4,1,0,0
+FILEVERSION 4,2,0,0
+PRODUCTVERSION 4,2,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -138,8 +139,8 @@ BEGIN
             VALUE "FileDescription", "Kadr screenshot editor\0"
             VALUE "InternalName", "Kadr\0"
             VALUE "ProductName", "Kadr\0"
-            VALUE "ProductVersion", "4.1.0\0"
-            VALUE "FileVersion", "4.1.0\0"
+            VALUE "ProductVersion", "4.2.0\0"
+            VALUE "FileVersion", "4.2.0\0"
         END
     END
     BLOCK "VarFileInfo"
@@ -223,4 +224,25 @@ BEGIN
     PUSHBUTTON "Reset", IDC_TOOLBAR_ALL, 188, 116, 86, 17
     DEFPUSHBUTTON "Apply", IDOK, 123, 201, 72, 18
     PUSHBUTTON "Cancel", IDCANCEL, 201, 201, 73, 18
+END
+
+IDD_OCR_REVIEW DIALOGEX 0, 0, 406, 276
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "OCR · Kadr"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "OCR language", IDC_OCR_LANG_LABEL, 12, 15, 82, 12
+    COMBOBOX IDC_OCR_LANGUAGE, 96, 12, 202, 127, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Recognize again", IDC_OCR_AGAIN, 306, 12, 88, 16
+    LTEXT "", IDC_OCR_STATUS, 12, 36, 382, 25
+    LTEXT "Recognized text", IDC_OCR_TEXT_LABEL, 12, 64, 382, 12
+    EDITTEXT IDC_OCR_TEXT, 12, 79, 382, 129, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Join lines", IDC_OCR_JOIN, 12, 215, 93, 16
+    CONTROL "", IDC_OCR_PREVIEW, "Static", SS_OWNERDRAW, 12, 65, 214, 143
+    CONTROL "", IDC_OCR_FRAGMENTS, "SysListView32", LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 233, 65, 161, 143
+    LTEXT "", IDC_OCR_HINT, 12, 213, 382, 25
+    PUSHBUTTON "Review sensitive data…", IDC_OCR_SWITCH, 12, 246, 137, 18
+    PUSHBUTTON "Save redacted PNG…", IDC_OCR_SAVE, 155, 246, 89, 18
+    DEFPUSHBUTTON "Copy text", IDOK, 250, 246, 84, 18
+    PUSHBUTTON "Close", IDCANCEL, 340, 246, 54, 18
 END

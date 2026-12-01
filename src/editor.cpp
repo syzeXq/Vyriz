@@ -943,6 +943,9 @@ struct Editor {
                           Width(exactRegion), Height(exactRegion));
             title = status;
             hint = Tr(L"Arrows move · Shift ×10 · Enter captures · Esc cancels");
+        } else if (mode == Mode::ReadText || mode == Mode::ReviewSensitive) {
+            title = Tr(mode == Mode::ReadText ? L"Select text to recognize" : L"Select an area to review");
+            hint = Tr(L"Left-drag and release. Esc cancels.");
         } else if (mode == Mode::Recording) {
             title = Tr(L"Select recording area");
             hint = Tr(L"Left-drag and release. Esc cancels.");
@@ -1266,7 +1269,7 @@ struct Editor {
         if (!project && !EqualRect(&desktop, &screen)) result = EditorResult::Cancelled;
         Image output;
         RECT screenBox = box;
-        if (result == EditorResult::Captured) {
+        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive) {
             const RECT full = original.bounds();
             if (EqualRect(&box, &full)) {
                 output = rendered ? std::move(rendered) : std::move(original);
@@ -1741,7 +1744,7 @@ struct Editor {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         enum Item {
-            Copy = 1, Save, As, SaveWork, Paste, Pin, Ocr, Redact, Layers, Duplicate,
+            Copy = 1, Save, As, SaveWork, Paste, Pin, Ocr, ReviewData, Redact, Layers, Duplicate,
             Above, Below, Steps, MirrorX, MirrorY, Right, Left, Angle, Default, Guide, Contrast, ZoomIn, ZoomOut, ActualSize, Fit
         };
         const auto add = [](HMENU menu, unsigned command, const wchar_t* name, bool enabled = true) {
@@ -1760,6 +1763,7 @@ struct Editor {
         add(menu, Paste, L"Paste image\tCtrl+V");
         add(menu, Pin, L"Pin above other windows");
         add(menu, Ocr, L"Recognize text (OCR)");
+        add(menu, ReviewData, L"Review sensitive data…");
         add(menu, Redact, L"Opaque redaction");
         add(menu, Layers, L"Layers…", !layers.empty());
         add(menu, Duplicate, L"Duplicate selection\tCtrl+D", editable());
@@ -1796,6 +1800,7 @@ struct Editor {
         case Paste: paste(); break;
         case Pin: deliver(EditorResult::Pin); break;
         case Ocr: deliver(EditorResult::Ocr); break;
+        case ReviewData: deliver(EditorResult::ReviewSensitive); break;
         case Redact: click(Tool::Redact); break;
         case Layers: layerManager(); break;
         case Duplicate: duplicate(); break;
@@ -2072,6 +2077,7 @@ struct Editor {
                 return;
             }
             finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
+                   : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
                    : EditorResult::Captured, chosen);
         } else if (drawing && !right) {
             move(point);
@@ -2300,7 +2306,8 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
             if (!state->rendered) { callback(EditorResult::Failed, {}, {}); return; }
         }
         state->documentTitle = Tr(L"Kadr — editable project");
-    } else state->original = Image::Capture(state->screen, options.cursor && mode != Mode::Scroll && mode != Mode::Recording);
+    } else state->original = Image::Capture(state->screen, options.cursor && mode != Mode::Scroll &&
+        mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive);
     if (!state->original) { callback(EditorResult::Failed, {}, {}); return; }
     state->mode = mode;
     state->palette = UsePalette(appearance);
@@ -2407,6 +2414,8 @@ void FocusEditor() {
 }
 
 bool IsEditorOpen() { return editor != nullptr; }
+
+HWND GetEditorWindow() { return editor ? editor->hwnd : nullptr; }
 
 const wchar_t* ToolbarLabel(int index) {
     return index >= 0 && index < ConfigurableTools() ? Tr(Tools[index].text) : L"";

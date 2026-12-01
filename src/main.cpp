@@ -1,6 +1,6 @@
 #include "i18n.h"
 #include "options.h"
-#include "ocr.h"
+#include "ocr_review.h"
 #include "recording.h"
 #include "hotkey.h"
 #include "editor.h"
@@ -45,7 +45,7 @@ constexpr int FirstHotkey = 100;
 constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -69,6 +69,8 @@ constexpr ActionInfo Actions[]{
     {L"Saved region 2", L"SavedRegion2", L"", 0},
     {L"Saved region 3", L"SavedRegion3", L"", 0},
     {L"Open image…", L"OpenImage", L"", 0},
+    {L"Read text from region (OCR)", L"ReadText", L"Ctrl+Alt+T", 0},
+    {L"Review sensitive data from region…", L"RedactText", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -89,6 +91,7 @@ struct Settings {
     int importMegapixels = DefaultImportMegapixels;
     Appearance appearance;
     VideoSettings video;
+    std::wstring ocrLanguage;
     std::array<SavedRegion, 3> regions;
     AdvancedOptions advanced;
     std::array<std::wstring, std::size(Actions)> keys;
@@ -376,7 +379,7 @@ private:
     HBRUSH settingsBrush_ = nullptr;
     Palette settingsPalette_{};
     bool exiting_ = false;
-    HANDLE ocrWorker_ = nullptr, cancelOcr_ = nullptr;
+    bool reviewingOcr_ = false;
     DWORD lastOcrError_ = 0;
     int activeProfile_ = 0;
     Action lastAction_ = Action::Inline;
@@ -543,6 +546,9 @@ Settings App::loadSettings(const std::wstring& path) const {
         region.name = setting((key + L"Name").c_str(), L"").substr(0, 48);
         region.layout = setting((key + L"Layout").c_str(), L"");
     }
+    candidate.ocrLanguage = setting(L"OcrLanguage", L"").substr(0, 80);
+    if (candidate.ocrLanguage.find_first_not_of(L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-") !=
+        std::wstring::npos) candidate.ocrLanguage.clear();
     return candidate;
 }
 
@@ -623,6 +629,7 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
         add((key + L"Name").c_str(), region.name);
         add((key + L"Layout").c_str(), region.layout);
     }
+    add(L"OcrLanguage", settings.ocrLanguage);
     for (std::size_t i = 0; i < settings.keys.size(); ++i) add(Actions[i].setting, settings.keys[i]);
 
     const std::wstring temporary = destination + L".tmp";
@@ -802,7 +809,8 @@ int App::run() {
 
 void App::EditorComplete(EditorResult result, Image image, RECT area) {
     if (result == EditorResult::Captured || result == EditorResult::Copy || result == EditorResult::Save ||
-        result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr) {
+        result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr ||
+        result == EditorResult::ReviewSensitive) {
         if (result == EditorResult::Captured && !IsRectEmpty(&area)) {
             active->lastRegion_ = area;
             active->finishExact(area);
@@ -815,7 +823,7 @@ void App::EditorComplete(EditorResult result, Image image, RECT area) {
 }
 
 void App::start(Action action, HWND foreground, int profile, bool delayed) {
-    if (exiting_ || choosingRecording_ || choosingRegion_ || hotkeyRecording_) return;
+    if (exiting_ || choosingRecording_ || choosingRegion_ || hotkeyRecording_ || reviewingOcr_) return;
     if (recorder_.active()) {
         if (action == Action::Record) stopRecording();
         return;
@@ -827,7 +835,8 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (settingsWindow_) { SetForegroundWindow(settingsWindow_); return; }
     if (IsEditorOpen()) { FocusEditor(); return; }
     if (!foreground) foreground = GetForegroundWindow();
-    if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::OpenImage) {
+    if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::OpenImage &&
+        action != Action::ReadText && action != Action::RedactText) {
         delayed_ = Delayed{action, foreground, profile};
         if (!SetTimer(hwnd_, DelayTimer, settings_.advanced.delay * 1000, nullptr)) {
             delayed_.reset();
@@ -854,6 +863,8 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     switch (action) {
     case Action::Exact: exactCapture(-1); break;
     case Action::OpenImage: openImage(); break;
+    case Action::ReadText: open(Mode::ReadText); break;
+    case Action::RedactText: open(Mode::ReviewSensitive); break;
     case Action::Area1: case Action::Area2: case Action::Area3:
         exactCapture(static_cast<int>(action) - static_cast<int>(Action::Area1));
         break;
@@ -926,14 +937,19 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
 void App::output(Image image, EditorResult result) {
     if (!image) { report(Tr(L"Could not capture the screen."), true); return; }
     if (result == EditorResult::Pin) { PinImage(instance_, std::move(image)); return; }
-    if (result == EditorResult::Ocr) {
-        if (ocrWorker_) { report(Tr(L"Text recognition is already running.")); return; }
-        cancelOcr_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        ocrWorker_ = StartOcr(hwnd_, std::move(image), cancelOcr_);
-        if (!ocrWorker_) {
-            if (cancelOcr_) CloseHandle(cancelOcr_);
-            cancelOcr_ = nullptr;
-            report(Tr(L"Could not start text recognition."), true);
+    if (result == EditorResult::Ocr || result == EditorResult::ReviewSensitive) {
+        if (reviewingOcr_ || exiting_) return;
+        reviewingOcr_ = true;
+        const HWND editorWindow = GetEditorWindow();
+        const auto review = ShowOcrReview(editorWindow ? editorWindow : hwnd_, settings_.appearance, std::move(image),
+                                          settings_.ocrLanguage, result == EditorResult::ReviewSensitive);
+        reviewingOcr_ = false;
+        lastOcrError_ = review.status;
+        if (!exiting_ && review.language != settings_.ocrLanguage) {
+            auto update = settings_;
+            update.ocrLanguage = review.language;
+            if (writeSettings(update)) settings_.ocrLanguage = std::move(update.ocrLanguage);
+            else report(Tr(L"Could not write settings to LocalAppData."), true);
         }
         return;
     }
@@ -1416,7 +1432,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffKadr 4.1.0\r\n";
+    std::wstring data = L"\ufeffKadr 4.2.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1635,6 +1651,7 @@ void App::recordShortcut(HWND owner) {
 }
 
 void App::menu() {
+    if (reviewingOcr_) return;
     HWND foreground = GetForegroundWindow();
     HMENU entries = CreatePopupMenu();
     constexpr int settingsItem = 30, folderItem = 31, exitItem = 32, finishItem = 33, cancelItem = 34;
@@ -2233,7 +2250,7 @@ void PaintSettingsBackground(HWND window, HDC dc, int page, const Palette& palet
 }
 
 void App::showSettings() {
-    if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_) return;
+    if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
     if (settingsWindow_) {
         SetForegroundWindow(settingsWindow_);
         return;
@@ -2408,6 +2425,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDOK: {
             Settings update;
             update.video = app->settings_.video;
+            update.ocrLanguage = app->settings_.ocrLanguage;
             update.regions = app->settings_.regions;
             update.advanced = app->advancedDraft_;
             update.language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
@@ -2468,16 +2486,6 @@ void App::shutdown() {
     if (exiting_) return;
     exiting_ = true;
     recorder_.complete(true);
-    if (ocrWorker_) {
-        SetEvent(cancelOcr_);
-        WaitForSingleObject(ocrWorker_, INFINITE);
-        CloseHandle(ocrWorker_);
-        CloseHandle(cancelOcr_);
-        ocrWorker_ = cancelOcr_ = nullptr;
-        MSG message{};
-        while (PeekMessageW(&message, hwnd_, OcrCompleteMessage, OcrCompleteMessage, PM_REMOVE))
-            delete reinterpret_cast<OcrResult*>(message.lParam);
-    }
     CloseEditor();
     endScroll(false);
     if (settingsWindow_) DestroyWindow(settingsWindow_);
@@ -2579,23 +2587,6 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         lastRegion_ = {};
         exactSlot_ = -1;
         return 0;
-    case OcrCompleteMessage: {
-        std::unique_ptr<OcrResult> result(reinterpret_cast<OcrResult*>(lparam));
-        if (ocrWorker_) {
-            WaitForSingleObject(ocrWorker_, INFINITE);
-            CloseHandle(ocrWorker_);
-            CloseHandle(cancelOcr_);
-            ocrWorker_ = cancelOcr_ = nullptr;
-        }
-        lastOcrError_ = result->status;
-        if (result->status != ERROR_SUCCESS)
-            report(result->status == ERROR_RESOURCE_LANG_NOT_FOUND ? Tr(L"Install an OCR language pack in Windows settings.") :
-                Tr(L"Windows OCR failed. Check that an OCR language pack is installed."), true);
-        else if (result->text.empty()) report(Tr(L"No text was recognized."));
-        else if (CopyText(hwnd_, result->text)) report(Tr(L"Recognized text copied to the clipboard."));
-        else report(Tr(L"Could not copy the recognized text."), true);
-        return 0;
-    }
     case SaveMessage:
         if (saving_ && saving_->sequence == wparam) {
             completeSave(true);
