@@ -10,11 +10,12 @@ struct EditorInput {
     std::wstring file;
     bool picture = false;
     RECT screenRegion{};
+    std::wstring outputLabel;
 };
 using EditorCallback = void (*)(EditorResult, Image, RECT);
 
 void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, int importMegapixels,
-                const AdvancedOptions& options, EditorCallback callback, const EditorInput& input = {});
+                const AdvancedOptions& options, EditorCallback callback, const EditorInput& input = {}, Image document = {});
 void FocusEditor();
 void RefreshEditorDisplay();
 void CloseEditor();

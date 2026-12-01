@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shlobj.h>
+#include <shellapi.h>
+#include <oleacc.h>
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
@@ -297,6 +299,241 @@ void TestEditor(HWND tray, const std::wstring& folder, const std::wstring& confi
     PostMessageW(fromShortcut, WM_KEYDOWN, VK_ESCAPE, 0);
 }
 
+std::wstring MonthFolder(const std::wstring& root) {
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    wchar_t month[16]{};
+    std::swprintf(month, std::size(month), L"\\%04u\\%02u", now.wYear, now.wMonth);
+    return root + month;
+}
+
+void PressMenuKey(WORD key) {
+    INPUT events[2]{};
+    for (auto& event : events) { event.type = INPUT_KEYBOARD; event.ki.wVk = key; }
+    events[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, events, sizeof(INPUT));
+    Pump(45);
+}
+
+struct PopupTarget {
+    std::wstring title;
+    RECT box{};
+};
+
+BOOL CALLBACK FindPopupTarget(HWND window, LPARAM data) {
+    wchar_t type[16]{};
+    GetClassNameW(window, type, std::size(type));
+    if (wcscmp(type, L"#32768") != 0 || !IsWindowVisible(window)) return TRUE;
+    auto& target = *reinterpret_cast<PopupTarget*>(data);
+    MENUBARINFO info{};
+    info.cbSize = sizeof(info);
+    GetMenuBarInfo(window, OBJID_CLIENT, 0, &info);
+    const auto menu = IsMenu(info.hMenu) ? info.hMenu : reinterpret_cast<HMENU>(SendMessageW(window, 0x01e1, 0, 0));
+    if (IsMenu(menu)) {
+        for (int i = 0; i < GetMenuItemCount(menu); ++i) {
+            wchar_t name[260]{};
+            GetMenuStringW(menu, i, name, std::size(name), MF_BYPOSITION);
+            const std::wstring text = name;
+            if (target.title == text.substr(0, text.find(L'\t')) &&
+                GetMenuItemRect(window, menu, i, &target.box)) return FALSE;
+        }
+    }
+    IAccessible* accessible = nullptr;
+    if (FAILED(AccessibleObjectFromWindow(window, OBJID_CLIENT, IID_IAccessible,
+                                          reinterpret_cast<void**>(&accessible)))) return TRUE;
+    LONG count = 0;
+    accessible->get_accChildCount(&count);
+    for (LONG i = 1; i <= count; ++i) {
+        VARIANT child{};
+        child.vt = VT_I4;
+        child.lVal = i;
+        BSTR name = nullptr;
+        if (FAILED(accessible->get_accName(child, &name)) || !name) continue;
+        const bool matched = target.title == name;
+        SysFreeString(name);
+        if (!matched) continue;
+        LONG x = 0, y = 0, width = 0, height = 0;
+        if (SUCCEEDED(accessible->accLocation(&x, &y, &width, &height, child)) && width > 0 && height > 0) {
+            target.box = {x, y, x + width, y + height};
+            break;
+        }
+    }
+    accessible->Release();
+    return IsRectEmpty(&target.box);
+}
+
+void ChoosePopupItem(const std::wstring& title, WORD fallbackStart, WORD direction, int steps, WORD finish = VK_RETURN) {
+    Check(Await(L"#32768", nullptr, 3500) != nullptr, "native popup menu opens");
+    PopupTarget target{title};
+    EnumWindows(FindPopupTarget, reinterpret_cast<LPARAM>(&target));
+    if (!IsRectEmpty(&target.box)) {
+        SetCursorPos((target.box.left + target.box.right) / 2, (target.box.top + target.box.bottom) / 2);
+        Pump(120);
+        INPUT mouse[2]{};
+        for (auto& event : mouse) event.type = INPUT_MOUSE;
+        mouse[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        mouse[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(2, mouse, sizeof(INPUT));
+        Pump(220);
+        return;
+    }
+    PressMenuKey(fallbackStart);
+    for (int i = 0; i < steps; ++i) PressMenuKey(direction);
+    PressMenuKey(finish);
+    Pump(180);
+}
+
+void OpenTrayMenu(HWND tray) {
+    SetCursorPos(260, 140);
+    PostMessageW(tray, WM_APP + 1, 1, WM_RBUTTONUP);
+}
+
+void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, HWND backdrop) {
+    const auto file = FirstVideo(MonthFolder(folder), L".png");
+    Check(!file.empty(), "automatic file export creates year and month subfolders");
+    const auto filename = file.substr(file.find_last_of(L'\\') + 1);
+    PostMessageW(tray, WM_HOTKEY, 304, 0);
+    auto editor = Await(L"Kadr.Editor", (L"Kadr — " + filename).c_str(), 3500);
+    Check(editor != nullptr, "last saved capture reopens in the editor");
+    SendMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump(200);
+
+    for (const auto* command : {L"Copy path", L"Copy filename", L"Copy file"}) {
+        OpenTrayMenu(tray);
+        // Recent captures follows the 18 capture actions, Open editable project, and Compare images.
+        ChoosePopupItem(L"Recent captures…", VK_HOME, VK_DOWN, 20);
+        ChoosePopupItem(filename, VK_HOME, VK_DOWN, 0, VK_RIGHT);
+        const int step = std::wcscmp(command, L"Copy path") == 0 ? 2
+                       : std::wcscmp(command, L"Copy filename") == 0 ? 1 : 0;
+        ChoosePopupItem(command, VK_END, VK_UP, step);
+        Check(OpenClipboard(nullptr) != 0, "clipboard opens for the recent command");
+        const bool isFile = std::wcscmp(command, L"Copy file") == 0;
+        const auto data = GetClipboardData(isFile ? CF_HDROP : CF_UNICODETEXT);
+        std::wstring content;
+        if (isFile && data) {
+            wchar_t path[MAX_PATH]{};
+            if (DragQueryFileW(static_cast<HDROP>(data), 0xffffffff, nullptr, 0) == 1 &&
+                DragQueryFileW(static_cast<HDROP>(data), 0, path, MAX_PATH))
+                content = path;
+        } else if (data) {
+            if (const auto* text = static_cast<const wchar_t*>(GlobalLock(data))) {
+                content = text;
+                GlobalUnlock(data);
+            }
+        }
+        CloseClipboard();
+        Check(content == (std::wcscmp(command, L"Copy filename") == 0 ? filename : file),
+              "recent command copies the expected clipboard format and value");
+    }
+
+    PostMessageW(tray, WM_APP + 3, 0, 0);
+    auto settings = Await(nullptr, L"Settings · Kadr");
+    Check(settings != nullptr, "settings are available for delayed copy-only capture");
+    PostMessageW(settings, WM_COMMAND, IDC_ADVANCED, 0);
+    const auto advanced = Await(nullptr, L"Advanced settings");
+    Check(advanced != nullptr, "advanced capture settings open");
+    Pump(200);
+    Check(SendDlgItemMessageW(advanced, IDC_ADV_DATE_FOLDERS, BM_GETCHECK, 0, 0) == BST_CHECKED,
+          "dated folder option loads");
+    SendDlgItemMessageW(advanced, IDC_ADV_KEEP_UNSAVED, BM_SETCHECK, BST_CHECKED, 0);
+    Check(SendDlgItemMessageW(advanced, IDC_ADV_DELAY, CB_SETCURSEL, 1, 0) == 1, "two-second delay selected");
+    SendMessageW(advanced, WM_COMMAND, IDOK, 0);
+    SendDlgItemMessageW(settings, IDC_SAVE, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(settings, WM_COMMAND, IDOK, 0);
+    Pump(200);
+    Check(!IsWindow(settings) && GetPrivateProfileIntW(L"Kadr", L"KeepUnsaved", 0, config.c_str()) == 1,
+          "opt-in for unsaved captures persists");
+
+    SetForegroundWindow(backdrop);
+    PostMessageW(tray, WM_HOTKEY, 100, 0);
+    auto countdown = Await(L"Static", L"Capture in 2 s", 1000);
+    Check(countdown && IsWindowVisible(countdown) && GetForegroundWindow() == backdrop,
+          "visible countdown leaves the foreground window active");
+    OpenTrayMenu(tray);
+    ChoosePopupItem(L"Cancel delayed capture", VK_HOME, VK_DOWN, 18);
+    Pump(2050);
+    Check(!IsWindow(countdown) && !FindWindowW(L"Kadr.Editor", nullptr), "tray cancellation prevents capture");
+
+    SetForegroundWindow(backdrop);
+    PostMessageW(tray, WM_HOTKEY, 100, 0);
+    countdown = Await(L"Static", L"Capture in 2 s", 1000);
+    Check(countdown != nullptr && Await(L"Static", L"Capture in 1 s", 1700) == countdown,
+          "countdown updates once a second");
+    editor = Await(L"Kadr.Editor", nullptr, 5000);
+    if (!editor || IsWindow(countdown)) {
+        wchar_t title[96]{};
+        GetWindowTextW(GetForegroundWindow(), title, std::size(title));
+        std::wprintf(L"Editor %p, countdown %p valid: %d, foreground [%ls]\n",
+                     editor, countdown, IsWindow(countdown), title);
+    }
+    Check(editor && !Await(L"Static", L"Capture in 1 s", 25), "countdown disappears before the editor opens");
+    Drag(editor, true, {160,260}, {330,390});
+    Pump(250);
+    Check(!IsWindow(editor) && ClipboardRegion(171, 131), "delayed copy-only capture completes");
+
+    PostMessageW(tray, WM_HOTKEY, 304, 0);
+    editor = Await(L"Kadr.Editor", L"Kadr — last capture", 3500);
+    Check(editor != nullptr, "opted-in unsaved capture reopens");
+    if (OpenClipboard(nullptr)) { EmptyClipboard(); CloseClipboard(); }
+    Shortcut(editor, 'C');
+    Check(ClipboardRegion(171, 131, 95, 102, 0xffffff), "unsaved capture preserves its pixels");
+
+    // Use a known source image for the original preview, grid and color sampling assertions.
+    SendMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump(200);
+    const auto picture = folder + L"\\colors.bmp";
+    CreatePicture(picture, 2200, 1400);
+    OpenPictureDialog(tray, picture);
+    editor = Await(L"Kadr.Editor", L"Kadr — colors.bmp");
+    Check(editor != nullptr, "color test image opens");
+    Shortcut(editor, '0');
+    SendMessageW(editor, WM_HSCROLL, SB_TOP, 0);
+    SendMessageW(editor, WM_VSCROLL, SB_TOP, 0);
+
+    SendMessageW(editor, WM_KEYDOWN, 'I', 0);
+    Drag(editor, false, {310,350}, {310,350});
+    Drag(editor, false, {175,310}, {200,310});
+    Shortcut(editor, 'C');
+    Check(ClipboardRegion(2200, 1400, 185, 310, 0x2873a5), "eyedropper samples the known source pixel");
+
+    SetCursorPos(240, 160);
+    PostMessageW(editor, WM_KEYDOWN, VK_F10, 0);
+    ChoosePopupItem(L"Colors", VK_END, VK_UP, 1, VK_RIGHT); // Colors precedes Annotation style.
+    ChoosePopupItem(L"Edit HEX color…", VK_HOME, VK_DOWN, 1);
+    auto hex = Await(nullptr, L"Edit HEX color", 5000);
+    Check(hex != nullptr && ControlText(hex, 100) == L"#2873A5", "HEX dialog opens with the sampled color");
+    SendMessageW(GetDlgItem(hex, 100), WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"#A102CC"));
+    SendMessageW(hex, WM_COMMAND, IDOK, 0);
+    Drag(editor, false, {175,330}, {200,330});
+    Check(VisiblePixel(editor, 185, 330) == RGB(0xa1, 0x02, 0xcc), "hexadecimal input updates the pen color");
+    SendMessageW(editor, WM_KEYDOWN, 'O', 0);
+    Check(VisiblePixel(editor, 185, 330) == RGB(0xc2, 0xe4, 0xfa), "holding O shows original pixels");
+    Shortcut(editor, 'C');
+    Check(ClipboardRegion(2200, 1400, 185, 330, 0xa102cc), "copy during original preview exports the edits");
+    SendMessageW(editor, WM_KEYUP, 'O', 0);
+    Check(VisiblePixel(editor, 185, 330) == RGB(0xa1, 0x02, 0xcc), "releasing O restores the edited preview");
+
+    SetCursorPos(240, 160);
+    PostMessageW(editor, WM_KEYDOWN, VK_F10, 0);
+    ChoosePopupItem(L"Colors", VK_END, VK_UP, 1, VK_RIGHT);
+    ChoosePopupItem(L"#2873A5", VK_END, VK_UP, 0);
+    Drag(editor, false, {175,350}, {200,350});
+    Check(VisiblePixel(editor, 185, 350) == RGB(0x28, 0x73, 0xa5), "an earlier color is reusable from the menu");
+
+    POINT origin{};
+    ClientToScreen(editor, &origin);
+    for (int i = 0; i < 6; ++i)
+        SendMessageW(editor, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, WHEEL_DELTA), MAKELPARAM(origin.x, origin.y));
+    const auto before = VisiblePixel(editor, 180, 300);
+    Shortcut(editor, 'G');
+    Check(VisiblePixel(editor, 180, 300) != before && VisiblePixel(editor, 180, 300) == RGB(112, 112, 112),
+          "pixel grid is visible at 600 percent");
+    Shortcut(editor, 'G');
+    Check(VisiblePixel(editor, 180, 300) == before, "pixel grid is removed by the same shortcut");
+    PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+}
+
+
 LRESULT CALLBACK OcrBackdrop(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
     PAINTSTRUCT paint{};
@@ -498,10 +735,11 @@ int wmain(int argc, wchar_t** argv) {
         Check(MoveFileW(config.c_str(), previousConfig.c_str()) != 0, "existing preferences backed up");
     }
     configFile = config;
-    const auto contents = L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nInline=Ctrl+Alt+F11\r\n"
+    auto contents = L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nInline=Ctrl+Alt+F11\r\n"
                           L"OpenImage=Ctrl+Alt+I\r\nExactRegion=Ctrl+Alt+F9\r\nSavedRegion1=Ctrl+Alt+F8\r\n"
                           L"Copy=1\r\nSave=1\r\nFolder=" + folder + L"\r\nVideoWidth=320\r\nVideoHeight=180\r\n"
                           L"VideoFPS=10\r\nVideoBitrate=600\r\nVideoEncoder=" + std::to_wstring(codec) + L"\r\n";
+    if (codec == -3) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\n";
     HANDLE file = CreateFileW(config.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     Check(file != INVALID_HANDLE_VALUE &&
@@ -559,9 +797,15 @@ int wmain(int argc, wchar_t** argv) {
     PostMessageW(editor, WM_KEYDOWN, VK_RETURN, 0);
     Pump(500);
     Check(!IsWindow(editor) && ImageCopied(), "copy after display change includes original annotation");
-    Check(!FirstVideo(folder, L".png").empty(), "save after display change produces a PNG");
+    Check(!FirstVideo(codec == -3 ? MonthFolder(folder) : folder, L".png").empty(),
+          "save after display change produces a PNG");
 
-    if (codec == -2) TestOcr(tray, folder, config, {width, height});
+    if (codec == -3) {
+        const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        Test43(tray, folder, config, backdrop);
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+    else if (codec == -2) TestOcr(tray, folder, config, {width, height});
     else if (codec < 0) TestEditor(tray, folder, config);
     else {
         SetForegroundWindow(backdrop);

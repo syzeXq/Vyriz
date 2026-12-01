@@ -1,4 +1,4 @@
-# Kadr 4.2.0 user guide
+# Kadr 4.3.0 user guide
 
 ## Install and set up
 
@@ -73,6 +73,14 @@ Choose **More actions → Save editable project** to write a `.kadr` file with t
 - **More actions → Pin above other windows** displays the current image above the desktop. Drag it by the image and close it with **Esc** or right-click.
 - **Compare images** in the tray lets you choose two local images. Kadr compares RGB pixels at matching coordinates, reports the changed count, and highlights changes in pink. You can save a lossless difference image and view it in a pinned window.
 
+### Reopen, organize and reuse captures
+
+- In the tray, select **Edit last capture** to reopen the latest capture. You can assign it a shortcut in **Settings → Capture → Record shortcut**.
+- In **Settings → Advanced**, turn on **Keep the last unsaved capture in memory** to reopen a capture you only copied or did not export. Kadr retains one image until the next capture or exit. The cache uses up to 64 MiB, or the layer and undo memory limit if it is lower.
+- Turn on **Save captures in year/month folders** in **Advanced** to sort automatic saves and **Ctrl + S** under folders like **2026/12**. **Save image as** still uses the path you choose. The same setting applies to all capture profiles and their own folders.
+- In **Recent captures**, expand a filename and choose **Copy path** or **Copy filename** to paste text. Choose **Copy file** to paste the file into Explorer, or **Copy image** to paste the pixels into an editor.
+- The capture toolbar shows the active profile and its output, for example **Profile 1 · Clipboard + PNG**. If you set a capture delay, a countdown appears near the top-right of the current monitor. Use **Cancel delayed capture** in the tray to stop it.
+
 ### Recognize text locally
 
 Press **Ctrl + Alt + T** or choose **Read text from region (OCR)** in the tray. Left-drag a region and release. In the editor, **More actions → Recognize text (OCR)** reads the current canvas or its crop. Change the hotkey in **Settings → Capture → Record shortcut**.
@@ -107,6 +115,13 @@ Choose **Open image** from the tray to edit a PNG, JPEG, BMP or TIFF. It opens i
 - **Ctrl + 0** restores 100%. **Ctrl + F** fits the canvas. Both are also in **More actions → View**.
 - **Space + left-drag** or **middle-drag** pans. The wheel scrolls vertically and **Shift + wheel** scrolls horizontally. File and project windows have scrollbars.
 - Zoom and panning affect the view. Annotations, crop coordinates and export use the canvas pixels.
+
+### Colors, pixel grid and original preview
+
+- Press **I** or open **More actions → Colors → Pick color from canvas**. Click a pixel to sample the color or press **Esc** to cancel.
+- **More actions → Colors → Edit HEX color** accepts a six-digit RGB value such as **#00A5FF**. The chosen color applies to the selected annotation if it can be recolored, or becomes the pen color. **Recent colors** keeps up to eight colors until Kadr exits.
+- Use **Ctrl + G** or **More actions → View → Pixel grid**. Zoom to **600%** or higher to see the boundaries between pixels.
+- Hold **O** to preview the original pixels, then release it to see your edits. **View → Show original** keeps the preview visible until you select it again or press **Esc**. Copying or saving still exports the edited image.
 
 ## Exact and saved regions
 

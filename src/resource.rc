@@ -127,8 +127,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 4,2,0,0
-PRODUCTVERSION 4,2,0,0
+FILEVERSION 4,3,0,0
+PRODUCTVERSION 4,3,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -139,8 +139,8 @@ BEGIN
             VALUE "FileDescription", "Kadr screenshot editor\0"
             VALUE "InternalName", "Kadr\0"
             VALUE "ProductName", "Kadr\0"
-            VALUE "ProductVersion", "4.2.0\0"
-            VALUE "FileVersion", "4.2.0\0"
+            VALUE "ProductVersion", "4.3.0\0"
+            VALUE "FileVersion", "4.3.0\0"
         END
     END
     BLOCK "VarFileInfo"
@@ -149,7 +149,7 @@ BEGIN
     END
 END
 
-IDD_ADVANCED DIALOGEX 0, 0, 398, 266
+IDD_ADVANCED DIALOGEX 0, 0, 398, 293
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Advanced settings"
 FONT 9, "Segoe UI"
@@ -184,10 +184,12 @@ BEGIN
     LTEXT "Filename template", IDC_ADV_NAME_LABEL, 12, 179, 110, 12
     EDITTEXT IDC_ADV_NAME, 124, 174, 260, 17, ES_AUTOHSCROLL | WS_TABSTOP
     LTEXT "", IDC_ADV_HELP, 12, 199, 372, 27
-    PUSHBUTTON "Capture profiles…", IDC_ADV_PROFILES, 12, 235, 101, 19
-    PUSHBUTTON "Toolbar buttons…", IDC_ADV_TOOLBAR, 118, 235, 101, 19
-    DEFPUSHBUTTON "Apply", IDOK, 247, 235, 67, 19
-    PUSHBUTTON "Cancel", IDCANCEL, 319, 235, 65, 19
+    AUTOCHECKBOX "Save captures in year/month folders", IDC_ADV_DATE_FOLDERS, 12, 230, 182, 13, WS_TABSTOP
+    AUTOCHECKBOX "Keep the last unsaved capture in memory", IDC_ADV_KEEP_UNSAVED, 203, 230, 181, 25, BS_MULTILINE | WS_TABSTOP
+    PUSHBUTTON "Capture profiles…", IDC_ADV_PROFILES, 12, 263, 101, 19
+    PUSHBUTTON "Toolbar buttons…", IDC_ADV_TOOLBAR, 118, 263, 101, 19
+    DEFPUSHBUTTON "Apply", IDOK, 247, 263, 67, 19
+    PUSHBUTTON "Cancel", IDCANCEL, 319, 263, 65, 19
 END
 
 IDD_PROFILES DIALOGEX 0, 0, 319, 170

@@ -1,6 +1,7 @@
 #include "i18n.h"
 #include "editor.h"
 #include "editor_icons.h"
+#include "form.h"
 #include "resource.h"
 
 #include <windowsx.h>
@@ -18,6 +19,31 @@ namespace {
 
 constexpr wchar_t EditorClass[] = L"Kadr.Editor";
 constexpr UINT_PTR MeasureTimer = 1;
+constexpr int PixelGridZoom = 600;
+std::vector<COLORREF> recentColors;
+
+std::wstring HexColor(COLORREF color) {
+    wchar_t hex[8]{};
+    std::swprintf(hex, std::size(hex), L"#%02X%02X%02X", unsigned(GetRValue(color)),
+                  unsigned(GetGValue(color)), unsigned(GetBValue(color)));
+    return hex;
+}
+
+COLORREF ParseHexColor(const std::wstring& text) {
+    const auto start = text.find_first_not_of(L" \t");
+    if (start == text.npos) return CLR_INVALID;
+    const auto first = start + (text[start] == L'#');
+    if (text.find_last_not_of(L" \t") + 1 != first + 6) return CLR_INVALID;
+    unsigned rgb = 0;
+    for (std::size_t i = first; i < first + 6; ++i) {
+        const wchar_t c = text[i];
+        if (c >= L'0' && c <= L'9') rgb = rgb * 16 + c - L'0';
+        else if (c >= L'A' && c <= L'F') rgb = rgb * 16 + c - L'A' + 10;
+        else if (c >= L'a' && c <= L'f') rgb = rgb * 16 + c - L'a' + 10;
+        else return CLR_INVALID;
+    }
+    return RGB(rgb >> 16, rgb >> 8, rgb);
+}
 struct Mark {
     Tool tool = Tool::Pen;
     POINT start{}, end{};
@@ -721,7 +747,8 @@ struct Editor {
     int zoom = 100;
     bool panning = false;
     RECT exactRegion{};
-    std::wstring documentTitle;
+    std::wstring documentTitle, outputLabel;
+    bool pixelGrid = false, showingOriginal = false, holdingOriginal = false, pickingColor = false;
     Mode mode = Mode::Inline;
     Tool tool = Tool::Pen;
     COLORREF color = DefaultPenColor, defaultColor = DefaultPenColor;
@@ -761,6 +788,30 @@ struct Editor {
     bool hasTools() const { return !choosing; }
     RECT outputArea() const { return IsRectEmpty(&crop) ? original.bounds() : crop; }
     const Image& image() const { return rendered ? rendered : original; }
+    bool originalPreview() const { return showingOriginal || holdingOriginal; }
+
+    void setGrid(bool enabled) {
+        pixelGrid = enabled;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void toggleOriginal() {
+        showingOriginal = !showingOriginal;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void holdOriginal(bool held) {
+        if (held == holdingOriginal) return;
+        holdingOriginal = held;
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void setColorPicker(bool enabled) {
+        if (pickingColor == enabled) return;
+        pickingColor = enabled;
+        InvalidateRect(hwnd, &footer, FALSE);
+        if (enabled) SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+    }
 
     void renderMark(HDC dc, const Mark& mark, Image* target = nullptr) {
         if (!annotationFace && (mark.tool == Tool::Step || (IsLettering(mark.tool) && !mark.text.empty()))) {
@@ -960,6 +1011,8 @@ struct Editor {
             hint = Tr(L"Left-drag and release. Esc cancels.");
         }
 
+        if (pickingColor) hint = Tr(L"Click a pixel to pick its color · Esc cancels");
+        else if (originalPreview()) hint = Tr(L"Original preview");
         if (twoLines) {
             label.bottom = label.top + scale(19);
             guide.top = label.bottom;
@@ -978,11 +1031,17 @@ struct Editor {
         }
         SetTextColor(dc, palette.muted);
         wchar_t caption[260]{};
-        if (hasTools() && (windowed || zoom != 100)) {
+        const bool showZoom = hasTools() && (windowed || zoom != 100);
+        if (!outputLabel.empty()) {
+            if (showZoom) std::swprintf(caption, std::size(caption), L"%ls  ·  %d%%  ·  %ls",
+                                        outputLabel.c_str(), zoom, hint);
+            else std::swprintf(caption, std::size(caption), L"%ls  ·  %ls", outputLabel.c_str(), hint);
+            hint = caption;
+        } else if (showZoom) {
             std::swprintf(caption, std::size(caption), L"%d%%  ·  %ls", zoom, hint);
             hint = caption;
         }
-        DrawTextW(dc, hint, -1, &guide, singleLine | (twoLines ? DT_LEFT : DT_RIGHT));
+        DrawTextW(dc, hint, -1, &guide, singleLine | (twoLines || !outputLabel.empty() ? DT_LEFT : DT_RIGHT));
     }
 
     RECT meterRect() const {
@@ -1214,10 +1273,36 @@ struct Editor {
         positionDocumentWindow(documentTitle.empty() ? Tr(L"Kadr — preserved capture") : documentTitle.c_str());
     }
 
+    void paintGrid(HDC dc, RECT dirty) const {
+        if (!pixelGrid || zoom < PixelGridZoom) return;
+        const RECT canvas{-viewport.x, -viewport.y, scaledExtent(original.width) - viewport.x,
+                          scaledExtent(original.height) - viewport.y};
+        if (!IntersectRect(&dirty, &dirty, &canvas)) return;
+        const auto first = canvasPoint({dirty.left, dirty.top});
+        const auto last = canvasPoint({dirty.right - 1, dirty.bottom - 1});
+        const auto pen = SelectObject(dc, GetStockObject(DC_PEN));
+        const auto previous = SetDCPenColor(dc, RGB(112, 112, 112));
+        for (int x = std::max<LONG>(1, first.x); x <= last.x; ++x) {
+            const int line = MulDiv(x, zoom, 100) - viewport.x;
+            if (line < dirty.left) continue;
+            MoveToEx(dc, line, dirty.top, nullptr);
+            LineTo(dc, line, dirty.bottom);
+        }
+        for (int y = std::max<LONG>(1, first.y); y <= last.y; ++y) {
+            const int line = MulDiv(y, zoom, 100) - viewport.y;
+            if (line < dirty.top) continue;
+            MoveToEx(dc, dirty.left, line, nullptr);
+            LineTo(dc, dirty.right, line);
+        }
+        SetDCPenColor(dc, previous);
+        SelectObject(dc, pen);
+    }
+
     void paint() {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
         RECT invalid = ps.rcPaint;
+        const auto& display = originalPreview() ? original : image();
         const bool transformed = windowed || zoom != 100 || viewport.x || viewport.y;
         int saved = 0;
         if (transformed) {
@@ -1231,19 +1316,19 @@ struct Editor {
             SetViewportOrgEx(dc, -viewport.x, -viewport.y, nullptr);
             // GDI clips to the invalid client area. The full image stays in its original DIB.
             SetStretchBltMode(dc, COLORONCOLOR);
-            StretchBlt(dc, 0, 0, original.width, original.height, image().dc,
+            StretchBlt(dc, 0, 0, original.width, original.height, display.dc,
                        0, 0, original.width, original.height, SRCCOPY);
             invalid = {canvasPoint({invalid.left, invalid.top}).x, canvasPoint({invalid.left, invalid.top}).y,
                        canvasPoint({invalid.right, invalid.bottom}).x + 1, canvasPoint({invalid.right, invalid.bottom}).y + 1};
         } else if (saved) {
             SetViewportOrgEx(dc, -viewport.x, -viewport.y, nullptr);
             OffsetRect(&invalid, viewport.x, viewport.y);
-            const RECT bounds = image().bounds();
+            const RECT bounds = display.bounds();
             RECT dirty{};
             if (IntersectRect(&dirty, &bounds, &invalid))
-                BitBlt(dc, dirty.left, dirty.top, Width(dirty), Height(dirty), image().dc,
+                BitBlt(dc, dirty.left, dirty.top, Width(dirty), Height(dirty), display.dc,
                        dirty.left, dirty.top, SRCCOPY);
-        } else BitBlt(dc, invalid.left, invalid.top, Width(invalid), Height(invalid), image().dc,
+        } else BitBlt(dc, invalid.left, invalid.top, Width(invalid), Height(invalid), display.dc,
                      invalid.left, invalid.top, SRCCOPY);
 
         if (drawing) renderMark(dc, active);
@@ -1252,12 +1337,13 @@ struct Editor {
         paintSelection(dc, guide);
         if (selecting && options.loupe && !IsRectEmpty(&loupeBox)) {
             StretchBlt(dc, loupeBox.left, loupeBox.top, Width(loupeBox), Height(loupeBox),
-                       image().dc, loupeSource.x, loupeSource.y, 24, 20, SRCCOPY);
+                       display.dc, loupeSource.x, loupeSource.y, 24, 20, SRCCOPY);
             Frame(dc, loupeBox, palette.accent);
         }
-        paintElement(dc, invalid);
+        if (!originalPreview()) paintElement(dc, invalid);
         paintMeasurement(dc, invalid);
         if (saved) RestoreDC(dc, saved);
+        paintGrid(dc, ps.rcPaint);
         paintToolbar(dc);
         EndPaint(hwnd, &ps);
     }
@@ -1740,12 +1826,50 @@ struct Editor {
         }
     }
 
+    bool canRecolorSelection() const {
+        return editable() && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop;
+    }
+
+    COLORREF currentColor() const {
+        if (!canRecolorSelection()) return color;
+        const auto& mark = *layers[selected];
+        return IsLettering(mark.tool) ? TextInk(mark) : mark.color;
+    }
+
+    void applyColor(COLORREF choice) {
+        if (!hwnd || choice == CLR_INVALID) return;
+        if (canRecolorSelection()) {
+            Mark update = *layers[selected];
+            if (IsLettering(update.tool)) update.textColor = choice;
+            else update.color = choice;
+            if (choice != currentColor()) replaceSelected(std::move(update));
+        } else color = choice;
+        recentColors.erase(std::remove(recentColors.begin(), recentColors.end(), choice), recentColors.end());
+        recentColors.insert(recentColors.begin(), choice);
+        if (recentColors.size() > 8) recentColors.pop_back();
+        InvalidateRect(hwnd, &panel, FALSE);
+    }
+
+    void editHexColor() {
+        std::vector<InputField> fields{{L"HEX color (#RRGGBB)", HexColor(currentColor()), {}}};
+        while (hwnd && EditFields(hwnd, appearance, L"Edit HEX color", fields)) {
+            if (!hwnd) return;
+            const auto choice = ParseHexColor(fields.front().value);
+            if (choice != CLR_INVALID) {
+                applyColor(choice);
+                return;
+            }
+            MessageBoxW(hwnd, Tr(L"Enter six hexadecimal digits, for example #00A5FF."), L"Kadr", MB_ICONINFORMATION);
+        }
+    }
+
     void more() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         enum Item {
             Copy = 1, Save, As, SaveWork, Paste, Pin, Ocr, ReviewData, Redact, Layers, Duplicate,
-            Above, Below, Steps, MirrorX, MirrorY, Right, Left, Angle, Default, Guide, Contrast, ZoomIn, ZoomOut, ActualSize, Fit
+            Above, Below, Steps, MirrorX, MirrorY, Right, Left, Angle, Default, Guide, Contrast,
+            ZoomIn, ZoomOut, ActualSize, Fit, Grid, Original, Eyedropper, Hex, FirstRecentColor
         };
         const auto add = [](HMENU menu, unsigned command, const wchar_t* name, bool enabled = true) {
             AppendMenuW(menu, MF_STRING | (enabled ? 0 : MF_GRAYED), command, Tr(name));
@@ -1783,6 +1907,19 @@ struct Editor {
         add(view, ZoomOut, L"Zoom out");
         add(view, ActualSize, L"Actual size\tCtrl+0");
         add(view, Fit, L"Fit canvas\tCtrl+F");
+        add(view, Grid, L"Pixel grid at 600% and above\tCtrl+G");
+        add(view, Original, L"Show original\tHold O");
+        if (pixelGrid) CheckMenuItem(view, Grid, MF_CHECKED);
+        if (originalPreview()) CheckMenuItem(view, Original, MF_CHECKED);
+        HMENU colors = section(L"Colors");
+        add(colors, Eyedropper, L"Pick color from canvas\tI");
+        add(colors, Hex, L"Edit HEX color…");
+        if (!recentColors.empty()) {
+            AppendMenuW(colors, MF_SEPARATOR, 0, nullptr);
+            add(colors, 0, L"Recent colors", false);
+            for (std::size_t i = 0; i < recentColors.size(); ++i)
+                AppendMenuW(colors, MF_STRING, FirstRecentColor + i, HexColor(recentColors[i]).c_str());
+        }
         HMENU styles = section(L"Annotation style");
         add(styles, Default, L"Default");
         add(styles, Guide, L"Instructions");
@@ -1808,6 +1945,10 @@ struct Editor {
         case ZoomOut: stepZoom(false, center()); break;
         case ActualSize: setZoom(100, center()); break;
         case Fit: fitCanvas(); break;
+        case Grid: setGrid(!pixelGrid); break;
+        case Original: toggleOriginal(); break;
+        case Eyedropper: setColorPicker(!pickingColor); break;
+        case Hex: editHexColor(); break;
         case Above: reorder(1); break;
         case Below: reorder(-1); break;
         case Steps: renumber(); break;
@@ -1818,11 +1959,15 @@ struct Editor {
             size = style == 1 ? 4 : style == 2 ? 6 : defaultSize;
             InvalidateRect(hwnd, &panel, FALSE);
             break;
-        default: break;
+        default:
+            if (choice >= FirstRecentColor && choice - FirstRecentColor < recentColors.size())
+                applyColor(recentColors[choice - FirstRecentColor]);
+            break;
         }
     }
 
     void click(Tool action) {
+        setColorPicker(false);
         switch (action) {
         case Tool::More: more(); return;
         case Tool::Done:
@@ -1832,16 +1977,8 @@ struct Editor {
             finish(EditorResult::Cancelled);
             return;
         case Tool::Color: {
-            if (editable() && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
-                Mark update = *layers[selected];
-                if (IsLettering(update.tool)) {
-                    auto color = TextInk(update);
-                    if (PickColor(hwnd, color, customColors) && hwnd) {
-                        update.textColor = color;
-                        replaceSelected(std::move(update));
-                    }
-                } else if (PickColor(hwnd, update.color, customColors) && hwnd) replaceSelected(std::move(update));
-            } else PickColor(hwnd, color, customColors);
+            auto choice = currentColor();
+            if (PickColor(hwnd, choice, customColors)) applyColor(choice);
             break;
         }
         case Tool::Smaller:
@@ -1916,6 +2053,20 @@ struct Editor {
             if (it != buttons.end()) click(it->tool);
             return;
         }
+        if (pickingColor) {
+            if (!right) {
+                const RECT visible{-viewport.x, -viewport.y, scaledExtent(original.width) - viewport.x,
+                                   scaledExtent(original.height) - viewport.y};
+                if (PtInRect(&visible, point)) {
+                    const auto pixel = limit(canvasPoint(point));
+                    const auto& source = originalPreview() ? original : image();
+                    applyColor(GetPixel(source.dc, pixel.x, pixel.y));
+                    setColorPicker(false);
+                }
+            }
+            return;
+        }
+        if (originalPreview()) return;
         point = canvasPoint(point);
         if (mode == Mode::WindowPick && !right) {
             move(point);
@@ -2169,7 +2320,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
         if (wparam == MeasureTimer) { state->updateMeasurement(); return 0; }
         break;
     case WM_LBUTTONDBLCLK:
-        if (state->editText(state->canvasPoint(point))) return 0;
+        if (!state->originalPreview() && !state->pickingColor && state->editText(state->canvasPoint(point))) return 0;
         [[fallthrough]];
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
@@ -2192,6 +2343,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_SETCURSOR:
         if (LOWORD(lparam) == HTCLIENT) {
             if (state->panning) { SetCursor(LoadCursorW(nullptr, IDC_HAND)); return TRUE; }
+            if (state->pickingColor) { SetCursor(LoadCursorW(nullptr, IDC_CROSS)); return TRUE; }
             POINT cursor{};
             GetCursorPos(&cursor);
             ScreenToClient(hwnd, &cursor);
@@ -2207,8 +2359,16 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             return TRUE;
         }
         break;
+    case WM_KILLFOCUS:
+        state->holdOriginal(false);
+        break;
+    case WM_KEYUP:
+        if (wparam == 'O') { state->holdOriginal(false); return 0; }
+        break;
     case WM_KEYDOWN:
         if (wparam == VK_ESCAPE) {
+            if (state->pickingColor) { state->setColorPicker(false); return 0; }
+            if (state->showingOriginal) { state->toggleOriginal(); return 0; }
             if (state->panning) {
                 state->viewport = state->panOrigin;
                 state->finishPan();
@@ -2245,6 +2405,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             case 'S': state->deliver((GetKeyState(VK_SHIFT) & 0x8000) ? EditorResult::SaveAs : EditorResult::Save); return 0;
             case 'V': state->paste(); return 0;
             case 'D': state->duplicate(); return 0;
+            case 'G': state->setGrid(!state->pixelGrid); return 0;
             default: break;
             }
         }
@@ -2255,6 +2416,14 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
         if (wparam == VK_APPS || wparam == VK_F10) { state->more(); return 0; }
         if (wparam == VK_F2 && state->canEditText()) { state->editSelectedText(); return 0; }
         if (wparam == VK_DELETE && state->tool == Tool::Select) { state->removeSelected(); return 0; }
+        if (wparam == 'O' && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+            state->holdOriginal(true);
+            return 0;
+        }
+        if (wparam == 'I' && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (!(lparam & (1L << 30))) state->setColorPicker(!state->pickingColor);
+            return 0;
+        }
         if (wparam == 'S') { state->click(Tool::Select); return 0; }
         if (wparam == 'V' && state->mode == Mode::Inline) { state->click(Tool::Region); return 0; }
         if (wparam == 'B') { state->click(Tool::Blur); return 0; }
@@ -2277,15 +2446,19 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
 }  // namespace
 
 void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, int importMegapixels,
-                const AdvancedOptions& options, EditorCallback callback, const EditorInput& input) {
+                const AdvancedOptions& options, EditorCallback callback, const EditorInput& input, Image document) {
     if (editor) { FocusEditor(); return; }
     auto state = std::make_shared<Editor>();
     state->previousForeground = GetForegroundWindow();
     state->screen = DesktopBounds();
     state->options = options;
     state->appearance = appearance;
-    state->project = !input.file.empty();
-    if (input.picture) {
+    state->project = !input.file.empty() || bool(document);
+    state->outputLabel = input.outputLabel;
+    if (document) {
+        state->original = std::move(document);
+        state->documentTitle = Tr(L"Kadr — last capture");
+    } else if (input.picture) {
         auto picture = LoadPicture(input.file.c_str(), 0);
         state->original = std::move(picture.image);
         if (!state->original) {
