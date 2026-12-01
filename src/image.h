@@ -24,7 +24,7 @@ public:
     RECT bounds() const { return {0, 0, width, height}; }
 
     static Image Allocate(int width, int height);
-    static Image Capture(RECT screen);
+    static Image Capture(RECT screen, bool cursor = false);
     bool captureInto(RECT screen);
     Image crop(RECT rect) const;
 
@@ -40,8 +40,8 @@ struct ImportSize {
 };
 
 inline constexpr ImportSize ImportSizes[]{
-    {2, L"До 2 Мп"}, {4, L"До 4 Мп"}, {8, L"До 8 Мп"}, {16, L"До 16 Мп"},
-    {32, L"До 32 Мп"}, {0, L"Исходное, если помещается"},
+    {2, L"Up to 2 MP"}, {4, L"Up to 4 MP"}, {8, L"Up to 8 MP"}, {16, L"Up to 16 MP"},
+    {32, L"Up to 32 MP"}, {0, L"Original if it fits"},
 };
 inline constexpr int DefaultImportMegapixels = 8;
 
@@ -66,15 +66,15 @@ struct ImageFormatInfo {
 };
 
 inline constexpr ImageFormatInfo ImageFormats[] = {
-    {L"PNG", L".png", L"Без потерь. Подходит для текста, интерфейсов и точной передачи цветов."},
-    {L"JPEG", L".jpg", L"Сжатие с потерями. Чем выше качество, тем больше файл. 100 — максимум для JPEG."},
-    {L"BMP", L".bmp", L"Без потерь и без сжатия. Быстрая запись, крупные файлы."},
-    {L"TIFF", L".tiff", L"Без потерь. Подходит для дальнейшей обработки и архивирования."},
+    {L"PNG", L".png", L"Lossless. Best for text, interfaces and exact colors."},
+    {L"JPEG", L".jpg", L"Lossy compression. Higher quality means larger files. JPEG quality tops out at 100."},
+    {L"BMP", L".bmp", L"Lossless and uncompressed. Quick saves, larger files."},
+    {L"TIFF", L".tiff", L"Lossless. Useful for editing and archiving."},
 };
 
 RECT DesktopBounds();
 bool CopyImage(HWND owner, const Image& image);
 bool EnsureFolder(const std::wstring& folder);
 bool SaveImage(const Image& image, const std::wstring& folder, const std::wstring& name,
-               ExportOptions options = {});
+               ExportOptions options = {}, std::wstring* savedPath = nullptr);
 std::wstring JoinPath(const std::wstring& folder, const std::wstring& name);

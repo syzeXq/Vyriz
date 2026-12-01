@@ -18,5 +18,5 @@ if [ -z "$resource_compiler" ]; then resource_compiler=$triplet-windres; fi
 "$compiler" -std=c++17 -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 \
     -Os "$architecture" -mtune=generic -Wall -Wextra -Wpedantic \
     -ffunction-sections -fdata-sections -municode -mwindows -static -s -Wl,--gc-sections \
-    src/main.cpp src/editor.cpp src/image.cpp src/appearance.cpp "build/resource-$1.o" -o "build/Kadr-$1.exe" \
+    src/main.cpp src/editor.cpp src/image.cpp src/appearance.cpp src/i18n.cpp src/ocr.cpp "build/resource-$1.o" -o "build/Kadr-$1.exe" \
     -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -lshlwapi -ldwmapi -lwindowscodecs -lole32 -luuid

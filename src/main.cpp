@@ -1,3 +1,6 @@
+#include "i18n.h"
+#include "options.h"
+#include "ocr.h"
 #include "editor.h"
 #include "resource.h"
 #include "stitch.h"
@@ -21,21 +24,25 @@
 
 namespace {
 
-constexpr wchar_t Title[] = L"Кадр";
+constexpr wchar_t Title[] = L"Kadr";
 constexpr wchar_t WindowClass[] = L"Kadr.Tray";
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT SaveMessage = WM_APP + 2;
+constexpr UINT WelcomeMessage = WM_APP + 6;
 constexpr int TrayId = 1;
 constexpr UINT ScrollTimer = 1;
 constexpr UINT TrayClickTimer = 2;
 constexpr UINT ClipboardTimer = 3;
+constexpr UINT DelayTimer = 4;
 constexpr int FinishScrollKey = 70;
 constexpr int CancelScrollKey = 71;
+constexpr int UndoScrollKey = 72;
+constexpr int ResumeScrollKey = 73;
 constexpr int FirstHotkey = 100;
 constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -44,12 +51,15 @@ struct ActionInfo {
     int control;
 };
 constexpr ActionInfo Actions[]{
-    {L"Область с рисованием", L"Inline", L"Print Screen", IDC_INLINE},
-    {L"Область сразу", L"Quick", L"Ctrl+Print Screen", IDC_QUICK},
-    {L"Область, затем редактор", L"Editor", L"Shift+Print Screen", IDC_EDITOR},
-    {L"Активное окно", L"Window", L"Alt+Print Screen", IDC_WINDOW},
-    {L"Весь рабочий стол", L"Screen", L"Ctrl+Shift+Print Screen", IDC_SCREEN},
-    {L"Снимок с прокруткой", L"Scroll", L"Ctrl+Alt+Print Screen", IDC_SCROLL},
+    {L"Region with editor", L"Inline", L"Print Screen", IDC_INLINE},
+    {L"Quick region", L"Quick", L"Ctrl+Print Screen", IDC_QUICK},
+    {L"Region, then editor", L"Editor", L"Shift+Print Screen", IDC_EDITOR},
+    {L"Active window", L"Window", L"Alt+Print Screen", IDC_WINDOW},
+    {L"Entire desktop", L"Screen", L"Ctrl+Shift+Print Screen", IDC_SCREEN},
+    {L"Scrolling capture", L"Scroll", L"Ctrl+Alt+Print Screen", IDC_SCROLL},
+    {L"Window under pointer", L"PickWindow", L"", IDC_PICK_WINDOW},
+    {L"Monitor under pointer", L"Monitor", L"", IDC_MONITOR},
+    {L"Repeat last region", L"Repeat", L"", IDC_REPEAT},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -59,37 +69,40 @@ struct Settings {
     bool right = true;
     bool notify = false;
     bool startup = false;
+    Language language = Language::English;
     std::wstring folder;
     ExportOptions output;
     int importMegapixels = DefaultImportMegapixels;
     Appearance appearance;
+    AdvancedOptions advanced;
     std::array<std::wstring, std::size(Actions)> keys;
 };
 struct Binding {
     UINT mods = 0, key = 0;
-    int id = 0;
+    int id = 0, profile = 0;
 };
 
 struct SaveJob {
     Image image;
-    std::wstring folder, name;
+    std::wstring folder, name, path, savedPath;
     ExportOptions options;
     std::shared_ptr<Image> shared;
     HWND notify = nullptr;
     UINT_PTR sequence = 0;
     bool saved = false;
+    DWORD error = 0;
     const Image& source() const { return shared ? *shared : image; }
 };
 
 struct ScrollSession {
     RECT area{};
     HWND target = nullptr;
-    Image previous, current;
+    Image previous, current, older;
     std::vector<std::vector<std::uint32_t>> strips;
     int height = 0;
     bool unmatched = false;
     bool f8 = false;
-    bool escape = false;
+    bool escape = false, undo = false, resume = false, paused = false;
 };
 
 std::wstring KnownFolder(REFKNOWNFOLDERID id) {
@@ -169,14 +182,18 @@ bool ParseSettings(const Settings& settings, std::vector<Binding>& bindings, std
             const auto choice = Trim(keys.substr(start, end - start));
             Binding binding{};
             binding.id = FirstHotkey + static_cast<int>(action) * KeysPerAction + item;
-            if (item == KeysPerAction || !ParseBinding(choice, binding)) {
-                problem = std::wstring(Actions[action].title) + L" — проверь сочетание «" + choice + L"».";
+            const auto at = choice.find(L'@');
+            if (at != std::wstring::npos && choice.size() == at + 2 && (choice.back() == L'2' || choice.back() == L'3'))
+                binding.profile = choice.back() - L'1';
+            if (item == KeysPerAction || (at != std::wstring::npos && !binding.profile) ||
+                !ParseBinding(choice.substr(0, at), binding)) {
+                problem = std::wstring(Tr(Actions[action].title)) + Tr(L" — check the shortcut “") + choice + L"».";
                 return false;
             }
             if (std::any_of(bindings.begin(), bindings.end(), [&binding](const Binding& existing) {
                 return existing.key == binding.key && existing.mods == binding.mods;
             })) {
-                problem = L"Сочетание «" + choice + L"» указано несколько раз.";
+                problem = Tr(L"Shortcut “") + choice + Tr(L"” is assigned more than once.");
                 return false;
             }
             bindings.push_back(binding);
@@ -234,7 +251,7 @@ std::wstring SelectFolder(HWND owner, const std::wstring& current) {
         DWORD options = 0;
         dialog->GetOptions(&options);
         dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        dialog->SetTitle(L"Папка для скриншотов");
+        dialog->SetTitle(Tr(L"Screenshots folder"));
         IShellItem* start = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(current.c_str(), nullptr, IID_IShellItem,
                                                   reinterpret_cast<void**>(&start)))) {
@@ -256,18 +273,45 @@ std::wstring SelectFolder(HWND owner, const std::wstring& current) {
     return selected;
 }
 
-std::wstring NewFilename() {
+std::wstring NewFilename(std::wstring name, const std::wstring& title, unsigned number) {
     SYSTEMTIME now{};
     GetLocalTime(&now);
-    wchar_t name[64]{};
-    swprintf(name, std::size(name), L"Кадр_%04u-%02u-%02u_%02u-%02u-%02u-%03u",
-             now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    wchar_t date[32]{}, time[32]{};
+    swprintf(date, std::size(date), L"%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
+    swprintf(time, std::size(time), L"%02u-%02u-%02u-%03u", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+    const std::pair<const wchar_t*, std::wstring> fields[]{
+        {L"{date}", date}, {L"{time}", time}, {L"{counter}", std::to_wstring(number)},
+        {L"{window}", title.empty() ? L"Desktop" : title},
+    };
+    for (const auto& [key, value] : fields) {
+        std::size_t at = 0;
+        while ((at = name.find(key, at)) != std::wstring::npos) {
+            name.replace(at, std::wcslen(key), value);
+            at += value.size();
+        }
+    }
+    if (name.size() > 96) name.resize(96);
+    for (auto& ch : name) if (ch < 32 || std::wcschr(L"<>:\"/\\|?*", ch)) ch = L'_';
+    while (!name.empty() && (name.back() == L'.' || name.back() == L' ')) name.pop_back();
+    if (name.empty()) name = L"Kadr_" + std::to_wstring(number);
+    const auto base = Lower(name.substr(0, name.find(L'.')));
+    if (base == L"con" || base == L"aux" || base == L"prn" || base == L"nul" ||
+        (base.size() == 4 && (base.substr(0, 3) == L"com" || base.substr(0, 3) == L"lpt") &&
+         base.back() >= L'0' && base.back() <= L'9')) name.insert(0, L"Kadr_");
     return name;
+}
+
+bool SaveJobImage(SaveJob& job) {
+    if (job.path.empty()) return SaveImage(job.source(), job.folder, job.name, job.options, &job.savedPath);
+    if (!SaveImageAs(job.source(), job.path, job.options)) return false;
+    job.savedPath = job.path;
+    return true;
 }
 
 unsigned __stdcall SaveWorker(void* data) {
     auto& job = *static_cast<SaveJob*>(data);
-    job.saved = SaveImage(job.source(), job.folder, job.name, job.options);
+    job.saved = SaveJobImage(job);
+    job.error = job.saved ? 0 : GetLastError();
     PostMessageW(job.notify, SaveMessage, job.sequence, 0);
     return 0;
 }
@@ -286,6 +330,9 @@ private:
     bool settingsHighContrast_ = false;
     int settingsPage_ = IDC_PAGE_CAPTURE;
     Appearance appearanceDraft_;
+    AdvancedOptions advancedDraft_;
+    std::array<std::wstring, std::size(Actions)> advancedKeysDraft_;
+    DialogTheme settingsTheme_;
     COLORREF settingsColors_[16]{};
     HICON icon_ = nullptr;
     UINT taskbarCreated_ = 0;
@@ -300,20 +347,42 @@ private:
     std::shared_ptr<Image> clipboard_;
     int clipboardRetries_ = 0;
     bool trayReady_ = false;
+    bool welcomeNeeded_ = false;
+    HBRUSH settingsBrush_ = nullptr;
+    Palette settingsPalette_{};
     bool exiting_ = false;
+    HANDLE ocrWorker_ = nullptr, cancelOcr_ = nullptr;
+    DWORD lastOcrError_ = 0;
+    int activeProfile_ = 0;
+    Action lastAction_ = Action::Inline;
+    DWORD lastSaveError_ = 0;
+    RECT lastRegion_{};
+    std::wstring windowTitle_;
+    std::deque<std::wstring> recent_;
+    unsigned fileCounter_ = 0;
+    struct Delayed { Action action; HWND foreground; int profile; };
+    std::optional<Delayed> delayed_;
 
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
     static INT_PTR CALLBACK SettingsProc(HWND, UINT, WPARAM, LPARAM);
     static void EditorComplete(EditorResult, Image, RECT);
     LRESULT message(UINT message, WPARAM wparam, LPARAM lparam);
-    void start(Action action, HWND foreground = nullptr);
-    void output(Image image);
+    void start(Action action, HWND foreground = nullptr, int profile = 0, bool delayed = false);
+    void output(Image image, EditorResult result = EditorResult::Captured);
+    void undoScroll();
+    void resumeScroll();
+    std::vector<std::wstring> recentFiles() const;
+    void compare();
+    void diagnostic();
+    void openProject();
+    void settingsTransfer(bool save);
     void enqueue(std::unique_ptr<SaveJob> job);
     void startSave();
     void completeSave(bool notify);
     void tryClipboard();
     void readSettings();
-    bool writeSettings(const Settings& settings);
+    Settings loadSettings(const std::wstring& path) const;
+    bool writeSettings(const Settings& settings, const std::wstring& path = {});
     void showSettings();
     bool applySettings(const Settings& candidate, std::wstring& problem);
     bool setBindings(const std::vector<Binding>& desired, std::wstring& problem);
@@ -345,28 +414,38 @@ void App::readSettings() {
         std::wstring configFolder = JoinPath(local, L"Kadr");
         if (EnsureFolder(configFolder)) settingsFile_ = JoinPath(configFolder, L"settings.ini");
     }
+    welcomeNeeded_ = !GetPrivateProfileIntW(L"Kadr", L"Onboarded", 0, settingsFile_.c_str()) &&
+        GetPrivateProfileIntW(L"Kadr", L"Language", 99, settingsFile_.c_str()) == 99;
+    settings_ = loadSettings(settingsFile_);
+    UiLanguage = settings_.language;
+}
+
+Settings App::loadSettings(const std::wstring& path) const {
+    Settings candidate;
     const auto setting = [&](const wchar_t* key, const wchar_t* fallback) {
-        if (settingsFile_.empty()) return std::wstring(fallback);
+        if (path.empty()) return std::wstring(fallback);
         wchar_t text[2048]{};
-        GetPrivateProfileStringW(L"Kadr", key, fallback, text, std::size(text), settingsFile_.c_str());
+        GetPrivateProfileStringW(L"Kadr", key, fallback, text, std::size(text), path.c_str());
         return std::wstring(text);
     };
-    settings_.copy = setting(L"Copy", L"1") == L"1";
-    settings_.save = setting(L"Save", L"1") == L"1";
-    settings_.right = setting(L"RightButton", L"1") == L"1";
-    settings_.notify = setting(L"Notifications", L"0") == L"1";
-    settings_.startup = setting(L"Startup", L"0") == L"1";
-    settings_.folder = setting(L"Folder", DefaultFolder().c_str());
+    const auto language=setting(L"Language",L"");
+    candidate.language=static_cast<Language>(ReadNumber(language,0,0,2));
+    candidate.copy = setting(L"Copy", L"1") == L"1";
+    candidate.save = setting(L"Save", L"1") == L"1";
+    candidate.right = setting(L"RightButton", L"1") == L"1";
+    candidate.notify = setting(L"Notifications", L"0") == L"1";
+    candidate.startup = setting(L"Startup", L"0") == L"1";
+    candidate.folder = setting(L"Folder", DefaultFolder().c_str());
     const auto format = setting(L"ImageFormat", L"PNG");
     for (std::size_t i = 0; i < std::size(ImageFormats); ++i) {
-        if (format == ImageFormats[i].name) settings_.output.format = static_cast<ImageFormat>(i);
+        if (format == ImageFormats[i].name) candidate.output.format = static_cast<ImageFormat>(i);
     }
-    settings_.output.jpegQuality = ReadNumber(setting(L"JpegQuality", L"100"), 100, 1, 100);
+    candidate.output.jpegQuality = ReadNumber(setting(L"JpegQuality", L"100"), 100, 1, 100);
     const int megapixels = ReadNumber(setting(L"ImportMegapixels", L"8"), DefaultImportMegapixels, 0, 32);
     for (const auto& size : ImportSizes) {
-        if (size.megapixels == megapixels) settings_.importMegapixels = megapixels;
+        if (size.megapixels == megapixels) candidate.importMegapixels = megapixels;
     }
-    auto& appearance = settings_.appearance;
+    auto& appearance = candidate.appearance;
     appearance.theme = static_cast<Theme>(ReadNumber(setting(L"Theme", L"0"), 0, 0, int(Theme::Count) - 1));
     appearance.accent = ReadColor(setting(L"Accent", L""), DefaultAccent);
     appearance.panel = ReadColor(setting(L"PanelColor", L""), CLR_INVALID);
@@ -374,12 +453,40 @@ void App::readSettings() {
     appearance.penSize = ReadNumber(setting(L"PenSize", L"4"), 4, 1, 28);
     appearance.toolbarFont = {setting(L"ToolbarFont", DefaultFont), setting(L"ToolbarFontFile", L"")};
     appearance.textFont = {setting(L"TextFont", DefaultFont), setting(L"TextFontFile", L"")};
-    for (std::size_t i = 0; i < settings_.keys.size(); ++i)
-        settings_.keys[i] = setting(Actions[i].setting, Actions[i].defaultKey);
+    for (std::size_t i = 0; i < candidate.keys.size(); ++i)
+        candidate.keys[i] = setting(Actions[i].setting, Actions[i].defaultKey);
+    auto& options = candidate.advanced;
+    options.autoTrim = setting(L"AutoTrim", L"0") == L"1";
+    options.cursor = setting(L"Cursor", L"0") == L"1";
+    options.loupe = setting(L"Loupe", L"0") == L"1";
+    options.snap = setting(L"Snap", L"1") == L"1";
+    options.toolbarBottom = setting(L"ToolbarBottom", L"0") == L"1";
+    options.filename = setting(L"Filename", options.filename.c_str());
+    options.toolbar = setting(L"Toolbar", L"");
+    options.delay = ReadNumber(setting(L"Delay", L""), 0, 0, 10);
+    options.scrollTop = ReadNumber(setting(L"ScrollTop", L""), 0, 0, 2000);
+    options.scrollBottom = ReadNumber(setting(L"ScrollBottom", L""), 0, 0, 2000);
+    options.exportSize = ReadNumber(setting(L"ExportSize", L""), 100, 1, 100);
+    options.exportWidth = ReadNumber(setting(L"ExportWidth", L""), 0, 0, 16384);
+    options.memoryMiB = ReadNumber(setting(L"MemoryMiB", L""), 96, 16, 192);
+    options.toolbarSize = ReadNumber(setting(L"ToolbarSize", L""), 32, 24, 48);
+    for (std::size_t i = 0; i < options.profiles.size(); ++i) {
+        auto& profile = options.profiles[i];
+        const auto key = L"Profile" + std::to_wstring(i + 2);
+        profile.copy = setting((key + L"Copy").c_str(), profile.copy ? L"1" : L"0") == L"1";
+        profile.save = setting((key + L"Save").c_str(), profile.save ? L"1" : L"0") == L"1";
+        profile.folder = setting((key + L"Folder").c_str(), L"");
+        profile.output.format = static_cast<ImageFormat>(ReadNumber(setting((key + L"Format").c_str(), L""),
+            int(profile.output.format), 0, int(ImageFormat::Count) - 1));
+        profile.output.jpegQuality = ReadNumber(setting((key + L"Quality").c_str(), L""),
+            profile.output.jpegQuality, 1, 100);
+    }
+    return candidate;
 }
 
-bool App::writeSettings(const Settings& settings) {
-    if (settingsFile_.empty()) return false;
+bool App::writeSettings(const Settings& settings, const std::wstring& path) {
+    const auto& destination = path.empty() ? settingsFile_ : path;
+    if (destination.empty()) return false;
     std::wstring data = L"\ufeff[Kadr]\r\n";
     const auto add = [&data](const wchar_t* key, const std::wstring& value) {
         data += key;
@@ -387,6 +494,8 @@ bool App::writeSettings(const Settings& settings) {
         data += value;
         data += L"\r\n";
     };
+    add(L"Onboarded", L"1");
+    add(L"Language", std::to_wstring(static_cast<int>(settings.language)));
     add(L"Copy", settings.copy ? L"1" : L"0");
     add(L"Save", settings.save ? L"1" : L"0");
     add(L"RightButton", settings.right ? L"1" : L"0");
@@ -406,17 +515,41 @@ bool App::writeSettings(const Settings& settings) {
     add(L"ToolbarFontFile", appearance.toolbarFont.file);
     add(L"TextFont", appearance.textFont.face);
     add(L"TextFontFile", appearance.textFont.file);
+    const auto& options = settings.advanced;
+    add(L"AutoTrim", options.autoTrim ? L"1" : L"0");
+    add(L"Cursor", options.cursor ? L"1" : L"0");
+    add(L"Loupe", options.loupe ? L"1" : L"0");
+    add(L"Snap", options.snap ? L"1" : L"0");
+    add(L"ToolbarBottom", options.toolbarBottom ? L"1" : L"0");
+    add(L"Filename", options.filename);
+    add(L"Toolbar", options.toolbar);
+    add(L"Delay", std::to_wstring(options.delay));
+    add(L"ScrollTop", std::to_wstring(options.scrollTop));
+    add(L"ScrollBottom", std::to_wstring(options.scrollBottom));
+    add(L"ExportSize", std::to_wstring(options.exportSize));
+    add(L"ExportWidth", std::to_wstring(options.exportWidth));
+    add(L"MemoryMiB", std::to_wstring(options.memoryMiB));
+    add(L"ToolbarSize", std::to_wstring(options.toolbarSize));
+    for (std::size_t i = 0; i < options.profiles.size(); ++i) {
+        const auto& profile = options.profiles[i];
+        const auto key = L"Profile" + std::to_wstring(i + 2);
+        add((key + L"Copy").c_str(), profile.copy ? L"1" : L"0");
+        add((key + L"Save").c_str(), profile.save ? L"1" : L"0");
+        add((key + L"Folder").c_str(), profile.folder);
+        add((key + L"Format").c_str(), std::to_wstring(int(profile.output.format)));
+        add((key + L"Quality").c_str(), std::to_wstring(profile.output.jpegQuality));
+    }
     for (std::size_t i = 0; i < settings.keys.size(); ++i) add(Actions[i].setting, settings.keys[i]);
 
-    const std::wstring temporary = settingsFile_ + L".tmp";
+    const std::wstring temporary = destination + L".tmp";
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     const DWORD size = static_cast<DWORD>(data.size() * sizeof(wchar_t));
     DWORD written = 0;
     const bool ok = WriteFile(file, data.data(), size, &written, nullptr) && written == size && FlushFileBuffers(file);
     CloseHandle(file);
-    if (ok && MoveFileExW(temporary.c_str(), settingsFile_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        WritePrivateProfileStringW(nullptr, nullptr, nullptr, settingsFile_.c_str());
+    if (ok && MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        WritePrivateProfileStringW(nullptr, nullptr, nullptr, destination.c_str());
         return true;
     }
     DeleteFileW(temporary.c_str());
@@ -432,15 +565,19 @@ bool App::setBindings(const std::vector<Binding>& desired, std::wstring& problem
         } else {
             const auto action = (key.id - FirstHotkey) / KeysPerAction;
             if (!problem.empty()) problem += L"\n";
-            problem += std::wstring(Actions[action].title) + L" — сочетание уже занято или недоступно.";
+            problem += std::wstring(Tr(Actions[action].title)) + Tr(L" — the shortcut is already in use or unavailable.");
         }
     }
     return problem.empty();
 }
 
 bool App::applySettings(const Settings& candidate, std::wstring& problem) {
-    if (candidate.save && (candidate.folder.empty() || PathIsRelativeW(candidate.folder.c_str()))) {
-        problem = L"Выбери папку для сохранения или введи её полный путь.";
+    const bool usesDefaultFolder = candidate.save || std::any_of(candidate.advanced.profiles.begin(),
+        candidate.advanced.profiles.end(), [](const CaptureProfile& item) { return item.save && item.folder.empty(); });
+    const bool relativeProfile = std::any_of(candidate.advanced.profiles.begin(), candidate.advanced.profiles.end(),
+        [](const CaptureProfile& item) { return item.save && !item.folder.empty() && PathIsRelativeW(item.folder.c_str()); });
+    if (relativeProfile || (usesDefaultFolder && (candidate.folder.empty() || PathIsRelativeW(candidate.folder.c_str())))) {
+        problem = Tr(L"Choose a save folder or enter its full path.");
         return false;
     }
     std::vector<Binding> desired;
@@ -472,16 +609,18 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
     const bool startupChanged = candidate.startup != settings_.startup;
     if (startupChanged && !SetStartup(candidate.startup)) {
         restoreKeys();
-        problem = L"Windows не разрешила изменить автозапуск.";
+        problem = Tr(L"Windows could not change startup settings.");
         return false;
     }
     if (!writeSettings(candidate)) {
         if (startupChanged) SetStartup(settings_.startup);
         restoreKeys();
-        problem = L"Не удалось записать настройки в папку LocalAppData.";
+        problem = Tr(L"Could not write settings to LocalAppData.");
         return false;
     }
     settings_ = candidate;
+    UiLanguage = settings_.language;
+    updateTray();
     return true;
 }
 
@@ -493,7 +632,7 @@ void App::addTray() {
     icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     icon.uCallbackMessage = TrayMessage;
     icon.hIcon = icon_;
-    wcscpy(icon.szTip, L"Кадр");
+    wcscpy(icon.szTip, L"Kadr");
     trayReady_ = Shell_NotifyIconW(NIM_ADD, &icon);
 }
 
@@ -504,7 +643,11 @@ void App::updateTray() {
     icon.hWnd = hwnd_;
     icon.uID = TrayId;
     icon.uFlags = NIF_TIP;
-    wcscpy(icon.szTip, scroll_ ? L"Кадр · прокрутка · F8 — готово, Esc — отмена" : L"Кадр");
+    if (scroll_)
+        swprintf(icon.szTip, std::size(icon.szTip), L"%ls · %zu / %d px · %ls",
+                 Tr(L"Scrolling capture"), scroll_->strips.size(), scroll_->height,
+                 scroll_->paused ? Tr(L"F6 resume") : Tr(L"F7 undo · F8 finish"));
+    else wcscpy(icon.szTip, L"Kadr");
     Shell_NotifyIconW(NIM_MODIFY, &icon);
 }
 
@@ -554,6 +697,7 @@ bool App::initialize(HINSTANCE instance) {
     }
     setBindings(desired, problem);
     if (!problem.empty()) report(problem.c_str(), true);
+    if (welcomeNeeded_) PostMessageW(hwnd_,WelcomeMessage,0,0);
     return true;
 }
 
@@ -568,79 +712,161 @@ int App::run() {
 }
 
 void App::EditorComplete(EditorResult result, Image image, RECT area) {
-    if (result == EditorResult::Captured) active->output(std::move(image));
+    if (result == EditorResult::Captured || result == EditorResult::Copy || result == EditorResult::Save ||
+        result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr) {
+        if (result == EditorResult::Captured && !IsRectEmpty(&area)) active->lastRegion_ = area;
+        active->output(std::move(image), result);
+    }
     if (result == EditorResult::Scroll) active->beginScroll(area);
-    if (result == EditorResult::Failed) active->report(L"Не удалось получить снимок экрана.", true);
+    if (result == EditorResult::Failed) active->report(Tr(L"Could not capture the screen."), true);
 }
 
-void App::start(Action action, HWND foreground) {
+void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (exiting_) return;
     if (scroll_) {
         if (action == Action::Scroll) endScroll(true);
         return;
     }
-    if (settingsWindow_) {
-        SetForegroundWindow(settingsWindow_);
+    if (settingsWindow_) { SetForegroundWindow(settingsWindow_); return; }
+    if (IsEditorOpen()) { FocusEditor(); return; }
+    if (!foreground) foreground = GetForegroundWindow();
+    if (settings_.advanced.delay && !delayed) {
+        delayed_ = Delayed{action, foreground, profile};
+        if (!SetTimer(hwnd_, DelayTimer, settings_.advanced.delay * 1000, nullptr)) {
+            delayed_.reset();
+            report(Tr(L"Could not start the capture timer."), true);
+            return;
+        }
+        report(Tr(L"Delayed capture scheduled. Open the tray menu to cancel."));
         return;
     }
-    if (IsEditorOpen()) {
-        OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, settings_.importMegapixels, EditorComplete);
-        return;
+    activeProfile_ = profile;
+    lastAction_ = action;
+    windowTitle_.clear();
+    if (settings_.advanced.filename.find(L"{window}") != std::wstring::npos) {
+        wchar_t title[256]{};
+        if (foreground && foreground != hwnd_) GetWindowTextW(foreground, title, std::size(title));
+        windowTitle_ = title;
     }
+    const auto open = [&](Mode mode, bool right = false) {
+        OpenEditor(instance_, mode, right, settings_.appearance, settings_.importMegapixels,
+                   settings_.advanced, EditorComplete);
+    };
+    const bool cursor = settings_.advanced.cursor;
     switch (action) {
-    case Action::Inline: OpenEditor(instance_, Mode::Inline, settings_.right, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
-    case Action::Quick: OpenEditor(instance_, Mode::Quick, false, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
-    case Action::After: OpenEditor(instance_, Mode::After, false, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
-    case Action::Scroll: OpenEditor(instance_, Mode::Scroll, false, settings_.appearance, settings_.importMegapixels, EditorComplete); break;
+    case Action::Inline: open(Mode::Inline, settings_.right); break;
+    case Action::Quick: open(Mode::Quick); break;
+    case Action::After: open(Mode::After); break;
+    case Action::Scroll: open(Mode::Scroll); break;
+    case Action::PickWindow: open(Mode::WindowPick); break;
+    case Action::Monitor: {
+        POINT mouse{};
+        GetCursorPos(&mouse);
+        MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
+        if (GetMonitorInfoW(MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST), &monitor))
+            output(Image::Capture(monitor.rcMonitor, cursor));
+        break;
+    }
+    case Action::Repeat: {
+        const RECT desktop = DesktopBounds();
+        RECT region{};
+        if (IntersectRect(&region, &desktop, &lastRegion_)) output(Image::Capture(region, cursor));
+        else report(Tr(L"Capture a region first."), true);
+        break;
+    }
     case Action::Window: {
-        if (!foreground) foreground = GetForegroundWindow();
         if (!foreground || foreground == hwnd_ || IsIconic(foreground)) {
-            report(L"Сначала выбери окно, которое нужно снять.", true);
+            report(Tr(L"First select a window to capture."), true);
             return;
         }
         RECT window{};
         if (FAILED(DwmGetWindowAttribute(foreground, DWMWA_EXTENDED_FRAME_BOUNDS, &window, sizeof(window))) &&
             !GetWindowRect(foreground, &window)) {
-            report(L"Не удалось определить размеры окна.", true);
+            report(Tr(L"Could not determine window bounds."), true);
             return;
         }
         const RECT desktop = DesktopBounds();
         RECT clipped{};
         if (!IntersectRect(&clipped, &desktop, &window)) {
-            report(L"Выбранное окно находится вне экрана.", true);
+            report(Tr(L"The selected window is off screen."), true);
             return;
         }
-        output(Image::Capture(clipped));
+        output(Image::Capture(clipped, cursor));
         break;
     }
-    case Action::Screen: output(Image::Capture(DesktopBounds())); break;
+    case Action::Screen: output(Image::Capture(DesktopBounds(), cursor)); break;
     default: break;
     }
 }
 
-void App::output(Image image) {
-    if (!image) {
-        report(L"Не удалось получить снимок экрана.", true);
+void App::output(Image image, EditorResult result) {
+    if (!image) { report(Tr(L"Could not capture the screen."), true); return; }
+    if (result == EditorResult::Pin) { PinImage(instance_, std::move(image)); return; }
+    if (result == EditorResult::Ocr) {
+        if (ocrWorker_) { report(Tr(L"Text recognition is already running.")); return; }
+        cancelOcr_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ocrWorker_ = StartOcr(hwnd_, std::move(image), cancelOcr_);
+        if (!ocrWorker_) {
+            if (cancelOcr_) CloseHandle(cancelOcr_);
+            cancelOcr_ = nullptr;
+            report(Tr(L"Could not start text recognition."), true);
+        }
         return;
     }
+    const auto& options = settings_.advanced;
+    const CaptureProfile defaults{settings_.copy, settings_.save, settings_.folder, settings_.output};
+    const auto& profile = activeProfile_ ? options.profiles[activeProfile_ - 1] : defaults;
+    const bool copy = result == EditorResult::Copy || (result == EditorResult::Captured && profile.copy);
+    const bool save = result == EditorResult::Save || result == EditorResult::SaveAs ||
+                      (result == EditorResult::Captured && profile.save);
+    if (!copy && !save) return;
+    const int width = options.exportWidth ? options.exportWidth : std::max(1, MulDiv(image.width, options.exportSize, 100));
+    if (width != image.width) {
+        auto resized = ResizeImage(image, width, std::max(1, MulDiv(image.height, width, image.width)));
+        if (!resized) {
+            report(Tr(L"Could not resize the image within the memory limit."), true);
+            return;
+        }
+        image = std::move(resized);
+    }
+    auto outputOptions = profile.output;
+    std::wstring path;
+    if (result == EditorResult::SaveAs) {
+        constexpr wchar_t filter[] = L"PNG (*.png)\0*.png\0JPEG (*.jpg)\0*.jpg\0BMP (*.bmp)\0*.bmp\0TIFF (*.tiff)\0*.tiff\0";
+        DWORD index = static_cast<DWORD>(outputOptions.format) + 1;
+        path = PickPath(hwnd_, true, filter, nullptr, &index);
+        if (path.empty()) return;
+        outputOptions.format = static_cast<ImageFormat>(index - 1);
+        const auto dot = path.find_last_of(L'.'), slash = path.find_last_of(L"\\/");
+        if (dot == std::wstring::npos || dot < slash) path += ImageFormats[index - 1].extension;
+        else {
+            const auto extension = Lower(path.substr(dot));
+            if (extension == L".png") outputOptions.format = ImageFormat::Png;
+            else if (extension == L".jpg" || extension == L".jpeg") outputOptions.format = ImageFormat::Jpeg;
+            else if (extension == L".bmp") outputOptions.format = ImageFormat::Bmp;
+            else if (extension == L".tiff" || extension == L".tif") outputOptions.format = ImageFormat::Tiff;
+            else path += ImageFormats[index - 1].extension;
+        }
+    }
     GdiFlush();
-    auto shared = settings_.copy ? std::make_shared<Image>(std::move(image)) : nullptr;
+    auto shared = copy ? std::make_shared<Image>(std::move(image)) : nullptr;
     if (shared) {
         clipboard_ = shared;
         clipboardRetries_ = 8;
         tryClipboard();
     }
-    if (settings_.save) {
+    if (save) {
         auto job = std::make_unique<SaveJob>();
         job->image = std::move(image);
         job->shared = std::move(shared);
-        job->folder = settings_.folder;
-        job->name = NewFilename();
-        job->options = settings_.output;
+        job->folder = profile.folder.empty() ? settings_.folder : profile.folder;
+        job->name = NewFilename(options.filename, windowTitle_, ++fileCounter_);
+        job->path = std::move(path);
+        job->options = outputOptions;
         job->notify = hwnd_;
         enqueue(std::move(job));
-    } else if (settings_.copy && settings_.notify && !clipboard_) {
-        report(L"Снимок скопирован в буфер.");
+    } else if (copy && settings_.notify && !clipboard_) {
+        report(Tr(L"Screenshot copied to the clipboard."));
     }
 }
 
@@ -654,7 +880,7 @@ void App::tryClipboard() {
     if (--clipboardRetries_ > 0 && SetTimer(hwnd_, ClipboardTimer, 30, nullptr)) return;
     clipboard_.reset();
     KillTimer(hwnd_, ClipboardTimer);
-    report(L"Снимок не попал в буфер обмена. Возможно, буфер занят другим приложением.", true);
+    report(Tr(L"Could not copy the screenshot. Another app may be using the clipboard."), true);
 }
 
 void App::enqueue(std::unique_ptr<SaveJob> job) {
@@ -664,8 +890,8 @@ void App::enqueue(std::unique_ptr<SaveJob> job) {
     if (queuedBytes > 96u * 1024 * 1024 || pending_.size() >= 6) {
         completeSave(!exiting_);
         for (const auto& queued : pending_) {
-            const bool saved = SaveImage(queued->source(), queued->folder, queued->name, queued->options);
-            if (!saved) report(L"Не удалось сохранить снимок. Проверь папку и свободное место.", true);
+            const bool saved = SaveJobImage(*queued);
+            if (!saved) report(Tr(L"Could not save the screenshot. Check the folder and available space."), true);
         }
         pending_.clear();
     }
@@ -680,7 +906,8 @@ void App::startSave() {
         pending_.pop_front();
         worker_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, SaveWorker, saving_.get(), 0, nullptr));
         if (worker_) return;
-        saving_->saved = SaveImage(saving_->source(), saving_->folder, saving_->name, saving_->options);
+        saving_->saved = SaveJobImage(*saving_);
+        saving_->error = saving_->saved ? 0 : GetLastError();
         completeSave(true);
     }
 }
@@ -692,28 +919,42 @@ void App::completeSave(bool notify) {
         CloseHandle(worker_);
         worker_ = nullptr;
     }
-    if (!saving_->saved) report(L"Не удалось сохранить снимок. Проверь папку и свободное место.", true);
-    else if (notify && settings_.notify) report(L"Снимок сохранён.");
+    lastSaveError_ = saving_->error;
+    if (!saving_->saved) report(Tr(L"Could not save the screenshot. Check the folder and available space."), true);
+    else {
+        const auto& path = saving_->savedPath;
+        if (!path.empty()) {
+            recent_.erase(std::remove(recent_.begin(), recent_.end(), path), recent_.end());
+            recent_.push_front(path);
+            if (recent_.size() > 8) recent_.pop_back();
+        }
+        if (notify && settings_.notify) report(Tr(L"Screenshot saved."));
+    }
     saving_.reset();
 }
 
 void App::beginScroll(RECT area) {
+    area.top += settings_.advanced.scrollTop;
+    area.bottom -= settings_.advanced.scrollBottom;
+    if (Height(area) < 64) { report(Tr(L"Scrolling margins leave fewer than 64 pixels."), true); return; }
     scroll_.emplace();
     scroll_->area = area;
     const POINT center{area.left + Width(area) / 2, area.top + Height(area) / 2};
     scroll_->target = GetAncestor(WindowFromPoint(center), GA_ROOT);
     scroll_->f8 = RegisterHotKey(hwnd_, FinishScrollKey, MOD_NOREPEAT, VK_F8);
     scroll_->escape = RegisterHotKey(hwnd_, CancelScrollKey, MOD_NOREPEAT, VK_ESCAPE);
+    scroll_->undo = RegisterHotKey(hwnd_, UndoScrollKey, MOD_NOREPEAT, VK_F7);
+    scroll_->resume = RegisterHotKey(hwnd_, ResumeScrollKey, MOD_NOREPEAT, VK_F6);
     if (!SetTimer(hwnd_, ScrollTimer, 220, nullptr)) {
         endScroll(false);
-        report(L"Не удалось начать захват с прокруткой.", true);
+        report(Tr(L"Could not start scrolling capture."), true);
         return;
     }
     updateTray();
 }
 
 void App::sampleScroll() {
-    if (!scroll_) return;
+    if (!scroll_ || scroll_->paused) return;
     auto& session = *scroll_;
     const POINT center{session.area.left + Width(session.area) / 2,
                        session.area.top + Height(session.area) / 2};
@@ -721,14 +962,14 @@ void App::sampleScroll() {
     const int width = Width(session.area), height = Height(session.area);
     if (std::size_t(width) * height * 4 > ScrollLimit) {
         endScroll(false);
-        report(L"Выбери область поменьше для захвата с прокруткой.", true);
+        report(Tr(L"Select a smaller scrolling region."), true);
         return;
     }
     if (!session.current) session.current = Image::Allocate(width, height);
     auto& frame = session.current;
     if (!frame) {
         endScroll(false);
-        report(L"Недостаточно памяти для захвата с прокруткой.", true);
+        report(Tr(L"Not enough memory for scrolling capture."), true);
         return;
     }
     if (!frame.captureInto(session.area)) return;
@@ -736,6 +977,7 @@ void App::sampleScroll() {
         session.height = height;
         session.strips.emplace_back(frame.pixels, frame.pixels + std::size_t(width) * height);
         std::swap(session.previous, session.current);
+        updateTray();
         return;
     }
     auto match = MatchScroll(session.previous.pixels, frame.pixels, width, height);
@@ -743,16 +985,74 @@ void App::sampleScroll() {
         session.unmatched = false;
         return;
     }
+    if (session.strips.size() == 1 && settings_.advanced.autoTrim && match.kind == MatchKind::Unmatched) {
+        const auto before = stitch::Describe(session.previous.pixels, width, height);
+        const auto after = stitch::Describe(frame.pixels, width, height);
+        const auto fixed = [&](int first, int step) {
+            int same = 0, detail = 0;
+            while (same < height / 4 && before[first + same * step].hash == after[first + same * step].hash) {
+                detail += before[first + same * step].weight > 1;
+                ++same;
+            }
+            return detail >= 3 && same < height / 4 ? same : 0;
+        };
+        const int top = fixed(0, 1), bottom = fixed(height - 1, -1);
+        if ((top || bottom) && height - top - bottom >= 64) {
+            const int inner = height - top - bottom;
+            const auto offset = std::size_t(top) * width;
+            auto trimmed = MatchScroll(session.previous.pixels + offset, frame.pixels + offset, width, inner);
+            if (trimmed.kind == MatchKind::Forward) {
+                const RECT bounds{0, top, width, height - bottom};
+                auto first = session.previous.crop(bounds);
+                auto second = frame.crop(bounds);
+                if (first && second) {
+                    session.area.top += top;
+                    session.area.bottom -= bottom;
+                    session.previous = std::move(first);
+                    frame = std::move(second);
+                    session.height = inner;
+                    session.strips.front().assign(session.previous.pixels,
+                        session.previous.pixels + std::size_t(width) * inner);
+                    match = trimmed;
+                }
+            }
+        }
+    }
     session.unmatched = match.kind == MatchKind::Unmatched;
     if (session.unmatched) return;
     if (std::size_t(session.height + match.rows) * frame.width * 4 > ScrollLimit) {
-        endScroll(true, L"Достигнут предел размера. Сохранена собранная часть длинного снимка.");
+        endScroll(true, Tr(L"The size limit was reached. The captured part was saved."));
         return;
     }
     auto* first = frame.pixels + std::size_t(frame.height - match.rows) * frame.width;
     session.strips.emplace_back(first, frame.pixels + std::size_t(frame.width) * frame.height);
     session.height += match.rows;
-    std::swap(session.previous, session.current);
+    auto reusable = std::move(session.older);
+    session.older = std::move(session.previous);
+    session.previous = std::move(session.current);
+    if (reusable.width == session.previous.width && reusable.height == session.previous.height)
+        session.current = std::move(reusable);
+    updateTray();
+}
+
+void App::undoScroll() {
+    if (!scroll_ || scroll_->strips.size() < 2 || !scroll_->older) return;
+    auto& session = *scroll_;
+    session.height -= int(session.strips.back().size() / Width(session.area));
+    session.strips.pop_back();
+    session.current = std::move(session.previous);
+    session.previous = std::move(session.older);
+    session.unmatched = false;
+    session.paused = true;
+    KillTimer(hwnd_, ScrollTimer);
+    updateTray();
+    report(Tr(L"Last frame removed. Scroll back before pressing F6 to resume."));
+}
+
+void App::resumeScroll() {
+    if (!scroll_ || !scroll_->paused) return;
+    scroll_->paused = !SetTimer(hwnd_, ScrollTimer, 220, nullptr);
+    updateTray();
 }
 
 void App::endScroll(bool save, const wchar_t* note) {
@@ -762,11 +1062,13 @@ void App::endScroll(bool save, const wchar_t* note) {
     scroll_.reset();
     if (session.f8) UnregisterHotKey(hwnd_, FinishScrollKey);
     if (session.escape) UnregisterHotKey(hwnd_, CancelScrollKey);
+    if (session.undo) UnregisterHotKey(hwnd_, UndoScrollKey);
+    if (session.resume) UnregisterHotKey(hwnd_, ResumeScrollKey);
     updateTray();
     if (!save) return;
 
     if (session.strips.empty()) {
-        report(L"Захват с прокруткой не успел получить первый кадр.", true);
+        report(Tr(L"Scrolling capture did not receive a first frame."), true);
         return;
     }
     Image result;
@@ -775,7 +1077,7 @@ void App::endScroll(bool save, const wchar_t* note) {
     } else {
         result = Image::Allocate(Width(session.area), session.height);
         if (!result) {
-            report(L"Недостаточно памяти для сборки длинного снимка.", true);
+            report(Tr(L"Not enough memory to assemble the long screenshot."), true);
             return;
         }
         auto* destination = result.pixels;
@@ -785,22 +1087,175 @@ void App::endScroll(bool save, const wchar_t* note) {
     session.strips.clear();
     session.previous = {};
     session.current = {};
+    session.older = {};
     output(std::move(result));
     if (note) report(note, true);
     else if (session.unmatched)
-        report(L"Последний кадр не состыковался. Сохранена собранная часть. Листай вниз меньшими шагами.", true);
+        report(Tr(L"The last frame did not align. The captured part was saved. Scroll in smaller steps."), true);
+}
+
+std::vector<std::wstring> App::recentFiles() const {
+    std::vector<std::pair<FILETIME, std::wstring>> files;
+    const auto add = [&](std::wstring path, FILETIME time) {
+        if (std::any_of(files.begin(), files.end(), [&path](const auto& item) {
+            return _wcsicmp(item.second.c_str(), path.c_str()) == 0;
+        })) return;
+        const auto at = std::find_if(files.begin(), files.end(), [&](const auto& item) {
+            return CompareFileTime(&time, &item.first) > 0;
+        });
+        files.insert(at, {time, std::move(path)});
+        if (files.size() > 8) files.pop_back();
+    };
+    for (const auto& path : recent_) {
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
+            add(path, info.ftLastWriteTime);
+    }
+    std::vector<std::wstring> folders{settings_.folder};
+    for (const auto& profile : settings_.advanced.profiles)
+        if (!profile.folder.empty() && std::find(folders.begin(), folders.end(), profile.folder) == folders.end())
+            folders.push_back(profile.folder);
+    for (const auto& folder : folders) {
+        if (folder.empty()) continue;
+        WIN32_FIND_DATAW data{};
+        HANDLE search = FindFirstFileW(JoinPath(folder, L"*").c_str(), &data);
+        if (search == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_HIDDEN)) continue;
+            const std::wstring name = data.cFileName;
+            const auto dot = name.find_last_of(L'.');
+            if (dot == std::wstring::npos) continue;
+            const auto extension = Lower(name.substr(dot));
+            if (std::any_of(std::begin(ImageFormats), std::end(ImageFormats),
+                            [&extension](const auto& item) { return extension == item.extension; }))
+                add(JoinPath(folder, name), data.ftLastWriteTime);
+        } while (FindNextFileW(search, &data));
+        FindClose(search);
+    }
+    std::vector<std::wstring> result;
+    for (auto& item : files) result.push_back(std::move(item.second));
+    return result;
+}
+
+void App::compare() {
+    constexpr wchar_t filter[] = L"Images (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All files\0*.*\0";
+    const auto first = PickPath(hwnd_, false, Tr(filter), nullptr);
+    if (first.empty()) return;
+    const auto second = PickPath(hwnd_, false, Tr(filter), nullptr);
+    if (second.empty()) return;
+    auto a = LoadPicture(first.c_str(), 0);
+    auto b = LoadPicture(second.c_str(), 0);
+    if (!a.image || !b.image || a.scaled || b.scaled) {
+        report(Tr(L"Could not load both original images for comparison."), true);
+        return;
+    }
+    const int width = std::max(a.image.width, b.image.width);
+    const int height = std::max(a.image.height, b.image.height);
+    auto difference = Image::Allocate(width, height);
+    if (!difference) { report(Tr(L"Could not allocate the comparison image."), true); return; }
+    GdiFlush();
+    std::uint64_t changed = 0;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const bool first = x < a.image.width && y < a.image.height;
+            const bool second = x < b.image.width && y < b.image.height;
+            const unsigned pixel = first ? a.image.pixels[std::size_t(y) * a.image.width + x] : 0;
+            const bool differs = first != second || (first && ((pixel ^
+                b.image.pixels[std::size_t(y) * b.image.width + x]) & 0xffffff));
+            changed += differs;
+            difference.pixels[std::size_t(y) * width + x] = differs ? 0x00ff26bf : ((pixel & 0x00fcfcfc) >> 2);
+        }
+    }
+    auto detail = std::wstring(Tr(L"Changed pixels")) + L": " + std::to_wstring(changed);
+    report(detail.c_str());
+    constexpr wchar_t png[] = L"PNG (*.png)\0*.png\0";
+    detail += L"\n\n" + std::wstring(Tr(L"Save the highlighted changes as a PNG?"));
+    if (MessageBoxW(hwnd_, detail.c_str(), Tr(L"Compare images"), MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        const auto path = PickPath(hwnd_, true, png, L"png");
+        if (!path.empty() && !SaveImageAs(difference, path, {})) report(Tr(L"Could not save the comparison."), true);
+    }
+    PinImage(instance_, std::move(difference));
+}
+
+BOOL CALLBACK AppendMonitor(HMONITOR display, HDC, LPRECT, LPARAM param) {
+    auto& text = *reinterpret_cast<std::wstring*>(param);
+    MONITORINFO info{sizeof(info), {}, {}, 0};
+    if (GetMonitorInfoW(display, &info))
+        text += L"Monitor: " + std::to_wstring(Width(info.rcMonitor)) + L"x" +
+            std::to_wstring(Height(info.rcMonitor)) + L"\r\n";
+    return TRUE;
+}
+
+void App::diagnostic() {
+    constexpr wchar_t filter[] = L"Text (*.txt)\0*.txt\0";
+    const auto path = PickPath(hwnd_, true, filter, L"txt");
+    if (path.empty()) return;
+    const auto active = static_cast<unsigned>(bindings_.size());
+    std::wstring data = L"\ufeffKadr 4.0.0\r\n";
+    data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
+    data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
+    data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
+    data += L"Memory limit (MiB): " + std::to_wstring(settings_.advanced.memoryMiB) + L"\r\n";
+    EnumDisplayMonitors(nullptr, nullptr, AppendMonitor, reinterpret_cast<LPARAM>(&data));
+    data += L"Last capture mode: " + std::wstring(Actions[static_cast<int>(lastAction_)].setting) + L"\r\n";
+    data += L"Last save status: " + std::to_wstring(lastSaveError_) + L"\r\n";
+    data += L"Last OCR status: " + std::to_wstring(lastOcrError_) + L"\r\n";
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD written = 0;
+    const DWORD bytes = DWORD(data.size() * sizeof(wchar_t));
+    const bool saved = file != INVALID_HANDLE_VALUE && WriteFile(file, data.data(), bytes, &written, nullptr) && written == bytes;
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (!saved) report(Tr(L"Could not write the diagnostic report."), true);
+}
+
+void App::openProject() {
+    if (IsEditorOpen()) { FocusEditor(); return; }
+    const auto path = PickPath(hwnd_, false, L"Kadr project (*.kadr)\0*.kadr\0", L"kadr");
+    if (path.empty()) return;
+    activeProfile_ = 0;
+    windowTitle_.clear();
+    OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
+               settings_.advanced, EditorComplete, path);
+}
+
+void App::settingsTransfer(bool save) {
+    const auto path = PickPath(hwnd_, save, L"Kadr settings (*.ini)\0*.ini\0", L"ini");
+    if (path.empty()) return;
+    if (save) {
+        if (!writeSettings(settings_, path)) report(Tr(L"Could not export the settings."), true);
+        return;
+    }
+    if (!GetPrivateProfileIntW(L"Kadr", L"Onboarded", 0, path.c_str())) {
+        report(Tr(L"Choose a settings file exported by Kadr."), true);
+        return;
+    }
+    const auto selected = loadSettings(path);
+    std::wstring problem;
+    if (!applySettings(selected, problem) || !problem.empty())
+        MessageBoxW(hwnd_, problem.c_str(), Tr(L"Settings · Kadr"), MB_ICONINFORMATION);
 }
 
 void App::menu() {
     HWND foreground = GetForegroundWindow();
     HMENU entries = CreatePopupMenu();
-    constexpr int settingsItem = 10, folderItem = 11, exitItem = 12, finishItem = 13, cancelItem = 14;
+    constexpr int settingsItem = 30, folderItem = 31, exitItem = 32, finishItem = 33, cancelItem = 34;
+    constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
+    constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42, historyItem = 43, recentBase = 1000;
+    const auto add = [&](int id, const wchar_t* title, bool enabled = true) {
+        AppendMenuW(entries, MF_STRING | (enabled ? 0 : MF_GRAYED), id, Tr(title));
+    };
+    std::vector<std::wstring> recent;
     if (scroll_) {
-        AppendMenuW(entries, MF_STRING, finishItem, L"Завершить прокрутку");
-        AppendMenuW(entries, MF_STRING, cancelItem, L"Отменить прокрутку");
+        auto stats = std::to_wstring(scroll_->strips.size()) + L" " + Tr(L"frames") +
+            L" · " + std::to_wstring(scroll_->height) + L" px";
+        AppendMenuW(entries, MF_STRING | MF_GRAYED, 0, stats.c_str());
+        add(undoItem, L"Undo last scrolling frame\tF7", scroll_->strips.size() > 1 && bool(scroll_->older));
+        add(resumeItem, L"Resume scrolling capture\tF6", scroll_->paused);
+        add(finishItem, L"Finish scrolling capture");
+        add(cancelItem, L"Cancel scrolling capture");
     } else {
         for (std::size_t i = 0; i < std::size(Actions); ++i) {
-            std::wstring title = Actions[i].title;
+            std::wstring title = Tr(Actions[i].title);
             const int firstKey = FirstHotkey + static_cast<int>(i) * KeysPerAction;
             const auto registered = std::any_of(bindings_.begin(), bindings_.end(), [firstKey](const Binding& item) {
                 return item.id == firstKey;
@@ -808,12 +1263,24 @@ void App::menu() {
             if (registered) title += L"\t" + settings_.keys[i].substr(0, settings_.keys[i].find(L','));
             AppendMenuW(entries, MF_STRING, i + 1, title.c_str());
         }
+        if (delayed_) add(delayItem, L"Cancel delayed capture");
+        AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
+        add(projectItem, L"Open editable project…");
+        add(compareItem, L"Compare images…");
+        add(historyItem, L"Recent captures…");
     }
     AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(entries, MF_STRING, settingsItem, L"Настройки…");
-    AppendMenuW(entries, MF_STRING, folderItem, L"Папка со снимками");
+    add(settingsItem, L"Settings…", !scroll_);
+    add(folderItem, L"Open screenshots folder", !scroll_);
+    HMENU backup = CreatePopupMenu();
+    if (backup) {
+        AppendMenuW(backup, MF_STRING, exportItem, Tr(L"Export settings…"));
+        AppendMenuW(backup, MF_STRING, importItem, Tr(L"Import settings…"));
+        AppendMenuW(backup, MF_STRING, diagnosticItem, Tr(L"Save local diagnostic report…"));
+        AppendMenuW(entries, MF_POPUP | (scroll_ ? MF_GRAYED : 0), reinterpret_cast<UINT_PTR>(backup), Tr(L"Maintenance"));
+    }
     AppendMenuW(entries, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(entries, MF_STRING, exitItem, L"Выход");
+    add(exitItem, L"Exit");
 
     POINT mouse{};
     GetCursorPos(&mouse);
@@ -823,21 +1290,63 @@ void App::menu() {
                                       mouse.x, mouse.y, 0, hwnd_, nullptr);
     DestroyMenu(entries);
     PostMessageW(hwnd_, WM_NULL, 0, 0);
-    if (scroll_ && choice != finishItem && choice != cancelItem && choice != exitItem)
+    if (scroll_ && !scroll_->paused && choice != finishItem && choice != cancelItem && choice != exitItem && choice != undoItem)
         SetTimer(hwnd_, ScrollTimer, 220, nullptr);
     if (choice >= 1 && choice <= static_cast<int>(Action::Count)) {
         if (foreground && foreground != hwnd_) SetForegroundWindow(foreground);
         DwmFlush();
         start(static_cast<Action>(choice - 1), foreground);
-    } else if (choice == settingsItem) {
-        showSettings();
-    } else if (choice == folderItem) {
+    } else if (choice == settingsItem) showSettings();
+    else if (choice == folderItem) {
         if (EnsureFolder(settings_.folder)) ShellExecuteW(hwnd_, L"open", settings_.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        else report(L"Не удалось открыть папку со снимками.", true);
-    } else if (choice == finishItem || choice == cancelItem) {
-        endScroll(choice == finishItem);
-    } else if (choice == exitItem) {
-        shutdown();
+        else report(Tr(L"Could not open the screenshots folder."), true);
+    } else if (choice == finishItem || choice == cancelItem) endScroll(choice == finishItem);
+    else if (choice == undoItem) {
+        undoScroll();
+        if (scroll_ && !scroll_->paused) SetTimer(hwnd_, ScrollTimer, 220, nullptr);
+    } else if (choice == resumeItem) resumeScroll();
+    else if (choice == delayItem) { KillTimer(hwnd_, DelayTimer); delayed_.reset(); }
+    else if (choice == projectItem) openProject();
+    else if (choice == compareItem) compare();
+    else if (choice == importItem || choice == exportItem) settingsTransfer(choice == exportItem);
+    else if (choice == diagnosticItem) diagnostic();
+    else if (choice == exitItem) shutdown();
+    else if (choice == historyItem) {
+        recent = recentFiles();
+        HMENU files = CreatePopupMenu();
+        if (!files) return;
+        if (recent.empty()) AppendMenuW(files, MF_STRING | MF_GRAYED, 0, Tr(L"No recent captures"));
+        for (std::size_t i = 0; i < recent.size(); ++i) {
+            HMENU file = CreatePopupMenu();
+            if (!file) break;
+            const auto id = recentBase + i * 3;
+            AppendMenuW(file, MF_STRING, id, Tr(L"Open"));
+            AppendMenuW(file, MF_STRING, id + 1, Tr(L"Copy image"));
+            AppendMenuW(file, MF_STRING, id + 2, Tr(L"Show in Explorer"));
+            auto name = recent[i].substr(recent[i].find_last_of(L"\\/") + 1);
+            for (std::size_t p = 0; (p = name.find(L'&', p)) != std::wstring::npos; p += 2) name.insert(p, 1, L'&');
+            AppendMenuW(files, MF_POPUP, reinterpret_cast<UINT_PTR>(file), name.c_str());
+        }
+        const int selected = TrackPopupMenu(files, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                                            mouse.x, mouse.y, 0, hwnd_, nullptr);
+        DestroyMenu(files);
+        PostMessageW(hwnd_, WM_NULL, 0, 0);
+        if (selected < recentBase || std::size_t((selected - recentBase) / 3) >= recent.size()) return;
+        const auto& path = recent[(selected - recentBase) / 3];
+        switch ((selected - recentBase) % 3) {
+        case 0: ShellExecuteW(hwnd_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case 1: {
+            auto image = LoadPicture(path.c_str(), 0);
+            if (!image.image || image.scaled || !CopyImage(hwnd_, image.image))
+                report(Tr(L"Could not copy the recent capture."), true);
+            break;
+        }
+        case 2: {
+            PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str());
+            if (item) { SHOpenFolderAndSelectItems(item, 0, nullptr, 0); ILFree(item); }
+            break;
+        }
+        }
     }
 }
 
@@ -875,12 +1384,349 @@ int ReadCombo(HWND window, int id, int count) {
     return choice >= 0 && choice < count ? int(choice) : 0;
 }
 
+struct WelcomeChoice {
+    DialogTheme dialog; Language language; Theme theme; };
+
+void FillLanguages(HWND window, int id, Language language) {
+    for (const auto* name : {L"English", L"Українська", L"Русский"})
+        SendDlgItemMessageW(window,id,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+    SendDlgItemMessageW(window,id,CB_SETCURSEL,static_cast<int>(language),0);
+}
+
+void FillThemes(HWND window, int id, Theme theme) {
+    SendDlgItemMessageW(window,id,CB_RESETCONTENT,0,0);
+    for (const auto* name : {Tr(L"Dark"), Tr(L"Light"), Tr(L"System")})
+        SendDlgItemMessageW(window,id,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
+    SendDlgItemMessageW(window,id,CB_SETCURSEL,static_cast<int>(theme),0);
+}
+
+void LabelWelcome(HWND window) {
+    SetWindowTextW(window,Tr(L"Welcome to Kadr"));
+    SetDlgItemTextW(window,IDC_LABEL_LANGUAGE,Tr(L"Interface language"));
+    SetDlgItemTextW(window,IDC_WELCOME_LABEL_THEME,Tr(L"Theme"));
+    SetDlgItemTextW(window,IDC_WELCOME_HINT,Tr(L"Press Print Screen to capture. Draw with the left button and capture an area with the right button."));
+    SetDlgItemTextW(window,IDOK,Tr(L"Use these settings"));
+    SetDlgItemTextW(window,IDC_WELCOME_CUSTOMIZE,Tr(L"Customize…"));
+}
+
+INT_PTR CALLBACK WelcomeProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message==WM_INITDIALOG) {
+        auto* choice=reinterpret_cast<WelcomeChoice*>(lparam);
+        SetWindowLongPtrW(window,DWLP_USER,lparam);
+        FillLanguages(window,IDC_LANGUAGE,choice->language);
+        FillThemes(window,IDC_WELCOME_THEME,choice->theme);
+        LabelWelcome(window);
+        Appearance appearance;
+        appearance.theme = choice->theme;
+        choice->dialog.apply(window, appearance);
+        return TRUE;
+    }
+    auto* choice=reinterpret_cast<WelcomeChoice*>(GetWindowLongPtrW(window,DWLP_USER));
+    if (!choice) return FALSE;
+    if (message==WM_COMMAND && HIWORD(wparam)==CBN_SELCHANGE && LOWORD(wparam)==IDC_LANGUAGE) {
+        choice->theme=static_cast<Theme>(ReadCombo(window,IDC_WELCOME_THEME,int(Theme::Count)));
+        UiLanguage=choice->language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
+        FillThemes(window,IDC_WELCOME_THEME,choice->theme);
+        LabelWelcome(window);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && HIWORD(wparam) == CBN_SELCHANGE && LOWORD(wparam) == IDC_WELCOME_THEME) {
+        choice->theme = static_cast<Theme>(ReadCombo(window, IDC_WELCOME_THEME, int(Theme::Count)));
+        Appearance appearance;
+        appearance.theme = choice->theme;
+        choice->dialog.apply(window, appearance);
+        return TRUE;
+    }
+    if (message==WM_COMMAND && (LOWORD(wparam)==IDOK || LOWORD(wparam)==IDCANCEL || LOWORD(wparam)==IDC_WELCOME_CUSTOMIZE)) {
+        choice->theme=static_cast<Theme>(ReadCombo(window,IDC_WELCOME_THEME,int(Theme::Count)));
+        EndDialog(window,LOWORD(wparam));
+        return TRUE;
+    }
+    return choice->dialog.handle(window, message, wparam, lparam);
+}
+
+struct AdvancedDraft {
+    Settings settings;
+    Appearance appearance;
+    DialogTheme theme;
+};
+
+void Labels(HWND window, const wchar_t* title, std::initializer_list<std::pair<int, const wchar_t*>> items) {
+    SetWindowTextW(window, Tr(title));
+    for (const auto& item : items) SetDlgItemTextW(window, item.first, Tr(item.second));
+}
+
+struct ProfileDraft {
+    std::array<CaptureProfile, 2> profiles;
+    int index = 0;
+    Appearance appearance;
+    DialogTheme theme;
+};
+
+void ShowProfile(HWND window, const CaptureProfile& profile) {
+    CheckDlgButton(window, IDC_PROFILE_COPY, profile.copy ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(window, IDC_PROFILE_SAVE, profile.save ? BST_CHECKED : BST_UNCHECKED);
+    SetDlgItemTextW(window, IDC_PROFILE_FOLDER, profile.folder.c_str());
+    SendDlgItemMessageW(window, IDC_PROFILE_FORMAT, CB_SETCURSEL, static_cast<int>(profile.output.format), 0);
+    SetDlgItemInt(window, IDC_PROFILE_QUALITY, profile.output.jpegQuality, FALSE);
+}
+
+bool TakeProfile(HWND window, CaptureProfile& profile) {
+    profile.copy = IsDlgButtonChecked(window, IDC_PROFILE_COPY) == BST_CHECKED;
+    profile.save = IsDlgButtonChecked(window, IDC_PROFILE_SAVE) == BST_CHECKED;
+    profile.folder = Trim(DialogText(window, IDC_PROFILE_FOLDER));
+    profile.output.format = static_cast<ImageFormat>(ReadCombo(window, IDC_PROFILE_FORMAT, int(ImageFormat::Count)));
+    const int quality = ReadNumber(DialogText(window, IDC_PROFILE_QUALITY), 0, 1, 100);
+    if (!quality && profile.output.format == ImageFormat::Jpeg) {
+        MessageBoxW(window, Tr(L"Enter a JPEG quality from 1 to 100."), Title, MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+    if (quality) profile.output.jpegQuality = quality;
+    return true;
+}
+
+INT_PTR CALLBACK ProfilesProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& draft = *reinterpret_cast<ProfileDraft*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        Labels(window, L"Capture profiles", {{IDC_PROFILE_NAME, L"Profile"}, {IDC_PROFILE_COPY, L"Copy to clipboard"},
+            {IDC_PROFILE_SAVE, L"Save to file"}, {IDC_PROFILE_FOLDER_LABEL, L"Screenshots folder"},
+            {IDC_PROFILE_FORMAT_LABEL, L"Format"}, {IDC_PROFILE_QUALITY_LABEL, L"JPEG quality"},
+            {IDC_PROFILE_BROWSE, L"Browse…"}, {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"},
+            {IDC_PROFILE_HELP, L"Add @2 or @3 to a shortcut to select that profile. An empty folder uses the main folder."}});
+        for (const wchar_t* item : {L"2", L"3"})
+            SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_SETCURSEL, 0, 0);
+        for (const auto& format : ImageFormats)
+            SendDlgItemMessageW(window, IDC_PROFILE_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
+        ShowProfile(window, draft.profiles.front());
+        draft.theme.apply(window, draft.appearance);
+        return TRUE;
+    }
+    auto* draft = reinterpret_cast<ProfileDraft*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!draft) return FALSE;
+    if (message == WM_COMMAND) {
+        switch (LOWORD(wparam)) {
+        case IDC_PROFILE_NUMBER:
+            if (HIWORD(wparam) == CBN_SELCHANGE) {
+                if (TakeProfile(window, draft->profiles[draft->index])) {
+                    draft->index = ReadCombo(window, IDC_PROFILE_NUMBER, 2);
+                    ShowProfile(window, draft->profiles[draft->index]);
+                } else SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_SETCURSEL, draft->index, 0);
+            }
+            return TRUE;
+        case IDC_PROFILE_BROWSE: {
+            const auto folder = SelectFolder(window, DialogText(window, IDC_PROFILE_FOLDER));
+            if (!folder.empty()) SetDlgItemTextW(window, IDC_PROFILE_FOLDER, folder.c_str());
+            return TRUE;
+        }
+        case IDOK:
+            if (TakeProfile(window, draft->profiles[draft->index])) EndDialog(window, IDOK);
+            return TRUE;
+        case IDCANCEL: EndDialog(window, IDCANCEL); return TRUE;
+        default: break;
+        }
+    }
+    return draft->theme.handle(window, message, wparam, lparam);
+}
+
+struct ToolbarDraft {
+    std::wstring value;
+    std::vector<int> order;
+    std::vector<bool> shown;
+    Appearance appearance;
+    DialogTheme theme;
+};
+
+void FillToolbarList(HWND window, const ToolbarDraft& draft, int selected) {
+    SendDlgItemMessageW(window, IDC_TOOLBAR_LIST, LB_RESETCONTENT, 0, 0);
+    for (const auto item : draft.order) {
+        auto name = std::wstring(draft.shown[item] ? L"✓  " : L"–  ") + ToolbarLabel(item);
+        SendDlgItemMessageW(window, IDC_TOOLBAR_LIST, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+    }
+    SendDlgItemMessageW(window, IDC_TOOLBAR_LIST, LB_SETCURSEL, selected, 0);
+}
+
+void ResetToolbar(ToolbarDraft& draft, bool shown) {
+    draft.order.clear();
+    draft.shown.assign(ConfigurableTools(), shown);
+    if (shown) for (int i = 0; i < ConfigurableTools(); ++i) draft.order.push_back(i);
+}
+
+INT_PTR CALLBACK ToolbarProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& draft = *reinterpret_cast<ToolbarDraft*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        ResetToolbar(draft, draft.value.empty());
+        if (!draft.value.empty()) {
+            std::size_t from = 0;
+            while (from < draft.value.size()) {
+                const auto comma = draft.value.find(L',', from);
+                const int item = ReadNumber(draft.value.substr(from, comma - from), -1, 0, ConfigurableTools() - 1);
+                if (item >= 0 && !draft.shown[item]) {
+                    draft.shown[item] = true;
+                    draft.order.push_back(item);
+                }
+                if (comma == std::wstring::npos) break;
+                from = comma + 1;
+            }
+            for (int i = 0; i < ConfigurableTools(); ++i) if (!draft.shown[i]) draft.order.push_back(i);
+        }
+        Labels(window, L"Toolbar buttons", {{IDC_TOOLBAR_TOGGLE, L"Show / hide"}, {IDC_TOOLBAR_UP, L"Move up"},
+            {IDC_TOOLBAR_DOWN, L"Move down"}, {IDC_TOOLBAR_ALL, L"Reset"}, {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"},
+            {IDC_CUSTOM_TOOLBAR_HINT, L"Select a tool to show, hide or reorder it. More actions, Done and Close are always available."}});
+        FillToolbarList(window, draft, 0);
+        draft.theme.apply(window, draft.appearance);
+        return TRUE;
+    }
+    auto* draft = reinterpret_cast<ToolbarDraft*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!draft) return FALSE;
+    if (message == WM_COMMAND) {
+        const int selected = static_cast<int>(SendDlgItemMessageW(window, IDC_TOOLBAR_LIST, LB_GETCURSEL, 0, 0));
+        switch (LOWORD(wparam)) {
+        case IDC_TOOLBAR_LIST:
+            if (HIWORD(wparam) != LBN_DBLCLK) return TRUE;
+            [[fallthrough]];
+        case IDC_TOOLBAR_TOGGLE:
+            if (selected >= 0) {
+                const int item = draft->order[selected];
+                draft->shown[item] = !draft->shown[item];
+                FillToolbarList(window, *draft, selected);
+            }
+            return TRUE;
+        case IDC_TOOLBAR_UP: case IDC_TOOLBAR_DOWN: {
+            const int next = selected + (LOWORD(wparam) == IDC_TOOLBAR_UP ? -1 : 1);
+            if (selected >= 0 && next >= 0 && next < static_cast<int>(draft->order.size())) {
+                std::swap(draft->order[selected], draft->order[next]);
+                FillToolbarList(window, *draft, next);
+            }
+            return TRUE;
+        }
+        case IDC_TOOLBAR_ALL:
+            ResetToolbar(*draft, true);
+            FillToolbarList(window, *draft, 0);
+            return TRUE;
+        case IDOK:
+            draft->value.clear();
+            for (const auto item : draft->order) {
+                if (!draft->shown[item]) continue;
+                if (!draft->value.empty()) draft->value += L',';
+                draft->value += std::to_wstring(item);
+            }
+            if (draft->value.empty()) draft->value = L"-";
+            EndDialog(window, IDOK);
+            return TRUE;
+        case IDCANCEL: EndDialog(window, IDCANCEL); return TRUE;
+        default: break;
+        }
+    }
+    return draft->theme.handle(window, message, wparam, lparam);
+}
+
+constexpr int DelaySeconds[]{0, 2, 5, 10};
+
+INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& draft = *reinterpret_cast<AdvancedDraft*>(lparam);
+        const auto& options = draft.settings.advanced;
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        Labels(window, L"Advanced settings", {
+            {IDC_ADV_CURSOR, L"Include pointer"}, {IDC_ADV_LOUPE, L"Selection magnifier"},
+            {IDC_ADV_SNAP, L"Snap while moving layers"}, {IDC_ADV_BOTTOM, L"Toolbar at the bottom"},
+            {IDC_ADV_AUTOTRIM, L"Detect fixed scrolling edges"}, {IDC_ADV_DELAY_LABEL, L"Capture delay"},
+            {IDC_ADV_TOP_LABEL, L"Scroll trim top, px"}, {IDC_ADV_SCROLL_BOTTOM_LABEL, L"Scroll trim bottom, px"},
+            {IDC_ADV_SIZE_LABEL, L"Export scale, %"}, {IDC_ADV_WIDTH_LABEL, L"Export width, px (0 = auto)"},
+            {IDC_ADV_MEMORY_LABEL, L"Layer / undo memory, MiB"}, {IDC_ADV_BUTTON_LABEL, L"Toolbar button size, px"},
+            {IDC_ADV_PICK_LABEL, L"Window under pointer"}, {IDC_ADV_MONITOR_LABEL, L"Monitor under pointer"},
+            {IDC_ADV_REPEAT_LABEL, L"Repeat last region"}, {IDC_ADV_NAME_LABEL, L"Filename template"},
+            {IDC_ADV_HELP, L"Filename fields: {date}, {time}, {window}, {counter}. Add @2 or @3 after a shortcut for a capture profile."},
+            {IDC_ADV_PROFILES, L"Capture profiles…"}, {IDC_ADV_TOOLBAR, L"Toolbar buttons…"},
+            {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"}});
+        for (const auto& item : {std::pair{IDC_ADV_CURSOR, options.cursor}, {IDC_ADV_LOUPE, options.loupe},
+                               {IDC_ADV_SNAP, options.snap}, {IDC_ADV_BOTTOM, options.toolbarBottom},
+                               {IDC_ADV_AUTOTRIM, options.autoTrim}})
+            CheckDlgButton(window, item.first, item.second ? BST_CHECKED : BST_UNCHECKED);
+        for (const auto& item : {std::pair{IDC_ADV_TOP, options.scrollTop}, {IDC_ADV_SCROLL_BOTTOM, options.scrollBottom},
+                               {IDC_ADV_SIZE, options.exportSize}, {IDC_ADV_WIDTH, options.exportWidth},
+                               {IDC_ADV_MEMORY, options.memoryMiB}, {IDC_ADV_BUTTON, options.toolbarSize}})
+            SetDlgItemInt(window, item.first, item.second, FALSE);
+        for (std::size_t i = 0; i < std::size(DelaySeconds); ++i) {
+            const auto value = std::to_wstring(DelaySeconds[i]) + L" s";
+            SendDlgItemMessageW(window, IDC_ADV_DELAY, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(value.c_str()));
+            if (!i || DelaySeconds[i] == options.delay) SendDlgItemMessageW(window, IDC_ADV_DELAY, CB_SETCURSEL, i, 0);
+        }
+        SetDlgItemTextW(window, IDC_ADV_NAME, options.filename.c_str());
+        SendDlgItemMessageW(window, IDC_ADV_NAME, EM_SETLIMITTEXT, 96, 0);
+        for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat}) {
+            const int i = static_cast<int>(action);
+            SetDlgItemTextW(window, Actions[i].control, draft.settings.keys[i].c_str());
+        }
+        draft.theme.apply(window, draft.appearance);
+        return TRUE;
+    }
+    auto* draft = reinterpret_cast<AdvancedDraft*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!draft) return FALSE;
+    auto& options = draft->settings.advanced;
+    if (message == WM_COMMAND) {
+        switch (LOWORD(wparam)) {
+        case IDC_ADV_PROFILES: {
+            ProfileDraft profiles{options.profiles, 0, draft->appearance, {}};
+            if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_PROFILES), window, ProfilesProc,
+                                reinterpret_cast<LPARAM>(&profiles)) == IDOK) options.profiles = profiles.profiles;
+            return TRUE;
+        }
+        case IDC_ADV_TOOLBAR: {
+            ToolbarDraft toolbar{options.toolbar, {}, {}, draft->appearance, {}};
+            if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_TOOLBAR), window, ToolbarProc,
+                                reinterpret_cast<LPARAM>(&toolbar)) == IDOK) options.toolbar = std::move(toolbar.value);
+            return TRUE;
+        }
+        case IDOK: {
+            struct Number { int control, low, high; int& value; };
+            const Number fields[]{
+                {IDC_ADV_TOP, 0, 2000, options.scrollTop}, {IDC_ADV_SCROLL_BOTTOM, 0, 2000, options.scrollBottom},
+                {IDC_ADV_SIZE, 1, 100, options.exportSize}, {IDC_ADV_WIDTH, 0, 16384, options.exportWidth},
+                {IDC_ADV_MEMORY, 16, 192, options.memoryMiB}, {IDC_ADV_BUTTON, 24, 48, options.toolbarSize}
+            };
+            for (const auto& field : fields) {
+                const int number = ReadNumber(DialogText(window, field.control), -1, field.low, field.high);
+                if (number < 0) {
+                    auto error = std::wstring(Tr(L"Enter a value in this range")) + L" " +
+                        std::to_wstring(field.low) + L"–" + std::to_wstring(field.high);
+                    MessageBoxW(window, error.c_str(), Title, MB_OK | MB_ICONINFORMATION);
+                    SetFocus(GetDlgItem(window, field.control));
+                    return TRUE;
+                }
+                field.value = number;
+            }
+            options.cursor = IsDlgButtonChecked(window, IDC_ADV_CURSOR) == BST_CHECKED;
+            options.loupe = IsDlgButtonChecked(window, IDC_ADV_LOUPE) == BST_CHECKED;
+            options.snap = IsDlgButtonChecked(window, IDC_ADV_SNAP) == BST_CHECKED;
+            options.toolbarBottom = IsDlgButtonChecked(window, IDC_ADV_BOTTOM) == BST_CHECKED;
+            options.autoTrim = IsDlgButtonChecked(window, IDC_ADV_AUTOTRIM) == BST_CHECKED;
+            options.delay = DelaySeconds[ReadCombo(window, IDC_ADV_DELAY, int(std::size(DelaySeconds)))];
+            options.filename = Trim(DialogText(window, IDC_ADV_NAME));
+            if (options.filename.empty()) options.filename = AdvancedOptions{}.filename;
+            for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat}) {
+                const int i = static_cast<int>(action);
+                draft->settings.keys[i] = Trim(DialogText(window, Actions[i].control));
+            }
+            EndDialog(window, IDOK);
+            return TRUE;
+        }
+        case IDCANCEL: EndDialog(window, IDCANCEL); return TRUE;
+        default: break;
+        }
+    }
+    return draft->theme.handle(window, message, wparam, lparam);
+}
+
 void DescribeFormat(HWND window) {
     const int selected = ReadCombo(window, IDC_FORMAT, int(ImageFormat::Count));
     const bool jpeg = selected == int(ImageFormat::Jpeg);
     EnableWindow(GetDlgItem(window, IDC_QUALITY), jpeg);
     EnableWindow(GetDlgItem(window, IDC_LABEL_QUALITY), jpeg);
-    SetDlgItemTextW(window, IDC_FORMAT_HINT, ImageFormats[selected].description);
+    SetDlgItemTextW(window, IDC_FORMAT_HINT, Tr(ImageFormats[selected].description));
 }
 
 void DescribeColor(HWND window, int id, const wchar_t* label, COLORREF color) {
@@ -892,10 +1738,10 @@ void DescribeColor(HWND window, int id, const wchar_t* label, COLORREF color) {
 
 void ShowAppearance(HWND window, const Appearance& appearance, bool resetPenSize) {
     SendDlgItemMessageW(window, IDC_THEME, CB_SETCURSEL, static_cast<int>(appearance.theme), 0);
-    DescribeColor(window, IDC_ACCENT, L"Акцент", appearance.accent);
-    if (appearance.panel == CLR_INVALID) SetDlgItemTextW(window, IDC_PANEL_COLOR, L"Панель · по теме");
-    else DescribeColor(window, IDC_PANEL_COLOR, L"Панель", appearance.panel);
-    DescribeColor(window, IDC_PEN_COLOR, L"Перо", appearance.pen);
+    DescribeColor(window, IDC_ACCENT, Tr(L"Accent"), appearance.accent);
+    if (appearance.panel == CLR_INVALID) SetDlgItemTextW(window, IDC_PANEL_COLOR, Tr(L"Panel · theme default"));
+    else DescribeColor(window, IDC_PANEL_COLOR, Tr(L"Panel"), appearance.panel);
+    DescribeColor(window, IDC_PEN_COLOR, Tr(L"Pen"), appearance.pen);
     SetDlgItemTextW(window, IDC_TOOLBAR_FACE, appearance.toolbarFont.face.c_str());
     SetDlgItemTextW(window, IDC_TEXT_FACE, appearance.textFont.face.c_str());
     if (resetPenSize) SetDlgItemInt(window, IDC_PEN_SIZE, appearance.penSize, FALSE);
@@ -917,34 +1763,34 @@ void PaintThemePreview(const DRAWITEMSTRUCT& item, const Appearance& appearance)
     title.bottom = title.top + Height(title) / 2;
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, palette.text);
-    DrawTextW(dc, L"Панель редактора", -1, &title, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    DrawTextW(dc, Tr(L"Editor toolbar"), -1, &title, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 
     RECT sample{title.left, title.bottom + 2, title.right, item.rcItem.bottom - inset};
     SetDCBrushColor(dc, palette.accent);
     FillRect(dc, &sample, brush);
     SetTextColor(dc, palette.onAccent);
-    DrawTextW(dc, L"Готово", -1, &sample, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    DrawTextW(dc, Tr(L"Done"), -1, &sample, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 }
 
-void PaintSettingsBackground(HWND window, HDC dc, int page) {
+void PaintSettingsBackground(HWND window, HDC dc, int page, const Palette& palette) {
     RECT canvas{};
     GetClientRect(window, &canvas);
     const HBRUSH stock = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    SetDCBrushColor(dc, RGB(241, 245, 249));
+    SetDCBrushColor(dc, palette.hover);
     FillRect(dc, &canvas, stock);
 
     HGDIOBJ oldBrush = SelectObject(dc, stock);
     HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCBrushColor(dc, GetSysColor(COLOR_WINDOW));
-    SetDCPenColor(dc, RGB(215, 224, 231));
+    SetDCBrushColor(dc, palette.panel);
+    SetDCPenColor(dc, palette.border);
     RECT radius{0, 0, 8, 6};
     MapDialogRect(window, &radius);
     const auto card = [&](RECT box, RECT accent) {
         MapDialogRect(window, &box);
         MapDialogRect(window, &accent);
-        SetDCBrushColor(dc, GetSysColor(COLOR_WINDOW));
+        SetDCBrushColor(dc, palette.panel);
         RoundRect(dc, box.left, box.top, box.right, box.bottom, radius.right, radius.bottom);
-        SetDCBrushColor(dc, RGB(40, 147, 130));
+        SetDCBrushColor(dc, palette.accent);
         FillRect(dc, &accent, stock);
     };
     if (page == IDC_PAGE_CAPTURE) {
@@ -980,6 +1826,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
     if (message == WM_INITDIALOG) {
         auto* app = reinterpret_cast<App*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
+        TranslateDialog(window, IDD_SETTINGS);
         SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app->icon_));
         HIGHCONTRASTW contrast{};
         contrast.cbSize = sizeof(contrast);
@@ -1010,11 +1857,14 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         }
         for (const auto& format : ImageFormats)
             SendDlgItemMessageW(window, IDC_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
-        for (const auto* theme : {L"Графит", L"Светлая", L"Как в Windows"})
-            SendDlgItemMessageW(window, IDC_THEME, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(theme));
+        FillLanguages(window,IDC_LANGUAGE,settings.language);
+        FillThemes(window,IDC_THEME,settings.appearance.theme);
+        SetDlgItemTextW(window,IDC_ADVANCED,Tr(L"Advanced…"));
+        app->settingsPalette_=UsePalette(settings.appearance);
+        app->settingsBrush_=CreateSolidBrush(app->settingsPalette_.panel);
         for (std::size_t i = 0; i < std::size(ImportSizes); ++i) {
             SendDlgItemMessageW(window, IDC_IMPORT_SIZE, CB_ADDSTRING, 0,
-                                reinterpret_cast<LPARAM>(ImportSizes[i].name));
+                                reinterpret_cast<LPARAM>(Tr(ImportSizes[i].name)));
             if (ImportSizes[i].megapixels == settings.importMegapixels)
                 SendDlgItemMessageW(window, IDC_IMPORT_SIZE, CB_SETCURSEL, i, 0);
         }
@@ -1024,6 +1874,9 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         SetDlgItemInt(window, IDC_QUALITY, settings.output.jpegQuality, FALSE);
         DescribeFormat(window);
         app->appearanceDraft_ = settings.appearance;
+        app->advancedDraft_ = settings.advanced;
+        app->advancedKeysDraft_ = settings.keys;
+        app->settingsTheme_.apply(window, settings.appearance);
         ShowAppearance(window, app->appearanceDraft_, true);
         app->settingsPage_ = IDC_PAGE_CAPTURE;
         ShowSettingsPage(window, app->settingsPage_);
@@ -1034,22 +1887,24 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
     switch (message) {
     case WM_ERASEBKGND:
         if (app->settingsHighContrast_) return FALSE;
-        PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam), app->settingsPage_);
+        PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam), app->settingsPage_, app->settingsPalette_);
         return TRUE;
     case WM_DRAWITEM:
         if (wparam != IDC_THEME_PREVIEW) return FALSE;
         PaintThemePreview(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), app->appearanceDraft_);
         return TRUE;
     case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN: {
         if (app->settingsHighContrast_) return FALSE;
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
         if (message == WM_CTLCOLORBTN && control != IDC_COPY && control != IDC_SAVE &&
             control != IDC_RIGHT && control != IDC_NOTIFY && control != IDC_STARTUP) return FALSE;
         const HDC dc = reinterpret_cast<HDC>(wparam);
-        SetBkColor(dc, GetSysColor(COLOR_WINDOW));
-        SetTextColor(dc, control == IDC_KEY_HINT ? RGB(68, 84, 101) : GetSysColor(COLOR_WINDOWTEXT));
-        return reinterpret_cast<INT_PTR>(GetSysColorBrush(COLOR_WINDOW));
+        SetBkColor(dc, app->settingsPalette_.panel);
+        SetTextColor(dc, control == IDC_KEY_HINT ? app->settingsPalette_.muted : app->settingsPalette_.text);
+        return reinterpret_cast<INT_PTR>(app->settingsBrush_);
     }
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
@@ -1065,9 +1920,24 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_THEME:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
                 app->appearanceDraft_.theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
+                app->settingsPalette_ = UsePalette(app->appearanceDraft_);
+                if (app->settingsBrush_) DeleteObject(app->settingsBrush_);
+                app->settingsBrush_ = CreateSolidBrush(app->settingsPalette_.panel);
+                app->settingsTheme_.apply(window, app->appearanceDraft_);
                 InvalidateRect(GetDlgItem(window, IDC_THEME_PREVIEW), nullptr, FALSE);
             }
             return TRUE;
+        case IDC_ADVANCED: {
+            AdvancedDraft draft{app->settings_, app->appearanceDraft_, {}};
+            draft.settings.advanced = app->advancedDraft_;
+            draft.settings.keys = app->advancedKeysDraft_;
+            if (DialogBoxParamW(app->instance_, MAKEINTRESOURCEW(IDD_ADVANCED), window, AdvancedProc,
+                                reinterpret_cast<LPARAM>(&draft)) == IDOK) {
+                app->advancedDraft_ = std::move(draft.settings.advanced);
+                app->advancedKeysDraft_ = std::move(draft.settings.keys);
+            }
+            return TRUE;
+        }
         case IDC_ACCENT:
         case IDC_PANEL_COLOR:
         case IDC_PEN_COLOR: {
@@ -1098,7 +1968,10 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             ShowAppearance(window, app->appearanceDraft_, true);
             return TRUE;
         case IDC_RESET_KEYS:
-            for (const auto& action : Actions) SetDlgItemTextW(window, action.control, action.defaultKey);
+            for (std::size_t i = 0; i < std::size(Actions); ++i) {
+                SetDlgItemTextW(window, Actions[i].control, Actions[i].defaultKey);
+                app->advancedKeysDraft_[i] = Actions[i].defaultKey;
+            }
             return TRUE;
         case IDC_BROWSE: {
             const auto result = SelectFolder(window, DialogText(window, IDC_FOLDER));
@@ -1107,13 +1980,16 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         }
         case IDOK: {
             Settings update;
+            update.advanced = app->advancedDraft_;
+            update.language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
             update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
             update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
             update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
             update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
             update.startup = IsDlgButtonChecked(window, IDC_STARTUP) == BST_CHECKED;
             update.folder = Trim(DialogText(window, IDC_FOLDER));
-            for (std::size_t i = 0; i < update.keys.size(); ++i)
+            update.keys = app->advancedKeysDraft_;
+            for (int i = 0; i <= static_cast<int>(Action::Scroll); ++i)
                 update.keys[i] = Trim(DialogText(window, Actions[i].control));
             update.importMegapixels = ImportSizes[ReadCombo(window, IDC_IMPORT_SIZE, int(std::size(ImportSizes)))].megapixels;
             update.output = app->settings_.output;
@@ -1127,17 +2003,17 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
                 const bool jpegInvalid = update.output.format == ImageFormat::Jpeg && !quality;
                 app->settingsPage_ = jpegInvalid ? IDC_PAGE_IMAGE : IDC_PAGE_STYLE;
                 ShowSettingsPage(window, app->settingsPage_);
-                MessageBoxW(window, jpegInvalid ? L"Введи качество JPEG от 1 до 100."
-                                                : L"Введи толщину пера от 1 до 28.",
-                            L"Настройки · Кадр", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(window, jpegInvalid ? Tr(L"Enter a JPEG quality from 1 to 100.")
+                                                : Tr(L"Enter a pen thickness from 1 to 28."),
+                            Tr(L"Settings · Kadr"), MB_OK | MB_ICONINFORMATION);
                 SetFocus(GetDlgItem(window, jpegInvalid ? IDC_QUALITY : IDC_PEN_SIZE));
                 return TRUE;
             }
             std::wstring problem;
             if (!app->applySettings(update, problem)) {
-                MessageBoxW(window, problem.c_str(), L"Настройки · Кадр", MB_OK | MB_ICONWARNING);
+                MessageBoxW(window, problem.c_str(), Tr(L"Settings · Kadr"), MB_OK | MB_ICONWARNING);
             } else {
-                if (!problem.empty()) MessageBoxW(window, problem.c_str(), L"Горячие клавиши · Кадр", MB_OK | MB_ICONINFORMATION);
+                if (!problem.empty()) MessageBoxW(window, problem.c_str(), Tr(L"Hotkeys · Kadr"), MB_OK | MB_ICONINFORMATION);
                 DestroyWindow(window);
             }
             return TRUE;
@@ -1148,6 +2024,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         break;
     case WM_CLOSE: DestroyWindow(window); return TRUE;
     case WM_NCDESTROY:
+        if (app->settingsBrush_) DeleteObject(app->settingsBrush_);
+        app->settingsBrush_=nullptr;
         if (app->settingsHeading_) DeleteObject(app->settingsHeading_);
         app->settingsHeading_ = nullptr;
         app->settingsWindow_ = nullptr;
@@ -1160,13 +2038,23 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
 void App::shutdown() {
     if (exiting_) return;
     exiting_ = true;
+    if (ocrWorker_) {
+        SetEvent(cancelOcr_);
+        WaitForSingleObject(ocrWorker_, INFINITE);
+        CloseHandle(ocrWorker_);
+        CloseHandle(cancelOcr_);
+        ocrWorker_ = cancelOcr_ = nullptr;
+        MSG message{};
+        while (PeekMessageW(&message, hwnd_, OcrCompleteMessage, OcrCompleteMessage, PM_REMOVE))
+            delete reinterpret_cast<OcrResult*>(message.lParam);
+    }
     CloseEditor();
     endScroll(false);
     if (settingsWindow_) DestroyWindow(settingsWindow_);
     completeSave(false);
     for (const auto& item : pending_) {
-        if (!SaveImage(item->source(), item->folder, item->name, item->options))
-            report(L"Не удалось сохранить один из последних снимков.", true);
+        if (!SaveJobImage(*item))
+            report(Tr(L"Could not save one of the last screenshots."), true);
     }
     pending_.clear();
     if (clipboard_) tryClipboard();
@@ -1189,6 +2077,20 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     switch (message) {
+    case WelcomeMessage: {
+        WelcomeChoice choice{};
+        choice.language = settings_.language;
+        choice.theme = settings_.appearance.theme;
+        const INT_PTR action=DialogBoxParamW(instance_,MAKEINTRESOURCEW(IDD_WELCOME),hwnd_,WelcomeProc,
+                                            reinterpret_cast<LPARAM>(&choice));
+        settings_.language=choice.language;
+        settings_.appearance.theme=choice.theme;
+        UiLanguage=choice.language;
+        writeSettings(settings_);
+        updateTray();
+        if (action==IDC_WELCOME_CUSTOMIZE) showSettings();
+        return 0;
+    }
     case WM_APP + 3:
         showSettings();
         return 0;
@@ -1204,6 +2106,14 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     case WM_TIMER:
+        if (wparam == DelayTimer) {
+            KillTimer(hwnd_, DelayTimer);
+            if (delayed_) {
+                const auto item = *delayed_;
+                delayed_.reset();
+                start(item.action, item.foreground, item.profile, true);
+            }
+        }
         if (wparam == ScrollTimer) sampleScroll();
         if (wparam == ClipboardTimer) tryClipboard();
         if (wparam == TrayClickTimer) {
@@ -1219,17 +2129,39 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_HOTKEY:
         if (scroll_) {
             if (wparam == CancelScrollKey) endScroll(false);
+            else if (wparam == UndoScrollKey) undoScroll();
+            else if (wparam == ResumeScrollKey) resumeScroll();
             else if (wparam == FinishScrollKey ||
                      (wparam >= FirstHotkey && (wparam - FirstHotkey) / KeysPerAction == static_cast<int>(Action::Scroll)))
                 endScroll(true);
         } else if (wparam >= FirstHotkey && wparam < FirstHotkey + std::size(Actions) * KeysPerAction) {
-            start(static_cast<Action>((wparam - FirstHotkey) / KeysPerAction));
+            const auto key = std::find_if(bindings_.begin(), bindings_.end(),
+                [wparam](const Binding& binding) { return UINT(binding.id) == wparam; });
+            if (key != bindings_.end()) start(static_cast<Action>((wparam - FirstHotkey) / KeysPerAction), nullptr, key->profile);
         }
         return 0;
     case WM_DISPLAYCHANGE:
         CloseEditor();
         endScroll(false);
+        lastRegion_ = {};
         return 0;
+    case OcrCompleteMessage: {
+        std::unique_ptr<OcrResult> result(reinterpret_cast<OcrResult*>(lparam));
+        if (ocrWorker_) {
+            WaitForSingleObject(ocrWorker_, INFINITE);
+            CloseHandle(ocrWorker_);
+            CloseHandle(cancelOcr_);
+            ocrWorker_ = cancelOcr_ = nullptr;
+        }
+        lastOcrError_ = result->status;
+        if (result->status != ERROR_SUCCESS)
+            report(result->status == ERROR_RESOURCE_LANG_NOT_FOUND ? Tr(L"Install an OCR language pack in Windows settings.") :
+                Tr(L"Windows OCR failed. Check that an OCR language pack is installed."), true);
+        else if (result->text.empty()) report(Tr(L"No text was recognized."));
+        else if (CopyText(hwnd_, result->text)) report(Tr(L"Recognized text copied to the clipboard."));
+        else report(Tr(L"Could not copy the recognized text."), true);
+        return 0;
+    }
     case SaveMessage:
         if (saving_ && saving_->sequence == wparam) {
             completeSave(true);
@@ -1278,7 +2210,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     App app;
     int status = 1;
     if (app.initialize(instance)) status = app.run();
-    else MessageBoxW(nullptr, L"Не удалось запустить приложение.", Title, MB_OK | MB_ICONERROR);
+    else MessageBoxW(nullptr, Tr(L"Could not start the application."), Title, MB_OK | MB_ICONERROR);
     CloseHandle(single);
     return status;
 }

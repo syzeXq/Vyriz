@@ -5,7 +5,7 @@
 
 enum class Tool {
     Select, Region, Pen, Line, Arrow, Rectangle, Ellipse, Text, Highlight, Step, Crop,
-    Blur, Pixelate, Eraser, Callout, Magnify, Insert, Color, Smaller, Larger, Undo, Redo, Done, Cancel
+    Blur, Pixelate, Eraser, Callout, Magnify, Insert, Color, Smaller, Larger, Undo, Redo, Done, Cancel, Redact, More
 };
 
 inline void PaintToolIcon(HDC dc, Tool tool, const RECT& rect, HPEN pen, int stroke, COLORREF foreground, COLORREF swatch) {
@@ -30,6 +30,12 @@ inline void PaintToolIcon(HDC dc, Tool tool, const RECT& rect, HPEN pen, int str
     HGDIOBJ previousBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
 
     switch (tool) {
+    case Tool::Redact:
+        for (int yy = 7; yy < 14; ++yy) path({{3, yy}, {17, yy}});
+        break;
+    case Tool::More:
+        dot(4, 9); dot(9, 9); dot(14, 9);
+        break;
     case Tool::Select:
         path({{4,2},{4,17},{8,13},{11,18},{13,17},{10,12},{16,11},{4,2}});
         break;

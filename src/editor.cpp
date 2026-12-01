@@ -1,9 +1,12 @@
+#include "i18n.h"
 #include "editor.h"
 #include "editor_icons.h"
 #include "resource.h"
 
 #include <windowsx.h>
 #include <commdlg.h>
+#include <dwmapi.h>
+#include <unordered_set>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -25,7 +28,9 @@ struct Mark {
     std::wstring text;
     int textSize = 0, textAlign = 0;
     bool textBold = true;
-    COLORREF textColor = CLR_INVALID;
+    COLORREF textColor = CLR_INVALID, textBackground = CLR_INVALID, textOutline = CLR_INVALID;
+    int angle = 0;
+    bool hidden = false, locked = false, flipX = false, flipY = false;
     std::shared_ptr<Image> image;
 };
 
@@ -38,21 +43,21 @@ struct Button {
 };
 
 constexpr Button Tools[] = {
-    {Tool::Select, L"Курсор", 0}, {Tool::Region, L"Область", 0},
-    {Tool::Pen, L"Карандаш", 1}, {Tool::Line, L"Линия", 1}, {Tool::Arrow, L"Стрелка", 1},
-    {Tool::Rectangle, L"Рамка", 1}, {Tool::Ellipse, L"Овал", 1}, {Tool::Text, L"Текст", 1},
-    {Tool::Callout, L"Выноска", 1}, {Tool::Step, L"Номер", 1},
-    {Tool::Highlight, L"Маркер", 2}, {Tool::Blur, L"Размытие", 2}, {Tool::Pixelate, L"Пикселизация", 2},
-    {Tool::Eraser, L"Умная стиралка", 2}, {Tool::Magnify, L"Лупа", 2}, {Tool::Crop, L"Обрезка", 2},
-    {Tool::Insert, L"Вставить картинку", 2},
-    {Tool::Color, L"Цвет", 3}, {Tool::Smaller, L"Тоньше", 3}, {Tool::Larger, L"Толще", 3},
-    {Tool::Undo, L"Отменить действие", 4}, {Tool::Redo, L"Повторить действие", 4},
-    {Tool::Done, L"Готово", 5, 77}, {Tool::Cancel, L"Закрыть", 5},
+    {Tool::Select, L"Select", 0}, {Tool::Region, L"Region", 0},
+    {Tool::Pen, L"Pen", 1}, {Tool::Line, L"Line", 1}, {Tool::Arrow, L"Arrow", 1},
+    {Tool::Rectangle, L"Rectangle", 1}, {Tool::Ellipse, L"Ellipse", 1}, {Tool::Text, L"Text", 1},
+    {Tool::Callout, L"Callout", 1}, {Tool::Step, L"Step number", 1},
+    {Tool::Highlight, L"Highlight", 2}, {Tool::Blur, L"Blur", 2}, {Tool::Pixelate, L"Pixelate", 2},
+    {Tool::Eraser, L"Smart eraser", 2}, {Tool::Magnify, L"Magnify", 2}, {Tool::Crop, L"Crop", 2},
+    {Tool::Insert, L"Insert image", 2}, {Tool::Redact, L"Opaque redaction", 2},
+    {Tool::Color, L"Color", 3}, {Tool::Smaller, L"Thinner", 3}, {Tool::Larger, L"Thicker", 3},
+    {Tool::Undo, L"Undo", 4}, {Tool::Redo, L"Redo", 4},
+    {Tool::More, L"More actions", 5}, {Tool::Done, L"Done", 5, 77}, {Tool::Cancel, L"Close", 5},
 };
 
 const wchar_t* ToolName(Tool tool) {
     for (const auto& button : Tools) {
-        if (button.tool == tool) return button.text;
+        if (button.tool == tool) return Tr(button.text);
     }
     return L"";
 }
@@ -75,6 +80,7 @@ struct Revision {
     Layer before;
     Layer after;
 };
+using Transaction = std::vector<Revision>;
 
 constexpr std::size_t NoLayer = static_cast<std::size_t>(-1);
 
@@ -338,12 +344,41 @@ void PaintMark(HDC dc, const Mark& mark, const wchar_t* face, const Palette& pal
         }
         return;
     }
+    if (mark.tool == Tool::Redact) { PaintRect(dc, area, RGB(0, 0, 0)); return; }
     if (mark.tool == Tool::Insert) {
         if (mark.image) {
             SetStretchBltMode(dc, HALFTONE);
             SetBrushOrgEx(dc, 0, 0, nullptr);
-            StretchBlt(dc, area.left, area.top, Width(area), Height(area), mark.image->dc, 0, 0,
-                       mark.image->width, mark.image->height, SRCCOPY);
+            if (!mark.angle && !mark.flipX && !mark.flipY) {
+                StretchBlt(dc, area.left, area.top, Width(area), Height(area), mark.image->dc,
+                           0, 0, mark.image->width, mark.image->height, SRCCOPY);
+            } else {
+                const double angle = mark.angle * 0.0174532925199433;
+                const double c = std::cos(angle), sn = std::sin(angle);
+                const double w = Width(area) / 2.0, h = Height(area) / 2.0;
+                const double centerX = area.left + w, centerY = area.top + h;
+                const double spanX = std::abs(c) * w + std::abs(sn) * h;
+                const double spanY = std::abs(sn) * w + std::abs(c) * h;
+                const int left = std::max(0, int(std::floor(centerX - spanX)));
+                const int top = std::max(0, int(std::floor(centerY - spanY)));
+                const int right = std::min(image->width, int(std::ceil(centerX + spanX)));
+                const int bottom = std::min(image->height, int(std::ceil(centerY + spanY)));
+                const auto& source = *mark.image;
+                GdiFlush();
+                for (int y = top; y < bottom; ++y) {
+                    const double py = y + 0.5 - centerY;
+                    for (int x = left; x < right; ++x) {
+                        const double px = x + 0.5 - centerX;
+                        const double u = c * px + sn * py, v = -sn * px + c * py;
+                        if (u < -w || u >= w || v < -h || v >= h) continue;
+                        int sx = std::clamp(int((u + w) * source.width / (2 * w)), 0, source.width - 1);
+                        int sy = std::clamp(int((v + h) * source.height / (2 * h)), 0, source.height - 1);
+                        if (mark.flipX) sx = source.width - 1 - sx;
+                        if (mark.flipY) sy = source.height - 1 - sy;
+                        image->pixels[std::size_t(y) * image->width + x] = source.pixels[std::size_t(sy) * source.width + sx];
+                    }
+                }
+            }
         }
         return;
     }
@@ -388,8 +423,19 @@ void PaintMark(HDC dc, const Mark& mark, const wchar_t* face, const Palette& pal
         break;
     case Tool::Text:
         if (mark.text.empty()) Frame(dc, area, palette.accent);
-        else TextMark(dc, area, mark.text, TextPixels(mark), TextInk(mark),
-                      DT_WORDBREAK | TextAlignments[mark.textAlign], face, mark.textBold);
+        else {
+            if (mark.textBackground != CLR_INVALID) PaintRect(dc, area, mark.textBackground);
+            if (mark.textOutline != CLR_INVALID) {
+                for (const POINT shift : {POINT{-1, 0}, POINT{1, 0}, POINT{0, -1}, POINT{0, 1}}) {
+                    RECT adjacent = area;
+                    OffsetRect(&adjacent, shift.x, shift.y);
+                    TextMark(dc, adjacent, mark.text, TextPixels(mark), mark.textOutline,
+                             DT_WORDBREAK | TextAlignments[mark.textAlign], face, mark.textBold);
+                }
+            }
+            TextMark(dc, area, mark.text, TextPixels(mark), TextInk(mark),
+                     DT_WORDBREAK | TextAlignments[mark.textAlign], face, mark.textBold);
+        }
         break;
     case Tool::Step: {
         const int radius = 10 + mark.size;
@@ -427,6 +473,8 @@ void PaintMark(HDC dc, const Mark& mark, const wchar_t* face, const Palette& pal
 
 struct TextDraft {
     Mark& mark;
+    Appearance appearance;
+    DialogTheme theme;
     COLORREF color;
     COLORREF palette[16]{};
 };
@@ -434,31 +482,47 @@ struct TextDraft {
 INT_PTR CALLBACK TextDialog(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         SetWindowLongPtrW(hwnd, DWLP_USER, lparam);
-        const auto& mark = reinterpret_cast<const TextDraft*>(lparam)->mark;
+        TranslateDialog(hwnd, IDD_TEXT);
+        auto& draft = *reinterpret_cast<TextDraft*>(lparam);
+        const auto& mark = draft.mark;
         SendDlgItemMessageW(hwnd, IDC_TEXT, EM_SETLIMITTEXT, 1024, 0);
         SendDlgItemMessageW(hwnd, IDC_TEXT_SIZE, EM_SETLIMITTEXT, 3, 0);
         SetDlgItemTextW(hwnd, IDC_TEXT, mark.text.c_str());
         SetDlgItemInt(hwnd, IDC_TEXT_SIZE, TextPixels(mark), FALSE);
+        SetDlgItemTextW(hwnd, IDC_TEXT_BACKGROUND, Tr(L"Background…"));
+        SetDlgItemTextW(hwnd, IDC_TEXT_OUTLINE, Tr(L"Outline…"));
+        SetDlgItemTextW(hwnd, IDC_TEXT_CLEAR, Tr(L"Clear effects"));
         CheckDlgButton(hwnd, IDC_TEXT_BOLD, mark.textBold ? BST_CHECKED : BST_UNCHECKED);
-        for (const auto* label : {L"Слева", L"По центру", L"Справа"})
+        for (const auto* label : {Tr(L"Left"), Tr(L"Centered"), Tr(L"Right")})
             SendDlgItemMessageW(hwnd, IDC_TEXT_ALIGN, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         SendDlgItemMessageW(hwnd, IDC_TEXT_ALIGN, CB_SETCURSEL, mark.textAlign, 0);
+        draft.theme.apply(hwnd, draft.appearance);
         return TRUE;
     }
-    if (message != WM_COMMAND) return FALSE;
     auto* data = reinterpret_cast<TextDraft*>(GetWindowLongPtrW(hwnd, DWLP_USER));
     if (!data) return FALSE;
     auto& draft = *data;
+    if (message != WM_COMMAND) return draft.theme.handle(hwnd, message, wparam, lparam);
     switch (LOWORD(wparam)) {
     case IDC_TEXT_COLOR:
         PickColor(hwnd, draft.color, draft.palette);
+        return TRUE;
+    case IDC_TEXT_BACKGROUND:
+    case IDC_TEXT_OUTLINE: {
+        auto& color = LOWORD(wparam) == IDC_TEXT_BACKGROUND ? draft.mark.textBackground : draft.mark.textOutline;
+        COLORREF sample = color == CLR_INVALID ? RGB(0, 0, 0) : color;
+        if (PickColor(hwnd, sample, draft.palette)) color = sample;
+        return TRUE;
+    }
+    case IDC_TEXT_CLEAR:
+        draft.mark.textBackground = draft.mark.textOutline = CLR_INVALID;
         return TRUE;
     case IDOK: {
         BOOL valid = FALSE;
         const UINT size = GetDlgItemInt(hwnd, IDC_TEXT_SIZE, &valid, FALSE);
         if (!valid || size < MinTextPixels || size > MaxTextPixels) {
-            MessageBoxW(hwnd, L"Размер текста должен быть от 8 до 144 пикселей.",
-                        L"Текст на снимке", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, Tr(L"Text size must be 8 to 144 pixels."),
+                        Tr(L"Screenshot text"), MB_OK | MB_ICONINFORMATION);
             SetFocus(GetDlgItem(hwnd, IDC_TEXT_SIZE));
             return TRUE;
         }
@@ -490,7 +554,7 @@ ImportedImage LoadInsertion(HWND owner, int megapixels) {
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = owner;
-    dialog.lpstrFilter = L"Изображения (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0Все файлы\0*.*\0";
+    dialog.lpstrFilter = Tr(L"Images (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All files\0*.*\0");
     dialog.lpstrFile = filename;
     dialog.nMaxFile = MAX_PATH;
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -498,9 +562,146 @@ ImportedImage LoadInsertion(HWND owner, int megapixels) {
 
     auto result = LoadPicture(filename, megapixels);
     if (!result.image)
-        MessageBoxW(owner, L"Не удалось открыть картинку. Проверь формат и свободную память.",
-                    L"Кадр", MB_OK | MB_ICONWARNING);
+        MessageBoxW(owner, Tr(L"Could not open the image. Check its format and available memory."),
+                    L"Kadr", MB_OK | MB_ICONWARNING);
     return result;
+}
+
+constexpr wchar_t Projects[] = L"Kadr project (*.kadr)\0*.kadr\0";
+constexpr char ProjectMagic[]{'K','A','D','R',4,0,0,0};
+
+class ProjectFile {
+    HANDLE handle_;
+    bool writing_;
+public:
+    ProjectFile(const std::wstring& path, bool writing) : handle_(CreateFileW(path.c_str(),
+        writing ? GENERIC_WRITE : GENERIC_READ, writing ? 0 : FILE_SHARE_READ, nullptr,
+        writing ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr)),
+        writing_(writing) {}
+    ~ProjectFile() { if (valid()) CloseHandle(handle_); }
+    bool valid() const { return handle_ != INVALID_HANDLE_VALUE; }
+    bool data(void* buffer, std::size_t size) const {
+        DWORD bytes = 0;
+        return !size || ((writing_ ? WriteFile(handle_, buffer, DWORD(size), &bytes, nullptr)
+                                   : ReadFile(handle_, buffer, DWORD(size), &bytes, nullptr)) && bytes == size);
+    }
+    template<class T> bool field(T& value) const { return data(&value, sizeof(T)); }
+
+    bool picture(Image& image, std::size_t& remaining) const {
+        int width = image.width, height = image.height;
+        if (!field(width) || !field(height)) return false;
+        if (!width && !height) return true;
+        if (width <= 0 || height <= 0 || std::uint64_t(width) * height > remaining / 4) return false;
+        if (!writing_) image = Image::Allocate(width, height);
+        if (!image) return false;
+        remaining -= image.bytes();
+        return data(image.pixels, image.bytes());
+    }
+
+    bool layer(Mark& mark, std::size_t& remaining) const {
+        int tool = static_cast<int>(mark.tool);
+        unsigned flags = (mark.textBold ? 1 : 0) | (mark.hidden ? 2 : 0) | (mark.locked ? 4 : 0) |
+                         (mark.flipX ? 8 : 0) | (mark.flipY ? 16 : 0);
+        if (!field(tool) || tool < 0 || tool > int(Tool::Redact) ||
+            tool == int(Tool::Region) || tool == int(Tool::Select) ||
+            (tool >= int(Tool::Color) && tool < int(Tool::Redact))) return false;
+        if (!field(mark.start) || !field(mark.end) || !field(mark.color) || !field(mark.size) ||
+            !field(mark.number) || !field(mark.textSize) || !field(mark.textAlign) || !field(mark.textColor) ||
+            !field(mark.textBackground) || !field(mark.textOutline) || !field(mark.angle) || !field(flags)) return false;
+        if (mark.size < 1 || mark.size > 28 || mark.textAlign < 0 || mark.textAlign > 2 ||
+            mark.textSize < 0 || mark.textSize > 144 || mark.number < 0 || mark.number > 100000000 ||
+            mark.angle < -360 || mark.angle > 360 || flags > 31) return false;
+        const auto safePoint = [](POINT point) {
+            return point.x >= -200000 && point.x <= 200000 && point.y >= -200000 && point.y <= 200000;
+        };
+        if (!safePoint(mark.start) || !safePoint(mark.end)) return false;
+        mark.tool = static_cast<Tool>(tool);
+        mark.textBold = flags & 1;
+        mark.hidden = flags & 2;
+        mark.locked = flags & 4;
+        mark.flipX = flags & 8;
+        mark.flipY = flags & 16;
+        std::uint32_t points = static_cast<std::uint32_t>(mark.points.size()), chars = static_cast<std::uint32_t>(mark.text.size());
+        if (!field(points) || !field(chars) || points > 100000 || chars > 1024 ||
+            points * sizeof(POINT) + chars * sizeof(wchar_t) > remaining) return false;
+        remaining -= points * sizeof(POINT) + chars * sizeof(wchar_t);
+        if (!writing_) { mark.points.resize(points); mark.text.resize(chars); }
+        if (!data(mark.points.data(), points * sizeof(POINT)) ||
+            !data(mark.text.data(), chars * sizeof(wchar_t)) ||
+            !std::all_of(mark.points.begin(), mark.points.end(), safePoint)) return false;
+        if (writing_ && !mark.image) { Image empty; return picture(empty, remaining); }
+        if (!mark.image) mark.image = std::make_shared<Image>();
+        if (!picture(*mark.image, remaining)) return false;
+        if (!*mark.image) mark.image.reset();
+        return true;
+    }
+};
+
+bool SaveProject(const std::wstring& path, Image& background, RECT crop, const std::vector<Layer>& layers) {
+    const auto directory = path.substr(0, path.find_last_of(L"\\/") + 1);
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(directory.c_str(), L"Kpr", 0, temporary)) return false;
+    bool saved = false;
+    {
+        ProjectFile file(temporary, true);
+        auto count = static_cast<std::uint32_t>(layers.size());
+        char magic[sizeof(ProjectMagic)]{};
+        std::memcpy(magic, ProjectMagic, sizeof(magic));
+        std::size_t remaining = 384u * 1024 * 1024;
+        GdiFlush();
+        saved = count <= 4096 && file.valid() && file.field(magic) && file.field(crop) &&
+            file.field(count) && file.picture(background, remaining);
+        for (const auto& layer : layers) {
+            if (!saved) break;
+            Mark mark = *layer;
+            saved = file.layer(mark, remaining);
+        }
+    }
+    if (saved && MoveFileExW(temporary, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temporary);
+    return false;
+}
+
+bool ReadProject(const std::wstring& path, Image& background, RECT& crop, std::vector<Layer>& layers, int memoryMiB) {
+    ProjectFile file(path, false);
+    char magic[sizeof(ProjectMagic)]{};
+    std::uint32_t count = 0;
+    std::size_t remaining = std::size_t(memoryMiB) * 1024 * 1024 + 192u * 1024 * 1024;
+    if (!file.valid() || !file.field(magic) || std::memcmp(magic, ProjectMagic, sizeof(magic)) ||
+        !file.field(crop) || !file.field(count) || count > 4096 || !file.picture(background, remaining) ||
+        !background) return false;
+    const RECT bounds = background.bounds();
+    if (!IsRectEmpty(&crop)) IntersectRect(&crop, &crop, &bounds);
+    remaining = std::size_t(memoryMiB) * 1024 * 1024;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto mark = std::make_shared<Mark>();
+        if (!file.layer(*mark, remaining)) return false;
+        layers.push_back(std::move(mark));
+    }
+    return true;
+}
+
+
+INT_PTR CALLBACK AngleDialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Rotate image"));
+        SetDlgItemTextW(window, IDC_ANGLE_LABEL, Tr(L"Angle in degrees (−360 to 360)"));
+        SetDlgItemTextW(window, IDOK, Tr(L"Apply"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Cancel"));
+        SetDlgItemInt(window, IDC_ANGLE, *reinterpret_cast<int*>(lparam), TRUE);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDOK) {
+        BOOL valid = FALSE;
+        const int degrees = int(GetDlgItemInt(window, IDC_ANGLE, &valid, TRUE));
+        if (!valid || degrees < -360 || degrees > 360) return TRUE;
+        *reinterpret_cast<int*>(GetWindowLongPtrW(window, DWLP_USER)) = degrees;
+        EndDialog(window, IDOK);
+        return TRUE;
+    }
+    return FALSE;
 }
 
 struct Editor {
@@ -510,11 +711,17 @@ struct Editor {
     EditorCallback callback = nullptr;
     RECT screen{}, monitor{}, panel{}, footer{}, crop{}, baseCrop{}, area{}, shownMeter{};
     Image original, rendered;
+    AdvancedOptions options;
+    Appearance appearance;
+    std::vector<RECT> windows;
+    RECT windowHighlight{}, loupeBox{};
+    POINT loupeSource{};
+    bool project = false;
     Mode mode = Mode::Inline;
     Tool tool = Tool::Pen;
-    COLORREF color = DefaultPenColor;
+    COLORREF color = DefaultPenColor, defaultColor = DefaultPenColor;
     COLORREF customColors[16]{};
-    int size = 4;
+    int size = 4, defaultSize = 4, style = 0;
     int dpi = 96;
     HFONT font = nullptr;
     Palette palette{};
@@ -526,13 +733,14 @@ struct Editor {
     std::vector<RECT> separators;
     int hover = -1;
     std::vector<Layer> layers;
-    std::vector<Revision> history;
+    std::vector<Transaction> history;
+    std::vector<std::size_t> selectedLayers;
     std::size_t selected = NoLayer;
     RECT selectedBounds{}, previewBounds{};
     POINT gestureStart{};
     int activeHandle = -1;
     bool manipulating = false;
-    std::size_t index = 0;
+    std::size_t index = 0, historyBytes = 0;
     std::shared_ptr<Image> insertion;
     int importMegapixels = DefaultImportMegapixels;
     bool insertionScaled = false;
@@ -570,10 +778,26 @@ struct Editor {
         int x = start, y = top + inset;
 
         if (hasTools()) {
-            for (int i = 0; i < static_cast<int>(std::size(Tools)); ++i) {
+            std::vector<int> order;
+            const auto& custom = options.toolbar;
+            std::size_t startAt = 0;
+            while (startAt < custom.size()) {
+                const auto comma = custom.find(L',', startAt);
+                const auto token = custom.substr(startAt, comma - startAt);
+                wchar_t* end = nullptr;
+                const long item = std::wcstol(token.c_str(), &end, 10);
+                if (!token.empty() && !*end && item >= 0 && item < int(std::size(Tools)) &&
+                    std::find(order.begin(), order.end(), item) == order.end()) order.push_back(int(item));
+                if (comma == std::wstring::npos) break;
+                startAt = comma + 1;
+            }
+            if (custom.empty()) for (int i = 0; i < int(std::size(Tools)); ++i) order.push_back(i);
+            for (int i = int(std::size(Tools)) - 3; i < int(std::size(Tools)); ++i)
+                if (std::find(order.begin(), order.end(), i) == order.end()) order.push_back(i);
+            for (const int i : order) {
                 auto button = Tools[i];
                 if (button.tool == Tool::Region && mode != Mode::Inline) continue;
-                if (i > 0 && button.group != Tools[i - 1].group && x > start) {
+                if (custom.empty() && i > 0 && button.group != Tools[i - 1].group && x > start) {
                     int groupWidth = 0;
                     for (int j = i; j < static_cast<int>(std::size(Tools)) && Tools[j].group == button.group; ++j)
                         groupWidth += scale(Tools[j].width) + gap;
@@ -586,7 +810,7 @@ struct Editor {
                         x += groupGap;
                     }
                 }
-                const int width = scale(button.width);
+                const int width = scale(button.width == 32 ? options.toolbarSize : button.width);
                 if (x > start && x + width > end) {
                     x = start;
                     y += rowHeight + rowGap;
@@ -602,6 +826,13 @@ struct Editor {
         const int footerHeight = scale(twoLines ? 44 : 29);
         footer = {start, y, end, y + footerHeight};
         panel = {left, top, left + available, footer.bottom + scale(5)};
+        if (options.toolbarBottom) {
+            const int shift = std::max(0, int(monitor.bottom - margin - panel.bottom));
+            OffsetRect(&panel, 0, shift);
+            OffsetRect(&footer, 0, shift);
+            for (auto& button : buttons) OffsetRect(&button.rect, 0, shift);
+            for (auto& separator : separators) OffsetRect(&separator, 0, shift);
+        }
     }
 
     void paintToolbar(HDC dc) const {
@@ -646,7 +877,7 @@ struct Editor {
                 RECT label = button.rect;
                 label.left = icon.right + scale(3);
                 SetTextColor(dc, inks[tone]);
-                DrawTextW(dc, button.text, -1, &label, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+                DrawTextW(dc, Tr(button.text), -1, &label, DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             }
         }
 
@@ -677,10 +908,10 @@ struct Editor {
             const Tool selectedTool = element ? layers[selected]->tool : Tool::Select;
             const bool geometric = element && (selectedTool == Tool::Insert || selectedTool == Tool::Crop);
             const wchar_t* name = element && hover < 0 && selectedTool == Tool::Insert
-                ? L"Картинка" : ToolName(element && hover < 0 ? selectedTool : described);
+                ? Tr(L"Image") : ToolName(element && hover < 0 ? selectedTool : described);
             if (tool == Tool::Insert && insertion && hover < 0) {
                 std::swprintf(status, std::size(status), L"%d × %d%ls", insertion->width, insertion->height,
-                              insertionScaled ? L" · вписано" : L" px");
+                              insertionScaled ? Tr(L" · fitted") : L" px");
                 title = status;
             } else if (!geometric && (hover == -1 || described == Tool::Smaller || described == Tool::Larger)) {
                 std::swprintf(status, std::size(status), L"%ls  ·  %d px", name,
@@ -690,23 +921,26 @@ struct Editor {
                 title = name;
             }
             if (tool == Tool::Select) {
-                hint = selected == NoLayer ? L"ЛКМ выбрать элемент   ·   Tab скрыть панель"
-                                          : L"Перетащи элемент или угол   ·   Del удалить";
+                hint = selected == NoLayer ? Tr(L"Left-click to select   ·   Tab hide toolbar")
+                                          : Tr(L"Drag the object or a corner   ·   Del delete");
             } else if (mode == Mode::Inline) {
-                hint = rightButton ? L"ЛКМ рисовать   ·   ПКМ выделить и снять   ·   Tab скрыть панель"
-                                   : L"Область + ЛКМ снять   ·   Tab скрыть панель";
+                hint = rightButton ? Tr(L"Left-click draw   ·   Right-drag capture   ·   Tab hide toolbar")
+                                   : Tr(L"Choose Region and left-drag to capture   ·   Tab hide toolbar");
             } else {
-                hint = L"Enter готово   ·   Esc отмена   ·   Tab скрыть панель";
+                hint = Tr(L"Enter finish   ·   Esc cancel   ·   Tab hide toolbar");
             }
+        } else if (mode == Mode::WindowPick) {
+            title = Tr(L"Choose a window");
+            hint = Tr(L"Move over a window to preview its bounds. Click to capture.");
         } else if (mode == Mode::Scroll) {
-            title = L"Выдели область для прокрутки";
-            hint = L"Исключи неподвижные панели. После прокрутки нажми F8.";
+            title = Tr(L"Select a scrolling region");
+            hint = Tr(L"Exclude fixed panels. Press F8 when you finish scrolling.");
         } else if (mode == Mode::After) {
-            title = L"Выдели область для редактора";
-            hint = L"Перетащи ЛКМ, чтобы открыть инструменты. Esc — отмена.";
+            title = Tr(L"Select a region to edit");
+            hint = Tr(L"Left-drag to open the editor. Esc cancels.");
         } else {
-            title = L"Выдели область для снимка";
-            hint = L"Перетащи и отпусти ЛКМ. Esc — отмена.";
+            title = Tr(L"Select a region to capture");
+            hint = Tr(L"Left-drag and release. Esc cancels.");
         }
 
         if (twoLines) {
@@ -720,7 +954,7 @@ struct Editor {
             RECT edit = editButton();
             PaintRounded(dc, edit, scale(8), palette.selected, palette.selectedBorder);
             SetTextColor(dc, palette.accentText);
-            DrawTextW(dc, L"Править текст · F2", -1, &edit, singleLine | DT_CENTER);
+            DrawTextW(dc, Tr(L"Edit text · F2"), -1, &edit, singleLine | DT_CENTER);
         } else {
             SetTextColor(dc, hasTools() ? palette.accentText : palette.text);
             DrawTextW(dc, title, -1, &label, singleLine);
@@ -802,7 +1036,12 @@ struct Editor {
                invalid.left, invalid.top, SRCCOPY);
 
         if (drawing) renderMark(dc, active);
-        paintSelection(dc, selecting ? area : crop);
+        paintSelection(dc, mode == Mode::WindowPick ? windowHighlight : selecting ? area : crop);
+        if (selecting && options.loupe && !IsRectEmpty(&loupeBox)) {
+            StretchBlt(dc, loupeBox.left, loupeBox.top, Width(loupeBox), Height(loupeBox),
+                       image().dc, loupeSource.x, loupeSource.y, 24, 20, SRCCOPY);
+            Frame(dc, loupeBox, palette.accent);
+        }
         paintElement(dc, invalid);
         paintMeasurement(dc, invalid);
         paintToolbar(dc);
@@ -826,7 +1065,9 @@ struct Editor {
             GdiFlush();
             if (!output) result = EditorResult::Failed;
         }
-        if (result == EditorResult::Scroll) OffsetRect(&screenBox, screen.left, screen.top);
+        if (result == EditorResult::Scroll || (result == EditorResult::Captured && !project))
+            OffsetRect(&screenBox, screen.left, screen.top);
+        else if (project) screenBox = {};
         auto complete = callback;
         HWND previous = previousForeground;
         DestroyWindow(hwnd);
@@ -843,18 +1084,66 @@ struct Editor {
         else *at = to;
     }
 
-    void record(Revision revision) {
-        history.resize(index);
-        history.push_back(std::move(revision));
-        applyRevision(history.back(), true);
-        ++index;
+    void applyTransaction(const Transaction& transaction, bool forward) {
+        if (forward) for (const auto& revision : transaction) applyRevision(revision, true);
+        else for (auto it = transaction.rbegin(); it != transaction.rend(); ++it) applyRevision(*it, false);
     }
+
+    std::size_t trackedBytes(bool includeHistory) const {
+        std::unordered_set<const Mark*> marks;
+        std::unordered_set<const Image*> images;
+        std::size_t bytes = 0;
+        const auto account = [&](const Layer& layer) {
+            if (!layer || !marks.insert(layer.get()).second) return;
+            bytes += sizeof(Mark) + layer->points.size() * sizeof(POINT) + layer->text.size() * sizeof(wchar_t);
+            if (layer->image && images.insert(layer->image.get()).second) bytes += layer->image->bytes();
+        };
+        for (const auto& layer : layers) account(layer);
+        if (includeHistory) {
+            for (const auto& transaction : history)
+                for (const auto& revision : transaction) { account(revision.before); account(revision.after); }
+        }
+        return bytes;
+    }
+
+    void recordChanges(Transaction changes) {
+        history.resize(index);
+        applyTransaction(changes, true);
+        for (const auto& change : changes) {
+            const auto& mark = change.after;
+            if (!mark) continue;
+            historyBytes += sizeof(Mark) + sizeof(Revision) + mark->points.size() * sizeof(POINT) +
+                mark->text.size() * sizeof(wchar_t) + (mark->image ? mark->image->bytes() : 0);
+        }
+        history.push_back(std::move(changes));
+        ++index;
+        const auto limit = std::size_t(options.memoryMiB) * 1024 * 1024;
+        if (historyBytes <= limit && history.size() < 2048) return;
+        historyBytes = trackedBytes(true);
+        if (history.size() >= 2048) {
+            history.erase(history.begin(), history.begin() + 512);
+            index = history.size();
+            historyBytes = trackedBytes(true);
+        }
+        if (historyBytes > limit) {
+            // A capture can stay on screen while its oldest undo states are discarded.
+            while (history.size() > 1 && trackedBytes(true) > limit) {
+                history.erase(history.begin(), history.begin() + (history.size() + 1) / 2);
+            }
+            if (trackedBytes(true) > limit) history.clear();
+            index = history.size();
+            historyBytes = trackedBytes(true);
+        }
+    }
+
+    void record(Revision revision) { recordChanges(Transaction{std::move(revision)}); }
 
     void rebuild() {
         crop = baseCrop;
         if (rendered)
             BitBlt(rendered.dc, 0, 0, original.width, original.height, original.dc, 0, 0, SRCCOPY);
         for (const auto& layer : layers) {
+            if (layer->hidden) continue;
             if (layer->tool == Tool::Crop) crop = Normalized(layer->start, layer->end);
             else if (rendered) renderMark(rendered.dc, *layer, &rendered);
         }
@@ -863,10 +1152,21 @@ struct Editor {
     void commit() {
         if (active.tool == Tool::Crop && (Width(Normalized(active.start, active.end)) < 2 ||
                                          Height(Normalized(active.start, active.end)) < 2)) return;
+        if (layers.size() >= 4096) return;
+        if (active.image) {
+            const auto limit = std::size_t(options.memoryMiB) * 1024 * 1024;
+            const bool used = std::any_of(layers.begin(), layers.end(), [&](const Layer& layer) {
+                return layer->image == active.image;
+            });
+            if (!used && trackedBytes(false) + active.image->bytes() > limit) {
+                MessageBoxW(hwnd, Tr(L"Imported images reach the editor memory limit."), L"Kadr", MB_OK | MB_ICONWARNING);
+                return;
+            }
+        }
         if (!rendered && active.tool != Tool::Crop) {
             rendered = original.crop(original.bounds());
             if (!rendered) {
-                MessageBoxW(hwnd, L"Недостаточно памяти для редактирования снимка.", L"Кадр", MB_ICONWARNING);
+                MessageBoxW(hwnd, Tr(L"Not enough memory to edit the screenshot."), L"Kadr", MB_ICONWARNING);
                 return;
             }
         }
@@ -874,7 +1174,7 @@ struct Editor {
         record({layers.size(), {}, layer});
         if (layer->tool == Tool::Crop) crop = Normalized(layer->start, layer->end);
         else renderMark(rendered.dc, *layer, &rendered);
-        if (IsLettering(layer->tool)) {
+        if (IsLettering(layer->tool) || layer->tool == Tool::Insert) {
             tool = Tool::Select;
             selectLayer(layers.size() - 1);
         }
@@ -896,7 +1196,7 @@ struct Editor {
     }
 
     int handleAt(POINT point) const {
-        if (selected == NoLayer) return -1;
+        if (!editable() || selectedLayers.size() > 1) return -1;
         for (int handle = 0; handle < 4; ++handle) {
             const auto hit = handleBox(selectedBounds, handle);
             if (PtInRect(&hit, point)) return handle;
@@ -909,14 +1209,23 @@ struct Editor {
         InvalidateRect(hwnd, &box, FALSE);
     }
 
-    void selectLayer(std::size_t layer) {
+    void selectLayer(std::size_t layer, bool toggle = false) {
         if (selected != NoLayer) invalidateElement(selectedBounds);
-        selected = layer;
-        if (selected != NoLayer) {
-            selectedBounds = MarkBounds(*layers[selected]);
-            invalidateElement(selectedBounds);
+        if (!toggle) selectedLayers.clear();
+        if (layer != NoLayer) {
+            auto found = std::find(selectedLayers.begin(), selectedLayers.end(), layer);
+            if (found == selectedLayers.end()) selectedLayers.push_back(layer);
+            else if (toggle) selectedLayers.erase(found);
         }
+        selected = selectedLayers.empty() ? NoLayer : selectedLayers.back();
+        selectedBounds = {};
+        for (const auto item : selectedLayers) selectedBounds = Unite(selectedBounds, MarkBounds(*layers[item]));
+        if (selected != NoLayer) invalidateElement(selectedBounds);
         InvalidateRect(hwnd, &panel, FALSE);
+    }
+
+    bool editable() const {
+        return selected != NoLayer && !layers[selected]->locked && !layers[selected]->hidden;
     }
 
     void paintElement(HDC dc, const RECT& invalid) const {
@@ -929,6 +1238,7 @@ struct Editor {
         Frame(dc, guide, palette.guide);
         InflateRect(&guide, -1, -1);
         Frame(dc, guide, palette.accent);
+        if (!editable() || selectedLayers.size() > 1) return;
         for (int handle = 0; handle < 4; ++handle) {
             RECT knob = handleBox(box, handle);
             PaintRect(dc, knob, palette.accent);
@@ -941,11 +1251,15 @@ struct Editor {
         if (activeHandle == -1) {
             std::size_t target = NoLayer;
             for (std::size_t index = layers.size(); index > 0; --index) {
-                if (HitsMark(*layers[index - 1], point)) { target = index - 1; break; }
+                const auto& layer = *layers[index - 1];
+                if (!layer.hidden && !layer.locked && HitsMark(layer, point)) { target = index - 1; break; }
             }
-            selectLayer(target);
+            const bool toggle = (GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_CONTROL) & 0x8000);
+            if (toggle || std::find(selectedLayers.begin(), selectedLayers.end(), target) == selectedLayers.end())
+                selectLayer(target, toggle);
+            if (toggle) return;
         }
-        if (selected == NoLayer) return;
+        if (!editable()) return;
         manipulating = true;
         gestureStart = limit(point, true);
         previewBounds = selectedBounds;
@@ -958,11 +1272,36 @@ struct Editor {
         RECT next = selectedBounds;
         if (activeHandle == -1) {
             OffsetRect(&next, dx, dy);
+            if (options.snap && !((GetKeyState(VK_MENU) & 0x8000))) {
+                int bestX = 7, bestY = 7;
+                const auto compare = [](LONG x, LONG y, int& best) {
+                    const int difference = y - x;
+                    if (std::abs(difference) < std::abs(best)) best = difference;
+                };
+                const auto snapTo = [&](RECT target) {
+                    for (const LONG x : {next.left, next.right, (next.left + next.right) / 2})
+                        for (const LONG other : {target.left, target.right, (target.left + target.right) / 2})
+                            compare(x, other, bestX);
+                    for (const LONG y : {next.top, next.bottom, (next.top + next.bottom) / 2})
+                        for (const LONG other : {target.top, target.bottom, (target.top + target.bottom) / 2})
+                            compare(y, other, bestY);
+                };
+                snapTo(outputArea());
+                for (std::size_t i = 0; i < layers.size(); ++i)
+                    if (!layers[i]->hidden && std::find(selectedLayers.begin(), selectedLayers.end(), i) == selectedLayers.end())
+                        snapTo(MarkBounds(*layers[i]));
+                OffsetRect(&next, bestX == 7 ? 0 : bestX, bestY == 7 ? 0 : bestY);
+            }
         } else {
             if (activeHandle & 1) next.right = std::max(next.left + 1, next.right + dx);
             else next.left = std::min(next.right - 1, next.left + dx);
             if (activeHandle & 2) next.bottom = std::max(next.top + 1, next.bottom + dy);
             else next.top = std::min(next.bottom - 1, next.top + dy);
+            if ((GetKeyState(VK_SHIFT) & 0x8000) && Width(selectedBounds) > 1 && Height(selectedBounds) > 1) {
+                const LONG h = std::max(1, MulDiv(Width(next), Height(selectedBounds), Width(selectedBounds)));
+                if (activeHandle & 2) next.bottom = next.top + h;
+                else next.top = next.bottom - h;
+            }
         }
         if (!EqualRect(&next, &previewBounds)) {
             const RECT dirty = Unite(next, previewBounds);
@@ -988,24 +1327,41 @@ struct Editor {
         previewManipulation(point);
         manipulating = false;
         ReleaseCapture();
-        if (!EqualRect(&selectedBounds, &previewBounds))
-            replaceSelected(TransformMark(*layers[selected], selectedBounds, previewBounds, activeHandle >= 0));
+        if (!EqualRect(&selectedBounds, &previewBounds)) transformSelection(previewBounds, activeHandle >= 0);
+    }
+
+    void transformSelection(RECT next, bool resize) {
+        Transaction changes;
+        for (const auto i : selectedLayers) {
+            if (layers[i]->hidden || layers[i]->locked) continue;
+            changes.push_back({i, layers[i], std::make_shared<Mark>(TransformMark(*layers[i], selectedBounds, next, resize))});
+        }
+        if (changes.empty()) return;
+        recordChanges(std::move(changes));
+        selectedBounds = {};
+        for (const auto i : selectedLayers) selectedBounds = Unite(selectedBounds, MarkBounds(*layers[i]));
+        rebuild();
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
     void removeSelected() {
-        if (selected == NoLayer) return;
-        record({selected, layers[selected], {}});
+        if (!editable()) return;
+        Transaction changes;
+        auto positions = selectedLayers;
+        std::sort(positions.rbegin(), positions.rend());
+        for (const auto i : positions)
+            if (!layers[i]->locked && !layers[i]->hidden) changes.push_back({i, layers[i], {}});
+        if (changes.empty()) return;
+        recordChanges(std::move(changes));
         selectLayer(NoLayer);
         rebuild();
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    bool canEditText() const {
-        return selected != NoLayer && IsLettering(layers[selected]->tool);
-    }
+    bool canEditText() const { return editable() && selectedLayers.size() == 1 && IsLettering(layers[selected]->tool); }
 
     bool showTextDialog(Mark& mark) {
-        TextDraft draft{mark, TextInk(mark)};
+        TextDraft draft{mark, appearance, {}, TextInk(mark), {}};
         return DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_TEXT), hwnd, TextDialog,
                                reinterpret_cast<LPARAM>(&draft)) == IDOK && hwnd;
     }
@@ -1017,7 +1373,8 @@ struct Editor {
         if (!showTextDialog(update) || selected == NoLayer || layers[selected] != old) return;
         if (update.text != old->text || TextPixels(update) != TextPixels(*old) ||
             update.textAlign != old->textAlign || update.textBold != old->textBold ||
-            update.textColor != old->textColor) replaceSelected(std::move(update));
+            update.textColor != old->textColor || update.textBackground != old->textBackground ||
+            update.textOutline != old->textOutline) replaceSelected(std::move(update));
     }
 
     bool editText(POINT point) {
@@ -1027,8 +1384,222 @@ struct Editor {
         return true;
     }
 
+    void copyProject() {
+        auto path = PickPath(hwnd, true, Projects, L"kadr");
+        if (hwnd && !path.empty() && !SaveProject(path, original, baseCrop, layers))
+            MessageBoxW(hwnd, Tr(L"Could not save the project."), L"Kadr", MB_ICONWARNING);
+    }
+
+    void deliver(EditorResult result) {
+        if (!hwnd) return;
+        auto snapshot = image().crop(outputArea());
+        if (!snapshot) {
+            MessageBoxW(hwnd, Tr(L"Could not create an image from the current selection."), L"Kadr", MB_ICONWARNING);
+            return;
+        }
+        callback(result, std::move(snapshot), {});
+    }
+
+    void paste() {
+        auto image = ClipboardImage(hwnd, importMegapixels);
+        if (!image) {
+            MessageBoxW(hwnd, Tr(L"The clipboard does not contain a supported image."), L"Kadr", MB_ICONINFORMATION);
+            return;
+        }
+        const auto area = outputArea();
+        const auto factor = std::min({1.0, Width(area) * 0.65 / image.width, Height(area) * 0.65 / image.height});
+        const int width = std::max(1, int(image.width * factor)), height = std::max(1, int(image.height * factor));
+        active = Mark{};
+        active.tool = Tool::Insert;
+        active.start = {area.left + (Width(area) - width) / 2, area.top + (Height(area) - height) / 2};
+        active.end = {active.start.x + width - 1, active.start.y + height - 1};
+        active.image = std::make_shared<Image>(std::move(image));
+        commit();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void duplicate() {
+        if (!editable() || layers.size() + selectedLayers.size() > 4096) return;
+        Transaction changes;
+        std::vector<std::size_t> newSelection;
+        auto next = selectedBounds;
+        OffsetRect(&next, 12, 12);
+        for (const auto i : selectedLayers) {
+            if (layers[i]->hidden || layers[i]->locked) continue;
+            const auto position = layers.size() + changes.size();
+            changes.push_back({position, {}, std::make_shared<Mark>(TransformMark(*layers[i], selectedBounds, next, false))});
+            newSelection.push_back(position);
+        }
+        recordChanges(std::move(changes));
+        selectLayer(NoLayer);
+        for (const auto i : newSelection) selectLayer(i, true);
+        rebuild();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void reorder(int direction) {
+        if (!editable() || selectedLayers.size() != 1) return;
+        if ((direction < 0 && !selected) || (direction > 0 && selected + 1 == layers.size())) return;
+        const auto destination = static_cast<std::size_t>(int(selected) + direction);
+        recordChanges({{selected, layers[selected], layers[destination]},
+                       {destination, layers[destination], layers[selected]}});
+        selectLayer(destination);
+        rebuild();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void renumber() {
+        Transaction changes;
+        int number = 0;
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (layers[i]->tool != Tool::Step || layers[i]->hidden) continue;
+            ++number;
+            if (layers[i]->number == number || layers[i]->locked) continue;
+            auto mark = std::make_shared<Mark>(*layers[i]);
+            mark->number = number;
+            changes.push_back({i, layers[i], std::move(mark)});
+        }
+        if (!changes.empty()) recordChanges(std::move(changes));
+        rebuild();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void handleArrow(WPARAM key) {
+        if (!editable()) return;
+        const int amount = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+        auto box = selectedBounds;
+        OffsetRect(&box, key == VK_LEFT ? -amount : key == VK_RIGHT ? amount : 0,
+                         key == VK_UP ? -amount : key == VK_DOWN ? amount : 0);
+        transformSelection(box, false);
+    }
+
+    void mirrorOrTurn(int command) {
+        if (!editable() || selectedLayers.size() != 1 || layers[selected]->tool != Tool::Insert) return;
+        auto mark = *layers[selected];
+        if (command == 1) mark.flipX = !mark.flipX;
+        else if (command == 2) mark.flipY = !mark.flipY;
+        else {
+            if (command == 3) mark.angle = (mark.angle + 90) % 360;
+            if (command == 4) mark.angle = (mark.angle - 90) % 360;
+            if (command == 5) {
+                int angle = mark.angle;
+                if (DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_ANGLE), hwnd, AngleDialog,
+                                    reinterpret_cast<LPARAM>(&angle)) != IDOK || !hwnd) return;
+                mark.angle = angle;
+            }
+        }
+        replaceSelected(std::move(mark));
+    }
+
+    void layerManager() {
+        HMENU list = CreatePopupMenu();
+        if (!list) return;
+        std::vector<std::size_t> positions;
+        for (std::size_t i = layers.size(); i > 0; --i) {
+            HMENU commands = CreatePopupMenu();
+            if (!commands) break;
+            const auto& mark = *layers[i - 1];
+            const UINT id = static_cast<UINT>(positions.size()) * 3 + 1;
+            AppendMenuW(commands, MF_STRING, id, Tr(L"Select"));
+            AppendMenuW(commands, MF_STRING, id + 1, mark.hidden ? Tr(L"Show layer") : Tr(L"Hide layer"));
+            AppendMenuW(commands, MF_STRING, id + 2, mark.locked ? Tr(L"Unlock layer") : Tr(L"Lock layer"));
+            auto name = std::to_wstring(i) + L" · " + ToolName(mark.tool);
+            if (mark.hidden) name += L" (" + std::wstring(Tr(L"Hidden")) + L")";
+            if (mark.locked) name += L" (" + std::wstring(Tr(L"Locked")) + L")";
+            AppendMenuW(list, MF_POPUP, reinterpret_cast<UINT_PTR>(commands), name.c_str());
+            positions.push_back(i - 1);
+        }
+        POINT mouse{};
+        GetCursorPos(&mouse);
+        const UINT choice = TrackPopupMenu(list, TPM_RETURNCMD | TPM_NONOTIFY, mouse.x, mouse.y, 0, hwnd, nullptr);
+        DestroyMenu(list);
+        if (!hwnd || !choice) return;
+        const unsigned item = (choice - 1) / 3, action = (choice - 1) % 3;
+        if (item >= positions.size()) return;
+        tool = Tool::Select;
+        selectLayer(positions[item]);
+        if (action) {
+            Mark mark = *layers[selected];
+            if (action == 1) mark.hidden = !mark.hidden;
+            else mark.locked = !mark.locked;
+            replaceSelected(std::move(mark));
+        }
+    }
+
+    void more() {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        enum Item {
+            Copy = 1, Save, As, SaveWork, Paste, Pin, Ocr, Redact, Layers, Duplicate,
+            Above, Below, Steps, MirrorX, MirrorY, Right, Left, Angle, Default, Guide, Contrast
+        };
+        const auto add = [](HMENU menu, unsigned command, const wchar_t* name, bool enabled = true) {
+            AppendMenuW(menu, MF_STRING | (enabled ? 0 : MF_GRAYED), command, Tr(name));
+        };
+        const auto section = [menu](const wchar_t* title) {
+            HMENU sub = CreatePopupMenu();
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), Tr(title));
+            return sub;
+        };
+        add(menu, Copy, L"Copy image\tCtrl+C");
+        add(menu, Save, L"Save image\tCtrl+S");
+        add(menu, As, L"Save image as…\tCtrl+Shift+S");
+        add(menu, SaveWork, L"Save editable project…");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        add(menu, Paste, L"Paste image\tCtrl+V");
+        add(menu, Pin, L"Pin above other windows");
+        add(menu, Ocr, L"Recognize text (OCR)");
+        add(menu, Redact, L"Opaque redaction");
+        add(menu, Layers, L"Layers…", !layers.empty());
+        add(menu, Duplicate, L"Duplicate selection\tCtrl+D", editable());
+        add(menu, Above, L"Move layer up", editable() && selectedLayers.size() == 1);
+        add(menu, Below, L"Move layer down", editable() && selectedLayers.size() == 1);
+        add(menu, Steps, L"Renumber steps in layer order", !layers.empty());
+        if (editable() && selectedLayers.size() == 1 && layers[selected]->tool == Tool::Insert) {
+            HMENU transforms = section(L"Image transform");
+            add(transforms, MirrorX, L"Flip horizontally");
+            add(transforms, MirrorY, L"Flip vertically");
+            add(transforms, Right, L"Rotate 90° clockwise");
+            add(transforms, Left, L"Rotate 90° counterclockwise");
+            add(transforms, Angle, L"Rotate by angle…");
+        }
+        HMENU styles = section(L"Annotation style");
+        add(styles, Default, L"Default");
+        add(styles, Guide, L"Instructions");
+        add(styles, Contrast, L"High contrast");
+        POINT mouse{};
+        GetCursorPos(&mouse);
+        const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, mouse.x, mouse.y, 0, hwnd, nullptr);
+        DestroyMenu(menu);
+        if (!hwnd) return;
+        switch (choice) {
+        case Copy: deliver(EditorResult::Copy); break;
+        case Save: deliver(EditorResult::Save); break;
+        case As: deliver(EditorResult::SaveAs); break;
+        case SaveWork: copyProject(); break;
+        case Paste: paste(); break;
+        case Pin: deliver(EditorResult::Pin); break;
+        case Ocr: deliver(EditorResult::Ocr); break;
+        case Redact: click(Tool::Redact); break;
+        case Layers: layerManager(); break;
+        case Duplicate: duplicate(); break;
+        case Above: reorder(1); break;
+        case Below: reorder(-1); break;
+        case Steps: renumber(); break;
+        case MirrorX: case MirrorY: case Right: case Left: case Angle: mirrorOrTurn(choice - MirrorX + 1); break;
+        case Default: case Guide: case Contrast:
+            style = choice - Default;
+            color = style == 1 ? RGB(0, 113, 240) : style == 2 ? RGB(8, 10, 15) : defaultColor;
+            size = style == 1 ? 4 : style == 2 ? 6 : defaultSize;
+            InvalidateRect(hwnd, &panel, FALSE);
+            break;
+        default: break;
+        }
+    }
+
     void click(Tool action) {
         switch (action) {
+        case Tool::More: more(); return;
         case Tool::Done:
             finish(EditorResult::Captured, outputArea());
             return;
@@ -1036,7 +1607,7 @@ struct Editor {
             finish(EditorResult::Cancelled);
             return;
         case Tool::Color: {
-            if (selected != NoLayer && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
+            if (editable() && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
                 Mark update = *layers[selected];
                 if (IsLettering(update.tool)) {
                     auto color = TextInk(update);
@@ -1051,7 +1622,7 @@ struct Editor {
         case Tool::Smaller:
         case Tool::Larger: {
             const int step = action == Tool::Larger ? 1 : -1;
-            if (selected != NoLayer && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
+            if (editable() && layers[selected]->tool != Tool::Insert && layers[selected]->tool != Tool::Crop) {
                 Mark update = *layers[selected];
                 if (IsLettering(update.tool)) {
                     update.textSize = std::clamp(TextPixels(update) + step, MinTextPixels, MaxTextPixels);
@@ -1066,14 +1637,14 @@ struct Editor {
         case Tool::Undo:
             if (index) {
                 selectLayer(NoLayer);
-                applyRevision(history[--index], false);
+                applyTransaction(history[--index], false);
                 rebuild();
             }
             break;
         case Tool::Redo:
             if (index < history.size()) {
                 selectLayer(NoLayer);
-                applyRevision(history[index++], true);
+                applyTransaction(history[index++], true);
                 rebuild();
             }
             break;
@@ -1116,6 +1687,11 @@ struct Editor {
             if (it != buttons.end()) click(it->tool);
             return;
         }
+        if (mode == Mode::WindowPick && !right) {
+            move(point);
+            if (!IsRectEmpty(&windowHighlight)) finish(EditorResult::Captured, windowHighlight);
+            return;
+        }
         const bool chooseWithEditor = mode == Mode::Inline &&
             ((right && rightButton) || (!right && tool == Tool::Region));
         if ((!right && choosing) || chooseWithEditor) {
@@ -1137,6 +1713,13 @@ struct Editor {
             active.tool = tool;
             active.color = color;
             active.size = size;
+            if (IsLettering(active.tool) && style == 1) {
+                active.textColor = RGB(255, 255, 255);
+                active.textBackground = RGB(29, 36, 51);
+            } else if (IsLettering(active.tool) && style == 2) {
+                active.textColor = RGB(10, 12, 18);
+                active.textOutline = RGB(255, 255, 255);
+            }
             if (tool == Tool::Pen) active.points.push_back(point);
             if (tool == Tool::Step) {
                 active.number = 1;
@@ -1152,11 +1735,29 @@ struct Editor {
     }
 
     void move(POINT point) {
-        if (manipulating) {
+        if (mode == Mode::WindowPick) {
+            const auto old = windowHighlight;
+            const auto window = std::find_if(windows.begin(), windows.end(), [point](const RECT& r) { return PtInRect(&r, point); });
+            windowHighlight = window == windows.end() ? RECT{} : *window;
+            if (!EqualRect(&old, &windowHighlight)) {
+                InvalidateRect(hwnd, &old, FALSE);
+                InvalidateRect(hwnd, &windowHighlight, FALSE);
+            }
+        } else if (manipulating) {
             previewManipulation(point);
         } else if (selecting) {
             const RECT before = area;
-            area = Normalized(anchor, limit(point));
+            point = limit(point);
+            area = Normalized(anchor, point);
+            if (options.loupe && original.width >= 24 && original.height >= 20) {
+                InvalidateRect(hwnd, &loupeBox, FALSE);
+                loupeSource = {std::clamp<LONG>(point.x - 12, 0, original.width - 24),
+                               std::clamp<LONG>(point.y - 10, 0, original.height - 20)};
+                const LONG x = std::clamp<LONG>(point.x + 18, 0, std::max(0, original.width - 120));
+                const LONG y = std::clamp<LONG>(point.y - 112, 0, std::max(0, original.height - 100));
+                loupeBox = {x, y, x + 120, y + 100};
+                InvalidateRect(hwnd, &loupeBox, FALSE);
+            }
             if (!EqualRect(&before, &area)) {
                 const RECT span = Unite(before, area);
                 // The anchor is fixed. Only the moving edges and their old positions need repainting.
@@ -1188,7 +1789,7 @@ struct Editor {
             const POINT old = active.end;
             active.end = point;
             if (active.tool == Tool::Pen) {
-                if (old.x != point.x || old.y != point.y) active.points.push_back(point);
+                if (active.points.size() < 100000 && (old.x != point.x || old.y != point.y)) active.points.push_back(point);
                 before = Normalized(old, point);
             }
             RECT dirty = active.tool == Tool::Pen ? before : Unite(before, Normalized(active.start, point));
@@ -1208,6 +1809,8 @@ struct Editor {
         } else if (selecting && right == selectingWithRight) {
             move(point);
             selecting = false;
+            InvalidateRect(hwnd, &loupeBox, FALSE);
+            loupeBox = {};
             updateMeasurement();
             ReleaseCapture();
             const RECT chosen = area;
@@ -1225,7 +1828,7 @@ struct Editor {
                 return;
             }
             if (mode == Mode::Scroll && (Width(chosen) < 64 || Height(chosen) < 64)) {
-                MessageBoxW(hwnd, L"Для склейки выдели область размером хотя бы 64 × 64.", L"Кадр",
+                MessageBoxW(hwnd, Tr(L"Select a region of at least 64 × 64 pixels for scrolling capture."), L"Kadr",
                             MB_OK | MB_ICONINFORMATION);
                 if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
                 return;
@@ -1245,6 +1848,11 @@ struct Editor {
                     return;
                 }
             }
+            if (active.tool == Tool::Insert && active.image && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                const int dx = active.end.x - active.start.x;
+                const int dy = std::max(1, MulDiv(std::abs(dx), active.image->height, active.image->width));
+                active.end = limit({active.end.x, active.start.y + (active.end.y < active.start.y ? -dy : dy)}, true);
+            }
             if (active.tool == Tool::Insert && active.image &&
                 Width(Normalized(active.start, active.end)) < 4 && Height(Normalized(active.start, active.end)) < 4) {
                 const RECT bounds = IsRectEmpty(&baseCrop) ? original.bounds() : baseCrop;
@@ -1260,6 +1868,22 @@ struct Editor {
 
     bool selectingWithRight = false;
 };
+
+BOOL CALLBACK CollectWindow(HWND window, LPARAM data) {
+    auto& state = *reinterpret_cast<Editor*>(data);
+    if (!IsWindowVisible(window) || IsIconic(window) || window == GetShellWindow()) return TRUE;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
+        return TRUE;
+    RECT region{}, visible{};
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &region, sizeof(region))))
+        GetWindowRect(window, &region);
+    if (!IntersectRect(&visible, &region, &state.screen) || Width(visible) <= 4 || Height(visible) <= 4)
+        return TRUE;
+    OffsetRect(&visible, -state.screen.left, -state.screen.top);
+    state.windows.push_back(visible);
+    return TRUE;
+}
 
 std::shared_ptr<Editor> editor;
 
@@ -1301,6 +1925,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             state->drawing = state->selecting = false;
             state->updateMeasurement();
             state->area = {};
+            state->loupeBox = {};
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1339,6 +1964,20 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             state->click(wparam == 'Z' ? Tool::Undo : Tool::Redo);
             return 0;
         }
+        if (GetKeyState(VK_CONTROL) & 0x8000) {
+            switch (wparam) {
+            case 'C': state->deliver(EditorResult::Copy); return 0;
+            case 'S': state->deliver((GetKeyState(VK_SHIFT) & 0x8000) ? EditorResult::SaveAs : EditorResult::Save); return 0;
+            case 'V': state->paste(); return 0;
+            case 'D': state->duplicate(); return 0;
+            default: break;
+            }
+        }
+        if (wparam >= VK_LEFT && wparam <= VK_DOWN && state->tool == Tool::Select) {
+            state->handleArrow(wparam);
+            return 0;
+        }
+        if (wparam == VK_APPS || wparam == VK_F10) { state->more(); return 0; }
         if (wparam == VK_F2 && state->canEditText()) { state->editSelectedText(); return 0; }
         if (wparam == VK_DELETE && state->tool == Tool::Select) { state->removeSelected(); return 0; }
         if (wparam == 'S') { state->click(Tool::Select); return 0; }
@@ -1363,7 +2002,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
 }  // namespace
 
 void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, int importMegapixels,
-                EditorCallback callback) {
+                const AdvancedOptions& options, EditorCallback callback, const std::wstring& project) {
     if (editor) {
         SetForegroundWindow(editor->hwnd);
         return;
@@ -1371,16 +2010,26 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     auto state = std::make_shared<Editor>();
     state->previousForeground = GetForegroundWindow();
     state->screen = DesktopBounds();
-    state->original = Image::Capture(state->screen);
+    state->options = options;
+    state->appearance = appearance;
+    state->project = !project.empty();
+    if (state->project) {
+        if (!ReadProject(project, state->original, state->baseCrop, state->layers, options.memoryMiB)) {
+            MessageBoxW(nullptr, Tr(L"Could not open the project within the editor memory limit."), L"Kadr", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        state->rendered = state->original.crop(state->original.bounds());
+        if (!state->rendered) { callback(EditorResult::Failed, {}, {}); return; }
+    } else state->original = Image::Capture(state->screen, options.cursor && mode != Mode::Scroll);
     if (!state->original) { callback(EditorResult::Failed, {}, {}); return; }
     state->mode = mode;
     state->palette = UsePalette(appearance);
-    state->color = appearance.pen;
-    state->size = appearance.penSize;
+    state->color = state->defaultColor = appearance.pen;
+    state->size = state->defaultSize = appearance.penSize;
     state->importMegapixels = importMegapixels;
     if (mode == Mode::Inline || mode == Mode::After) state->textFont = appearance.textFont;
     state->choosing = mode != Mode::Inline;
-    state->tool = rightButton ? Tool::Pen : Tool::Region;
+    state->tool = rightButton || state->project ? Tool::Pen : Tool::Region;
     state->rightButton = rightButton;
     state->instance = instance;
     state->callback = callback;
@@ -1393,6 +2042,15 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     else
         state->monitor = state->screen;
     OffsetRect(&state->monitor, -state->screen.left, -state->screen.top);
+    if (state->project) {
+        RECT bounds = state->original.bounds();
+        IntersectRect(&state->monitor, &state->monitor, &bounds);
+        if (IsRectEmpty(&state->monitor)) state->monitor = bounds;
+        state->rebuild();
+    }
+    if (mode == Mode::WindowPick) {
+        EnumWindows(CollectWindow, reinterpret_cast<LPARAM>(state.get()));
+    }
 
     WNDCLASSEXW type{};
     type.cbSize = sizeof(type);
@@ -1402,9 +2060,11 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     type.hCursor = LoadCursorW(nullptr, IDC_CROSS);
     type.lpszClassName = EditorClass;
     RegisterClassExW(&type);
-    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, EditorClass, L"Кадр — захват",
+    HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, EditorClass, Tr(L"Kadr — capture"),
                                 WS_POPUP, state->screen.left, state->screen.top,
-                                state->original.width, state->original.height, nullptr, nullptr, instance, state.get());
+                                std::min(state->original.width, Width(state->screen)),
+                                std::min(state->original.height, Height(state->screen)),
+                                nullptr, nullptr, instance, state.get());
     if (!hwnd) { callback(EditorResult::Failed, {}, {}); return; }
     editor = state;
     const RECT desktop = DesktopBounds();
@@ -1442,4 +2102,12 @@ void CloseEditor() {
     }
 }
 
+void FocusEditor() { if (editor && editor->hwnd) SetForegroundWindow(editor->hwnd); }
+
 bool IsEditorOpen() { return editor != nullptr; }
+
+const wchar_t* ToolbarLabel(int index) {
+    return index >= 0 && index < ConfigurableTools() ? Tr(Tools[index].text) : L"";
+}
+
+int ConfigurableTools() { return int(std::size(Tools)) - 3; }

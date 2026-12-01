@@ -1,3 +1,9 @@
+#include "i18n.h"
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <cwchar>
+#include <iterator>
+#include <windowsx.h>
 #include "appearance.h"
 
 #include <commdlg.h>
@@ -161,7 +167,7 @@ bool PickFontFile(HWND owner, FontChoice& choice) {
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = owner;
-    dialog.lpstrFilter = L"Шрифты TrueType и OpenType (*.ttf;*.otf)\0*.ttf;*.otf\0";
+    dialog.lpstrFilter = Tr(L"TrueType and OpenType fonts (*.ttf;*.otf)\0*.ttf;*.otf\0");
     dialog.lpstrFile = path;
     dialog.nMaxFile = static_cast<DWORD>(std::size(path));
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -178,8 +184,8 @@ bool PickFontFile(HWND owner, FontChoice& choice) {
             return true;
         }
     }
-    MessageBoxW(owner, L"Не удалось загрузить шрифт. Выбери файл TrueType (.ttf) или OpenType (.otf).",
-                L"Кадр", MB_OK | MB_ICONWARNING);
+    MessageBoxW(owner, Tr(L"Could not load the font. Choose a TrueType (.ttf) or OpenType (.otf) file."),
+                L"Kadr", MB_OK | MB_ICONWARNING);
     return false;
 }
 
@@ -194,4 +200,108 @@ bool PrivateFont::load(const std::wstring& file) {
     if (AddFontResourceExW(file_.c_str(), FR_PRIVATE, nullptr)) return true;
     file_.clear();
     return false;
+}
+
+DialogTheme::~DialogTheme() { if (brush_) DeleteObject(brush_); }
+
+void DialogTheme::apply(HWND window, const Appearance& appearance) {
+    if (brush_) DeleteObject(brush_);
+    brush_ = nullptr;
+    palette_ = UsePalette(appearance);
+    const bool dark = GetRValue(palette_.panel) + GetGValue(palette_.panel) + GetBValue(palette_.panel) < 330;
+    BOOL darkCaption = dark;
+    if (FAILED(DwmSetWindowAttribute(window, 20, &darkCaption, sizeof(darkCaption))))
+        DwmSetWindowAttribute(window, 19, &darkCaption, sizeof(darkCaption));
+    HIGHCONTRASTW contrast{sizeof(contrast), 0, nullptr};
+    if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+        (contrast.dwFlags & HCF_HIGHCONTRASTON)) return;
+    brush_ = CreateSolidBrush(palette_.panel);
+    for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        wchar_t type[16]{};
+        GetClassNameW(child, type, std::size(type));
+        if (!std::wcscmp(type, L"Button"))
+            SetWindowSubclass(child, ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    }
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+INT_PTR DialogTheme::handle(HWND window, UINT message, WPARAM dc, LPARAM control) const {
+    if (!brush_) return FALSE;
+    HDC target = reinterpret_cast<HDC>(dc);
+    if (message == WM_ERASEBKGND) {
+        RECT area{};
+        GetClientRect(window, &area);
+        FillRect(target, &area, brush_);
+        return TRUE;
+    }
+    if (message != WM_CTLCOLORDLG && message != WM_CTLCOLORSTATIC && message != WM_CTLCOLOREDIT &&
+        message != WM_CTLCOLORLISTBOX && message != WM_CTLCOLORBTN) return FALSE;
+    SetTextColor(target, control && !IsWindowEnabled(reinterpret_cast<HWND>(control)) ? palette_.muted : palette_.text);
+    SetBkColor(target, palette_.panel);
+    return reinterpret_cast<INT_PTR>(brush_);
+}
+
+LRESULT CALLBACK DialogTheme::ButtonProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                        UINT_PTR id, DWORD_PTR data) {
+    const auto& theme = *reinterpret_cast<const DialogTheme*>(data);
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, ButtonProc, id);
+    if (message != WM_PAINT || !theme.brush_) {
+        const auto result = DefSubclassProc(window, message, wparam, lparam);
+        switch (message) {
+        case BM_SETCHECK: case BM_SETSTATE: case WM_SETFOCUS: case WM_KILLFOCUS: case WM_ENABLE:
+        case WM_SETTEXT: case WM_LBUTTONUP: case WM_LBUTTONDOWN:
+            InvalidateRect(window, nullptr, FALSE);
+            break;
+        default: break;
+        }
+        return result;
+    }
+    PAINTSTRUCT paint{};
+    HDC dc = BeginPaint(window, &paint);
+    RECT area{};
+    GetClientRect(window, &area);
+    const auto& colors = theme.palette_;
+    const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+    const bool pushlike = style & BS_PUSHLIKE;
+    const auto type = style & BS_TYPEMASK;
+    const bool checkbox = type == BS_AUTOCHECKBOX || type == BS_CHECKBOX;
+    const bool check = SendMessageW(window, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool pushed = SendMessageW(window, BM_GETSTATE, 0, 0) & BST_PUSHED;
+    const bool primary = type == BS_DEFPUSHBUTTON;
+    const bool focus = GetFocus() == window;
+    const auto fill = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, primary ? colors.accent : pushed || (pushlike && check) ? colors.selected :
+        checkbox ? colors.panel : colors.hover);
+    FillRect(dc, &area, fill);
+    if (!checkbox) {
+        SetDCBrushColor(dc, focus || (pushlike && check) ? colors.accent : colors.border);
+        FrameRect(dc, &area, fill);
+    } else {
+        const LONG edge = std::max<LONG>(12, std::min<LONG>(16, area.bottom - 4));
+        RECT box{1, (area.bottom - edge) / 2, edge + 1, (area.bottom + edge) / 2};
+        SetDCBrushColor(dc, check ? colors.accent : colors.hover);
+        FillRect(dc, &box, fill);
+        SetDCBrushColor(dc, focus ? colors.accent : colors.border);
+        FrameRect(dc, &box, fill);
+        if (check) {
+            HPEN pen = CreatePen(PS_SOLID, 2, colors.onAccent);
+            HGDIOBJ previous = SelectObject(dc, pen);
+            MoveToEx(dc, box.left + 3, box.top + edge / 2, nullptr);
+            LineTo(dc, box.left + edge / 2 - 1, box.bottom - 4);
+            LineTo(dc, box.right - 3, box.top + 4);
+            SelectObject(dc, previous);
+            DeleteObject(pen);
+        }
+        area.left += edge + 6;
+    }
+    wchar_t text[260]{};
+    GetWindowTextW(window, text, std::size(text));
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0));
+    const auto oldFont = font ? SelectObject(dc, font) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, !IsWindowEnabled(window) ? colors.disabled : primary ? colors.onAccent : colors.text);
+    DrawTextW(dc, text, -1, &area, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | (checkbox ? DT_LEFT : DT_CENTER));
+    if (oldFont) SelectObject(dc, oldFont);
+    EndPaint(window, &paint);
+    return 0;
 }

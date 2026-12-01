@@ -44,3 +44,17 @@ public:
 private:
     std::wstring file_;
 };
+
+class DialogTheme {
+public:
+    ~DialogTheme();
+    void apply(HWND window, const Appearance& appearance);
+    INT_PTR handle(HWND window, UINT message, WPARAM dc, LPARAM control) const;
+    HBRUSH brush() const { return brush_; }
+    bool active() const { return brush_ != nullptr; }
+private:
+    Palette palette_{};
+    HBRUSH brush_ = nullptr;
+    static LRESULT CALLBACK ButtonProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                        UINT_PTR id, DWORD_PTR theme);
+};

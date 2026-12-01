@@ -1,4 +1,6 @@
-#include "image.h"
+#include "options.h"
+#include <commdlg.h>
+#include <memory>
 
 #include <shlobj.h>
 #include <wincodec.h>
@@ -218,9 +220,21 @@ Image Image::Allocate(int width, int height) {
     return image;
 }
 
-Image Image::Capture(RECT screen) {
+Image Image::Capture(RECT screen, bool cursor) {
     Image image = Allocate(Width(screen), Height(screen));
     if (!image || !image.captureInto(screen)) return {};
+    if (cursor) {
+        CURSORINFO info{};
+        info.cbSize = sizeof(info);
+        ICONINFO icon{};
+        if (GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && GetIconInfo(info.hCursor, &icon)) {
+            DrawIconEx(image.dc, info.ptScreenPos.x - screen.left - int(icon.xHotspot),
+                       info.ptScreenPos.y - screen.top - int(icon.yHotspot), info.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+            if (icon.hbmMask) DeleteObject(icon.hbmMask);
+            if (icon.hbmColor) DeleteObject(icon.hbmColor);
+            GdiFlush();
+        }
+    }
     return image;
 }
 
@@ -311,7 +325,7 @@ ImportedImage LoadPicture(const wchar_t* filename, int megapixels) {
     return result;
 }
 
-bool SaveImage(const Image& image, const std::wstring& folder, const std::wstring& name, ExportOptions options) {
+bool SaveImage(const Image& image, const std::wstring& folder, const std::wstring& name, ExportOptions options, std::wstring* savedPath) {
     const auto index = static_cast<unsigned>(options.format);
     if (!image || index >= std::size(ImageFormats) || !EnsureFolder(folder)) return false;
     const auto extension = ImageFormats[index].extension;
@@ -326,11 +340,165 @@ bool SaveImage(const Image& image, const std::wstring& folder, const std::wstrin
         for (int index = 0; index < 100; ++index) {
             const std::wstring suffix = index ? L"-" + std::to_wstring(index) : L"";
             const std::wstring path = JoinPath(folder, name + suffix + extension);
-            if (MoveFileExW(temp, path.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+            if (MoveFileExW(temp, path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                if (savedPath) *savedPath = path;
+                return true;
+            }
             const DWORD error = GetLastError();
             if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
         }
     }
     DeleteFileW(temp);
     return false;
+}
+
+std::wstring PickPath(HWND owner, bool save, const wchar_t* filter, const wchar_t* extension, DWORD* filterIndex) {
+    wchar_t filename[MAX_PATH]{};
+    OPENFILENAMEW picker{};
+    picker.lStructSize = sizeof(picker);
+    picker.hwndOwner = owner;
+    picker.lpstrFilter = filter;
+    picker.lpstrDefExt = extension;
+    picker.nFilterIndex = filterIndex ? *filterIndex : 1;
+    picker.lpstrFile = filename;
+    picker.nMaxFile = std::size(filename);
+    picker.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
+        (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+    if (!(save ? GetSaveFileNameW(&picker) : GetOpenFileNameW(&picker))) return {};
+    if (filterIndex) *filterIndex = picker.nFilterIndex;
+    return filename;
+}
+
+Image ResizeImage(const Image& image, int width, int height) {
+    auto resized = Image::Allocate(width, height);
+    if (!image || !resized) return {};
+    SetStretchBltMode(resized.dc, HALFTONE);
+    SetBrushOrgEx(resized.dc, 0, 0, nullptr);
+    if (!StretchBlt(resized.dc, 0, 0, width, height, image.dc, 0, 0, image.width, image.height, SRCCOPY))
+        return {};
+    GdiFlush();
+    return resized;
+}
+
+Image ClipboardImage(HWND owner, int megapixels) {
+    if (!OpenClipboard(owner)) return {};
+    Image result;
+    const auto bitmap = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+    BITMAP details{};
+    if (bitmap && GetObjectW(bitmap, sizeof(details), &details) && details.bmWidth > 0 && details.bmHeight > 0) {
+        const auto budget = megapixels ? std::uint64_t(megapixels) * 1000000 : MaxImagePixels;
+        const auto size = FitPixels(details.bmWidth, details.bmHeight, budget);
+        result = Image::Allocate(size.width, size.height);
+        HDC source = CreateCompatibleDC(nullptr);
+        HGDIOBJ previous = source ? SelectObject(source, bitmap) : nullptr;
+        if (result && previous && previous != HGDI_ERROR) {
+            SetStretchBltMode(result.dc, HALFTONE);
+            SetBrushOrgEx(result.dc, 0, 0, nullptr);
+            if (!StretchBlt(result.dc, 0, 0, size.width, size.height, source, 0, 0,
+                            details.bmWidth, details.bmHeight, SRCCOPY)) result = {};
+            SelectObject(source, previous);
+        } else result = {};
+        if (source) DeleteDC(source);
+    }
+    GdiFlush();
+    CloseClipboard();
+    return result;
+}
+
+bool CopyText(HWND owner, const std::wstring& text) {
+    if (!OpenClipboard(owner)) return false;
+    const auto bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool success = false;
+    if (data) {
+        if (void* memory = GlobalLock(data)) {
+            std::memcpy(memory, text.c_str(), bytes);
+            GlobalUnlock(data);
+            success = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
+        }
+        if (!success) GlobalFree(data);
+    }
+    CloseClipboard();
+    return success;
+}
+
+bool SaveImageAs(const Image& image, const std::wstring& path, ExportOptions options) {
+    if (!image || static_cast<unsigned>(options.format) >= std::size(ImageFormats)) return false;
+    const auto separator = path.find_last_of(L"\\/");
+    if (separator == std::wstring::npos) return false;
+    const auto folder = path.substr(0, separator + 1);
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempFileNameW(folder.c_str(), L"Kdr", 0, temp)) return false;
+    GdiFlush();
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT saved = (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE)
+        ? EncodeImage(image, temp, options) : initialized;
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    const bool replaced = SUCCEEDED(saved) &&
+        MoveFileExW(temp, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!replaced) DeleteFileW(temp);
+    return replaced;
+}
+
+namespace {
+LRESULT CALLBACK PinProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    auto* image = reinterpret_cast<Image*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    switch (message) {
+    case WM_NCCREATE:
+        SetWindowLongPtrW(window, GWLP_USERDATA,
+            reinterpret_cast<LPARAM>(static_cast<CREATESTRUCTW*>(reinterpret_cast<void*>(lparam))->lpCreateParams));
+        return TRUE;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        if (image) {
+            const RECT dirty = paint.rcPaint;
+            BitBlt(dc, dirty.left, dirty.top, Width(dirty), Height(dirty), image->dc, dirty.left, dirty.top, SRCCOPY);
+        }
+        EndPaint(window, &paint);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: ReleaseCapture(); SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, 0); return 0;
+    case WM_RBUTTONUP: DestroyWindow(window); return 0;
+    case WM_KEYDOWN:
+        if (wparam == VK_ESCAPE) { DestroyWindow(window); return 0; }
+        break;
+    case WM_NCDESTROY:
+        // Ownership transfers only after CreateWindowExW succeeds.
+        if (image && GetPropW(window, L"Kadr.PinOwned")) delete image;
+        RemovePropW(window, L"Kadr.PinOwned");
+        break;
+    }
+    return DefWindowProcW(window, message, wparam, lparam);
+}
+}
+
+void PinImage(HINSTANCE instance, Image image) {
+    if (!image) return;
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
+    if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+    const auto& work = monitor.rcWork;
+    const double factor = std::min({1.0, double(Width(work) - 20) / image.width,
+                                   double(Height(work) - 40) / image.height});
+    if (factor < 1) image = ResizeImage(image, std::max(1, int(image.width * factor)),
+                                       std::max(1, int(image.height * factor)));
+    if (!image) return;
+    WNDCLASSW type{};
+    type.hInstance = instance;
+    type.lpfnWndProc = PinProc;
+    type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    type.lpszClassName = L"Kadr.Pin";
+    RegisterClassW(&type);
+    auto item = std::make_unique<Image>(std::move(image));
+    RECT client = item->bounds();
+    AdjustWindowRectEx(&client, WS_POPUP | WS_BORDER, FALSE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, type.lpszClassName, L"Kadr",
+        WS_POPUP | WS_BORDER, work.left + 10, work.top + 10, Width(client), Height(client),
+        nullptr, nullptr, instance, item.get());
+    if (!window) return;
+    if (!SetPropW(window, L"Kadr.PinOwned", reinterpret_cast<HANDLE>(1))) { DestroyWindow(window); return; }
+    item.release();
+    ShowWindow(window, SW_SHOWNORMAL);
 }

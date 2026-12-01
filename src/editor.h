@@ -1,14 +1,17 @@
 #pragma once
 
-#include "image.h"
+#include "options.h"
 #include "appearance.h"
 #include <memory>
 
-enum class Mode { Inline, Quick, After, Scroll };
-enum class EditorResult { Cancelled, Captured, Scroll, Failed };
+enum class Mode { Inline, Quick, After, Scroll, WindowPick };
+enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr };
 using EditorCallback = void (*)(EditorResult, Image, RECT);
 
 void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, int importMegapixels,
-                EditorCallback callback);
+                const AdvancedOptions& options, EditorCallback callback, const std::wstring& project = {});
+void FocusEditor();
 void CloseEditor();
 bool IsEditorOpen();
+const wchar_t* ToolbarLabel(int index);
+int ConfigurableTools();

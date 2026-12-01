@@ -1,0 +1,92 @@
+# Kadr 4.0 user guide
+
+## Install and set up
+
+Download the ZIP, extract it to a folder you can keep, and run `Kadr-x64.exe` on 64-bit Windows 10 or `Kadr-x86.exe` on 32-bit Windows 10. The welcome dialog offers English, Ukrainian and Russian. Choose Dark, Light or System, then select **Use these settings** or **Customize**. The defaults are English and Dark. To change them later, open **Settings** from the tray icon next to the clock. Double-clicking the icon also opens settings.
+
+The default destination is **Pictures → Kadr**. **Settings → Capture** controls whether to save to disk, copy to the clipboard, show save notifications, start with Windows, and capture with a right-drag. Copy and save are independent. If right-drag is disabled, use **Region** and drag with the left button.
+
+## Capture modes
+
+| Default shortcut | What it captures |
+| --- | --- |
+| **Print Screen** | Open the editor over the desktop. Draw with the left button, then right-drag and release to capture. Press **Enter** or choose **Done** to export the current canvas or crop. |
+| **Ctrl + Print Screen** | Left-drag a region and release to capture it immediately. |
+| **Shift + Print Screen** | Left-drag a region, edit it, then press **Enter** or choose **Done**. |
+| **Alt + Print Screen** | Capture the visible bounds of the active window. |
+| **Ctrl + Shift + Print Screen** | Capture the virtual desktop across all displays. |
+| **Ctrl + Alt + Print Screen** | Start or finish a scrolling capture. |
+
+The tray menu also offers **Window under pointer** to outline a window before you click, **Monitor under pointer** to capture a single display, and **Repeat last region** to capture new pixels from the previous coordinates in the current session. The window modes capture what is visible in the window bounds. Move other windows out of the way before capturing.
+
+Press **Esc** to cancel and **Tab** to hide or reveal the editor toolbar. The selection frame shows its pixel dimensions. In **Settings → Advanced**, enable the selection magnifier, include the cursor in still captures, or set a delay of 2, 5 or 10 seconds. Cancel a pending capture from the tray menu. For delayed active-window capture, Kadr uses the window that was active when you pressed the shortcut.
+
+### Hotkeys and profiles
+
+Enter multiple shortcuts separated by commas, for example `Ctrl+F9, Ctrl+Shift+F9`. Leave a field blank to disable its shortcut. The capture mode remains in the tray menu. The six default modes are configured under **Capture**. The three additional modes are under **Advanced**.
+
+The main settings are profile 1. In **Advanced → Capture profiles**, choose profile 2 or 3 and set its clipboard, save, folder, format and JPEG options. Blank profile folders inherit the main folder. Add `@2` or `@3` after a shortcut, for example `Ctrl+F9@2`, to use that profile for the capture. Profile 2 starts as copy only. Profile 3 starts as save-only JPEG at quality 95. If Windows reserves **Print Screen**, free it in the Windows keyboard settings or assign another shortcut in Kadr.
+
+### Scrolling capture
+
+1. Select at least 64 × 64 pixels. Exclude scrollbars, toolbars and sticky headers if possible. Under **Advanced**, enter top or bottom trims in pixels, or enable fixed-edge detection to retry failed alignment with likely sticky content removed.
+2. Wait briefly for the first frame. Scroll downward in small steps and let Kadr match each frame before continuing. The tray tooltip and menu show the accepted frame count and stitched height.
+3. Press **F8** to finish or **Esc** to cancel. **F7** removes the last stitched frame and pauses capture. Scroll back to the previous position, then press **F6** to resume. These commands are also available in the tray.
+
+Keep the content still between scroll steps. Kadr exports the assembled part if it hits the scrolling memory cap. After a display resolution or layout change, start a fresh capture using the new desktop bounds.
+
+## Annotate images
+
+| Tool | How to use it |
+| --- | --- |
+| Pen, line, arrow, rectangle, ellipse | Draw with the left mouse button. Pick a color and use **− / +** to change stroke thickness. |
+| Text and callout | Click or drag, then enter text and choose size, color, alignment and weight. Plain text supports an optional background and outline. **Clear effects** resets both. |
+| Step number | Click each place you want to number. Reorder layers and choose **More actions → Renumber steps in layer order** to update the sequence. |
+| Highlight, blur, pixelate, smart eraser | Drag over a region. Thickness adjusts effect strength. The smart eraser fills the region using nearby edge colors. |
+| Magnify | Drag a rectangle to magnify pixels within it in the image. |
+| Opaque redaction | Draw a solid black region over sensitive information. Share the flattened PNG when you need the covered pixels removed from the exported image. Editable projects include the original pixels. |
+| Crop | Draw the new output bounds. The crop stays editable until the image is exported. |
+| Insert image | Choose a local image, then click to place it at a fitting size or drag to specify dimensions. Hold **Shift** while dragging to keep proportions. |
+| Paste image | Press **Ctrl + V** to insert a clipboard bitmap as a layer centered in the output area. |
+
+Select **More actions** (**F10**) → **Annotation style** to use **Default**, **Instructions**, or **High contrast** for new annotations.
+
+### Select, edit and organize layers
+
+Press **S** or pick **Select**, then click an element. Drag it to move. Drag a corner to resize and hold **Shift** to preserve the proportions. The arrow keys move the selection one pixel. Hold **Shift** with an arrow key to move ten pixels. If snapping is enabled, moving objects align to the canvas and nearby layers. Hold **Alt** while dragging to suspend snapping.
+
+Use **Shift-click** or **Ctrl-click** to add or remove layers from a selection and drag or nudge them together. **Ctrl + D** duplicates the selection. **Delete** removes it. **Ctrl + Z** undoes a change and **Ctrl + Y** redoes it. Double-click an unlocked text element or select it and press **F2** to edit it. Changing a selected shape’s color or thickness uses the toolbar controls.
+
+**More actions → Layers** lists the elements. Each layer has commands to select, show or hide, and lock or unlock it. Locked layers are excluded from direct selection on the canvas. Select one layer and use **Move layer up / down** to change which elements draw on top. For an inserted picture, **Image transform** offers horizontal or vertical flip, both 90° directions, and a typed angle.
+
+### Save and reopen editable work
+
+Choose **More actions → Save editable project** to write a `.kadr` file with the original canvas, crop and layers. Choose **Open editable project** in the tray to resume editing. Use **Save image** to export a flattened picture. Projects with a canvas larger than the currently visible desktop can extend outside the editor viewport. The full canvas is retained for export.
+
+## Export and reuse
+
+- **Done / Enter** applies the current profile’s clipboard and file settings. For explicit output without leaving the editor, use **Ctrl + C** to copy, **Ctrl + S** to save to the configured folder, and **Ctrl + Shift + S** to choose a file name, folder and format.
+- **Settings → Image** offers lossless **PNG**, **BMP** and **TIFF**, plus **JPEG** quality 1–100. PNG preserves the original pixels at 100% scale. JPEG quality 100 uses the highest JPEG setting and still compresses with loss.
+- **Advanced → Export scale** accepts 1–100%, including 50% or 75%. Set an explicit width to override the percentage. Aspect ratio is preserved. The same resulting dimensions are used for automatic file export and image copying.
+- **Advanced → Filename template** accepts `{date}`, `{time}`, `{window}` for the current window title, and `{counter}` for the current session’s export number. For example, `Guide_{date}_{counter}`. Existing files are kept with numbered suffixes.
+- **Recent captures** lists recent files from the output folders and files saved during the current session. Open one, copy it, or reveal it in Explorer. Choose **Open screenshots folder** to browse the main folder directly.
+- **More actions → Pin above other windows** displays the current image above the desktop. Drag it by the image and close it with **Esc** or right-click.
+- **Compare images** in the tray lets you choose two local images. Kadr compares RGB pixels at matching coordinates, reports the changed count, and highlights changes in pink. You can save a lossless difference image and view it in a pinned window.
+
+### Recognize text locally
+
+Choose **More actions → Recognize text (OCR)** to read the current canvas or crop. For a smaller text area, crop it first. Windows OCR copies the recognized text to the clipboard. Kadr uses the OCR pack matching Windows language preferences when available, so the interface language and OCR language can differ.
+
+In Windows 10, use **Settings → Time & Language → Language → Add a preferred language**. Install the language components that include OCR and move the desired language higher in the Windows list. Recognize crisp, legible text for better results. OCR runs when requested and uses Windows PowerShell and a temporary local image that is removed after processing.
+
+[Microsoft’s Windows OCR language instructions](https://learn.microsoft.com/en-us/windows/powertoys/text-extractor#supported-languages)
+
+## Appearance, memory and portable settings
+
+**Settings → Appearance** controls theme, panel and accent colors, the default pen and thickness, and independent fonts for the toolbar and annotations. Choose an installed font or a local **TTF / OTF** file you can use on Windows. Keep the file at the chosen path. The default is the Windows Segoe UI font. **Advanced** controls toolbar button size and position. **Toolbar buttons** shows, hides and reorders the tools. More actions, Done and Close stay available.
+
+**Settings → Image → Import size** sets a proportional limit of 2, 4, 8, 16 or 32 MP, or **Original if it fits**. A 32-bit pixel buffer needs about 4 bytes per pixel. At 8 MP that is about 32 MB. Kadr caps a single decoded buffer at 192 MiB. **Advanced → Layer / undo memory** limits inserted images and retained undo history to 16–192 MiB, with 96 MiB by default. Raise that limit for large layers if memory allows. When the undo budget is reached, older changes are discarded. For routine captures on a 2 GB PC, the default PNG and import limit are good starting points.
+
+Settings live at `%LOCALAPPDATA%\Kadr\settings.ini`. The tray’s **Maintenance** menu exports and imports them as a local INI file. That file records paths, so update folder or custom font paths after moving it to another computer. Choose **Save local diagnostic report** to save the version, architecture, display sizes, capture mode, output format and save status as a text file. Review or share it manually if needed.
+
+If settings or an image format fail, verify the save folder is writable and check free disk space. If a display change interrupts capture, press the shortcut again. If OCR cannot start, check the Windows OCR language features and whether local policy allows Windows PowerShell.
