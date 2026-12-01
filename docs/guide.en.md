@@ -1,4 +1,4 @@
-# Vyriz 4.4.0 user guide
+# Vyriz 4.5.0 user guide
 
 ## Install and set up
 
@@ -9,6 +9,14 @@ The default destination is **Pictures → Vyriz**. **Settings → Capture** cont
 The main tray menu follows the app’s Dark, Light or System appearance. Open **Capture modes** for the other ways to take a screenshot. **Recent captures** lists files and includes the shortcuts to the output folder and the latest video. **Tools** contains image and project opening, comparisons, sensitive-data review, capture status, recording settings and maintenance.
 
 If you are updating from Kadr, exit it before launching Vyriz. Your preferences, shortcuts and save location carry over. Vyriz opens existing **.kadr** projects and uses **.vyriz** for new projects.
+
+## Update Vyriz
+
+Use **Tools → Check for updates** from the tray or **Settings → Updates → Check now**. If a newer version is available, read its release notes and select **Download and restart**. The progress bar covers the files Vyriz needs. Vyriz waits for active edits, captures, recordings and saves to finish before restarting.
+
+**Settings → Updates** controls the startup check, automatic download and installation, and the **What’s new** window after restart. Startup checking and post-update notes are on by default. Automatic installation is off. The portable folder needs to be writable. Updates use the version manifest on GitHub and preserve your settings, projects and captures.
+
+Install 4.5 once from the ZIP if you are using 4.4 or earlier. Updates after that can be installed from the app.
 
 ## Capture modes
 

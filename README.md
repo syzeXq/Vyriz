@@ -2,7 +2,7 @@
 
 Vyriz is a portable screenshot tool and annotation editor for Windows 10. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG.
 
-[Download Vyriz 4.4.0](https://github.com/syzeXq/Kadr/releases/tag/v4.4.0)
+[Download Vyriz 4.5.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.5.0)
 
 ## User guides
 
@@ -12,7 +12,7 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10. Press 
 
 ## Getting started
 
-1. Extract `Vyriz-4.4.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or `Vyriz-x86.exe` on 32-bit Windows 10.
+1. Extract `Vyriz-4.5.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
 
@@ -28,6 +28,12 @@ Vyriz uses native Win32 and GDI. It runs without installation, administrator pri
 
 In **4.3**, reopen the last capture from the tray, copy a recent capture's filename, path or file, and optionally sort screenshots into year/month folders. The editor now shows the capture profile and has a color eyedropper, HEX input, recent colors, a pixel grid and an original preview. Delayed captures show an on-screen countdown.
 
+## Updates
+
+Choose **Tools → Check for updates** in the tray. The update dialog shows the release notes and the download progress. Use **Settings → Updates** to control startup checks, automatic installation and post-update notes. Vyriz downloads only changed app files and keeps a rollback copy until the new version starts.
+
+If you are running 4.4 or earlier, extract the 4.5 ZIP once to get the built-in updater.
+
 ## Build from source
 
 Use a MinGW-w64 toolchain with a C++17 compiler and Windres. Run these commands from Linux or MSYS2.
@@ -41,4 +47,4 @@ For the recording executable and its corresponding source, see [FFmpeg build and
 
 The outputs are `build/Vyriz-x64.exe` and `build/Vyriz-x86.exe`. The application uses Windows Imaging Component for image codecs. Only the OCR command starts the Windows PowerShell WinRT projection.
 
-[All releases](https://github.com/syzeXq/Kadr/releases)
+[All releases](https://github.com/syzeXq/Vyriz/releases)

@@ -590,6 +590,22 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     Check(!IsWindow(settings), "light theme applied without restarting");
     CheckTrayPalette(tray, RGB(248, 251, 253));
     CheckLegacyProject(tray, folder);
+    Pump(200);
+    PostMessageW(tray, WM_APP + 3, 0, 0);
+    settings = Await(nullptr, L"Settings · Vyriz");
+    Check(settings != nullptr, "settings open for update preferences");
+    PostMessageW(settings, WM_COMMAND, IDC_UPDATES_BUTTON, 0);
+    auto updates = Await(nullptr, L"Update preferences", 5000);
+    Check(updates != nullptr, "update preferences dialog opens");
+    Pump(150);
+    Check(SendDlgItemMessageW(updates, IDC_UPDATE_AUTO, BM_GETCHECK, 0, 0) == BST_UNCHECKED,
+          "automatic installation defaults to off");
+    SendDlgItemMessageW(updates, IDC_UPDATE_NEWS, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(updates, WM_COMMAND, IDOK, 0);
+    Pump(150);
+    Check(GetPrivateProfileIntW(L"Kadr", L"UpdateNews", 1, config.c_str()) == 0,
+          "What’s new can be disabled");
+    SendMessageW(settings, WM_COMMAND, IDCANCEL, 0);
 
 }
 
@@ -795,7 +811,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(MoveFileW(config.c_str(), previousConfig.c_str()) != 0, "existing preferences backed up");
     }
     configFile = config;
-    auto contents = L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nInline=Ctrl+Alt+F11\r\n"
+    auto contents = L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nUpdateCheck=0\r\nInline=Ctrl+Alt+F11\r\n"
                           L"OpenImage=Ctrl+Alt+I\r\nExactRegion=Ctrl+Alt+F9\r\nSavedRegion1=Ctrl+Alt+F8\r\n"
                           L"Copy=1\r\nSave=1\r\nFolder=" + folder + L"\r\nVideoWidth=320\r\nVideoHeight=180\r\n"
                           L"VideoFPS=10\r\nVideoBitrate=600\r\nVideoEncoder=" + std::to_wstring(codec) + L"\r\n";

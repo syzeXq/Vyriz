@@ -7,6 +7,7 @@
 #include "resource.h"
 #include "stitch.h"
 #include "tray_menu.h"
+#include "updater.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -34,6 +35,8 @@ constexpr wchar_t LegacyProfile[] = L"Kadr";
 constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT SaveMessage = WM_APP + 2;
 constexpr UINT WelcomeMessage = WM_APP + 6;
+constexpr UINT UpdateMessage = WM_APP + 7;
+constexpr UINT UpdateStartupTimer = 6, UpdatePollTimer = 7;
 constexpr int TrayId = 1;
 constexpr UINT ScrollTimer = 1;
 constexpr UINT TrayClickTimer = 2;
@@ -84,7 +87,14 @@ struct SavedRegion {
     std::wstring name, layout;
 };
 
+struct UpdateOptions {
+    bool check = true, automatic = false, news = true;
+};
+
+enum class UpdateView { Idle, Checking, Offered, Downloading, Prepared, Current, Failed, News };
+
 struct Settings {
+    UpdateOptions updates;
     bool copy = true;
     bool save = true;
     bool right = true;
@@ -352,12 +362,20 @@ class App {
 public:
     bool initialize(HINSTANCE instance);
     int run();
+    void updateLaunched(std::wstring notes, bool restored);
     static App* active;
 
 private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
     HWND settingsWindow_ = nullptr;
+    HWND updateWindow_ = nullptr;
+    DialogTheme updateTheme_;
+    std::shared_ptr<UpdateTask> updateTask_;
+    UpdateRelease updateOffer_;
+    UpdateView updateView_ = UpdateView::Idle;
+    std::wstring updateError_, startupNews_;
+    bool updateManual_ = false, autoFlow_ = false, updateRestored_ = false, choosingUpdates_ = false;
     HFONT settingsHeading_ = nullptr;
     bool settingsHighContrast_ = false;
     int settingsPage_ = IDC_PAGE_CAPTURE;
@@ -418,6 +436,14 @@ private:
 
     static LRESULT CALLBACK WindowProc(HWND, UINT, WPARAM, LPARAM);
     static INT_PTR CALLBACK SettingsProc(HWND, UINT, WPARAM, LPARAM);
+    static INT_PTR CALLBACK UpdateProc(HWND, UINT, WPARAM, LPARAM);
+    void configureUpdates(HWND owner);
+    void checkUpdate(bool manual);
+    void downloadUpdate(bool automatic);
+    void updateTick();
+    void closeUpdate();
+    void renderUpdate(bool show = false);
+    bool updateBusy() const;
     static void EditorComplete(EditorResult, Image, RECT);
     LRESULT message(UINT message, WPARAM wparam, LPARAM lparam);
     void start(Action action, HWND foreground = nullptr, int profile = 0, bool delayed = false);
@@ -505,6 +531,9 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.right = setting(L"RightButton", L"1") == L"1";
     candidate.notify = setting(L"Notifications", L"0") == L"1";
     candidate.startup = setting(L"Startup", L"0") == L"1";
+    candidate.updates.check = setting(L"UpdateCheck", L"1") == L"1";
+    candidate.updates.automatic = candidate.updates.check && setting(L"UpdateAutomatic", L"0") == L"1";
+    candidate.updates.news = setting(L"UpdateNews", L"1") == L"1";
     candidate.folder = setting(L"Folder", DefaultFolder().c_str());
     const auto format = setting(L"ImageFormat", L"PNG");
     for (std::size_t i = 0; i < std::size(ImageFormats); ++i) {
@@ -616,6 +645,9 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"RightButton", settings.right ? L"1" : L"0");
     add(L"Notifications", settings.notify ? L"1" : L"0");
     add(L"Startup", settings.startup ? L"1" : L"0");
+    add(L"UpdateCheck", settings.updates.check ? L"1" : L"0");
+    add(L"UpdateAutomatic", settings.updates.automatic ? L"1" : L"0");
+    add(L"UpdateNews", settings.updates.news ? L"1" : L"0");
     add(L"Folder", settings.folder);
     add(L"ImageFormat", ImageFormats[static_cast<int>(settings.output.format)].name);
     add(L"JpegQuality", std::to_wstring(settings.output.jpegQuality));
@@ -835,6 +867,7 @@ bool App::initialize(HINSTANCE instance) {
     setBindings(desired, problem);
     if (!problem.empty()) report(problem.c_str(), true);
     if (welcomeNeeded_) PostMessageW(hwnd_,WelcomeMessage,0,0);
+    SetTimer(hwnd_, UpdateStartupTimer, 6000, nullptr);
     return true;
 }
 
@@ -842,6 +875,7 @@ int App::run() {
     MSG event{};
     while (GetMessageW(&event, nullptr, 0, 0) > 0) {
         if (settingsWindow_ && IsDialogMessageW(settingsWindow_, &event)) continue;
+        if (updateWindow_ && IsDialogMessageW(updateWindow_, &event)) continue;
         TranslateMessage(&event);
         DispatchMessageW(&event);
     }
@@ -1615,7 +1649,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffVyriz 4.4.0\r\n";
+    std::wstring data = L"\ufeffVyriz 4.5.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1867,7 +1901,7 @@ void App::menu() {
     constexpr int settingsItem = 30, exitItem = 32, finishItem = 33, cancelItem = 34;
     constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
     constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
-    constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47;
+    constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
     };
@@ -1932,6 +1966,7 @@ void App::menu() {
         add(maintenance, exportItem, L"Export settings…");
         add(maintenance, importItem, L"Import settings…");
         add(maintenance, diagnosticItem, L"Save local diagnostic report…");
+        add(tools, updateItem, L"Check for updates…");
         separator(root);
         add(root, settingsItem, L"Settings…");
     }
@@ -1954,6 +1989,7 @@ void App::menu() {
     } else if (choice == stopVideoItem) stopRecording();
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == statusItem) showOutputStatus();
+    else if (choice == updateItem) checkUpdate(true);
     else if (choice == retryItem) retrySave();
     else if (choice == ShowLastVideo || choice == ShowLastScreenshot) {
         const auto& path = choice == ShowLastVideo ? lastVideo_ : lastSaved_;
@@ -2470,6 +2506,256 @@ void PaintSettingsBackground(HWND window, HDC dc, int page, const Palette& palet
     SelectObject(dc, oldBrush);
 }
 
+struct UpdatePreferences {
+    UpdateOptions options;
+    Appearance appearance;
+    DialogTheme theme;
+};
+
+INT_PTR CALLBACK UpdatePreferencesProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& draft = *reinterpret_cast<UpdatePreferences*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        Labels(window, L"Update preferences", {
+            {IDC_UPDATE_CHECK, L"Check for updates when Vyriz starts"},
+            {IDC_UPDATE_AUTO, L"Download and install updates automatically"},
+            {IDC_UPDATE_NEWS, L"Show what changed after an update"},
+            {IDC_UPDATE_CHECK_NOW, L"Check now"}, {IDOK, L"Save"}, {IDCANCEL, L"Cancel"},
+        });
+        CheckDlgButton(window, IDC_UPDATE_CHECK, draft.options.check ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_UPDATE_AUTO, draft.options.automatic ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_UPDATE_NEWS, draft.options.news ? BST_CHECKED : BST_UNCHECKED);
+        EnableWindow(GetDlgItem(window, IDC_UPDATE_AUTO), draft.options.check);
+        draft.theme.apply(window, draft.appearance);
+        return TRUE;
+    }
+    auto* draft = reinterpret_cast<UpdatePreferences*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!draft) return FALSE;
+    if (message == WM_COMMAND) {
+        switch (LOWORD(wparam)) {
+        case IDC_UPDATE_CHECK: {
+            const bool checked = IsDlgButtonChecked(window, IDC_UPDATE_CHECK) == BST_CHECKED;
+            EnableWindow(GetDlgItem(window, IDC_UPDATE_AUTO), checked);
+            if (!checked) CheckDlgButton(window, IDC_UPDATE_AUTO, BST_UNCHECKED);
+            return TRUE;
+        }
+        case IDC_UPDATE_CHECK_NOW:
+        case IDOK:
+            draft->options.check = IsDlgButtonChecked(window, IDC_UPDATE_CHECK) == BST_CHECKED;
+            draft->options.automatic = draft->options.check && IsDlgButtonChecked(window, IDC_UPDATE_AUTO) == BST_CHECKED;
+            draft->options.news = IsDlgButtonChecked(window, IDC_UPDATE_NEWS) == BST_CHECKED;
+            EndDialog(window, LOWORD(wparam));
+            return TRUE;
+        case IDCANCEL:
+            EndDialog(window, IDCANCEL);
+            return TRUE;
+        }
+    }
+    return draft->theme.handle(window, message, wparam, lparam);
+}
+
+void App::configureUpdates(HWND owner) {
+    UpdatePreferences draft{settings_.updates, settings_.appearance, {}};
+    choosingUpdates_ = true;
+    const auto choice = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_UPDATE_OPTIONS), owner, UpdatePreferencesProc,
+                                         reinterpret_cast<LPARAM>(&draft));
+    choosingUpdates_ = false;
+    if (choice != IDOK && choice != IDC_UPDATE_CHECK_NOW) return;
+    auto next = settings_;
+    next.updates = draft.options;
+    if (!writeSettings(next)) {
+        MessageBoxW(owner, Tr(L"Could not write settings to LocalAppData."), Title, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    settings_.updates = draft.options;
+    if (autoFlow_ && !settings_.updates.automatic) closeUpdate();
+    if (choice == IDC_UPDATE_CHECK_NOW) checkUpdate(true);
+}
+
+void App::updateLaunched(std::wstring notes, bool restored) {
+    startupNews_ = std::move(notes);
+    updateRestored_ = restored;
+    PostMessageW(hwnd_, UpdateMessage, 0, 0);
+}
+
+bool App::updateBusy() const {
+    return !IsWindowEnabled(hwnd_) || welcomeNeeded_ || choosingUpdates_ || choosingRegion_ || choosingRecording_ || reviewingOcr_ ||
+        IsEditorOpen() || settingsWindow_ || trayPopup_ || scroll_ || recorder_.active() || delayed_ ||
+        saving_ || !pending_.empty() || failedSave_ || clipboard_;
+}
+
+void App::checkUpdate(bool manual) {
+    if (exiting_) return;
+    if (updateTask_ || updateView_ == UpdateView::Offered || updateView_ == UpdateView::Prepared) {
+        if (manual) {
+            updateManual_ = true;
+            renderUpdate(true);
+        }
+        return;
+    }
+    updateManual_ = manual;
+    autoFlow_ = false;
+    updateOffer_ = {};
+    updateView_ = UpdateView::Checking;
+    updateTask_ = CheckVyrizUpdate();
+    SetTimer(hwnd_, UpdatePollTimer, 200, nullptr);
+    if (manual) renderUpdate(true);
+}
+
+void App::downloadUpdate(bool automatic) {
+    if (updateView_ != UpdateView::Offered || updateTask_) return;
+    autoFlow_ = automatic;
+    updateView_ = UpdateView::Downloading;
+    updateTask_ = DownloadVyrizUpdate(updateOffer_);
+    SetTimer(hwnd_, UpdatePollTimer, 200, nullptr);
+    renderUpdate(true);
+}
+
+void App::updateTick() {
+    if (updateTask_) {
+        const auto state = updateTask_->state.load();
+        if (state == UpdateState::Working) {
+            if (updateWindow_ && updateView_ == UpdateView::Downloading)
+                SendDlgItemMessageW(updateWindow_, IDC_UPDATE_PROGRESS, PBM_SETPOS, updateTask_->progress, 0);
+            return;
+        }
+        auto finished = std::move(updateTask_);
+        if (finished->cancelled) {
+            if (state == UpdateState::Ready) CleanVyrizUpdate();
+            updateView_ = UpdateView::Idle;
+            KillTimer(hwnd_, UpdatePollTimer);
+            return;
+        }
+        switch (state) {
+        case UpdateState::Current:
+            updateView_ = updateManual_ ? UpdateView::Current : UpdateView::Idle;
+            break;
+        case UpdateState::Available:
+            updateOffer_ = std::move(finished->release);
+            updateView_ = UpdateView::Offered;
+            break;
+        case UpdateState::Ready:
+            updateView_ = UpdateView::Prepared;
+            break;
+        case UpdateState::Failed:
+            updateError_ = std::move(finished->error);
+            updateView_ = updateManual_ || updateWindow_ ? UpdateView::Failed : UpdateView::Idle;
+            break;
+        default: break;
+        }
+        renderUpdate();
+        if (updateView_ == UpdateView::Prepared || updateView_ == UpdateView::Offered)
+            SetTimer(hwnd_, UpdatePollTimer, 800, nullptr);
+    }
+
+    if (updateView_ == UpdateView::Offered) {
+        if (!updateBusy()) {
+            if (settings_.updates.automatic && !updateManual_) downloadUpdate(true);
+            else renderUpdate(true);
+        }
+        if (updateView_ == UpdateView::Offered && updateWindow_) KillTimer(hwnd_, UpdatePollTimer);
+        return;
+    }
+    if (updateView_ == UpdateView::Prepared) {
+        if (updateBusy()) return;
+        if (StartVyrizInstall()) {
+            shutdown();
+            return;
+        }
+        CleanVyrizUpdate();
+        updateError_ = L"Could not restart Vyriz to install the update.";
+        updateView_ = UpdateView::Failed;
+        renderUpdate(true);
+    }
+    KillTimer(hwnd_, UpdatePollTimer);
+}
+
+void App::closeUpdate() {
+    if (updateTask_) updateTask_->cancelled = true;
+    if (updateView_ == UpdateView::Prepared) CleanVyrizUpdate();
+    updateView_ = UpdateView::Idle;
+    updateManual_ = autoFlow_ = false;
+    if (updateWindow_) DestroyWindow(updateWindow_);
+    if (!updateTask_) KillTimer(hwnd_, UpdatePollTimer);
+}
+
+void App::renderUpdate(bool show) {
+    if (show && !updateWindow_) {
+        updateWindow_ = CreateDialogParamW(instance_, MAKEINTRESOURCEW(IDD_UPDATES), nullptr, UpdateProc,
+                                         reinterpret_cast<LPARAM>(this));
+        if (updateWindow_) ShowWindow(updateWindow_, updateManual_ || updateRestored_ ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
+    } else if (show && updateManual_ && updateWindow_) SetForegroundWindow(updateWindow_);
+    if (!updateWindow_) return;
+    const auto version = std::wstring(L"Vyriz ") + updateOffer_.version;
+    std::wstring status, notes;
+    const wchar_t* dismiss = L"Close";
+    switch (updateView_) {
+    case UpdateView::Checking:
+        status = Tr(L"Checking for updates…");
+        dismiss = L"Cancel";
+        break;
+    case UpdateView::Offered:
+        status = version + L" — " + Tr(L"Update available");
+        notes = updateOffer_.notes;
+        dismiss = L"Later";
+        break;
+    case UpdateView::Downloading:
+        status = Tr(L"Downloading and verifying update files…");
+        notes = updateOffer_.notes;
+        dismiss = L"Cancel";
+        break;
+    case UpdateView::Prepared:
+        status = Tr(L"Ready to restart after Vyriz finishes its current work.");
+        notes = updateOffer_.notes;
+        dismiss = L"Later";
+        break;
+    case UpdateView::Current:
+        status = Tr(L"Vyriz is up to date.");
+        break;
+    case UpdateView::Failed:
+        status = Tr(updateError_.c_str());
+        break;
+    case UpdateView::News:
+        status = Tr(L"What’s new in Vyriz") + std::wstring(L" ") + VyrizVersion;
+        notes = startupNews_;
+        break;
+    default: break;
+    }
+    SetDlgItemTextW(updateWindow_, IDC_UPDATE_STATUS, status.c_str());
+    SetDlgItemTextW(updateWindow_, IDC_UPDATE_NOTES, notes.c_str());
+    SetDlgItemTextW(updateWindow_, IDOK, Tr(L"Download and restart"));
+    SetDlgItemTextW(updateWindow_, IDCANCEL, Tr(dismiss));
+    const auto install = GetDlgItem(updateWindow_, IDOK);
+    ShowWindow(install, updateView_ == UpdateView::Offered ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(updateWindow_, IDC_UPDATE_NOTES), notes.empty() ? SW_HIDE : SW_SHOW);
+    ShowWindow(GetDlgItem(updateWindow_, IDC_UPDATE_PROGRESS),
+               updateView_ == UpdateView::Downloading || updateView_ == UpdateView::Prepared ? SW_SHOW : SW_HIDE);
+    SendDlgItemMessageW(updateWindow_, IDC_UPDATE_PROGRESS, PBM_SETPOS,
+                        updateView_ == UpdateView::Prepared ? 100 : updateTask_ ? updateTask_->progress.load() : 0, 0);
+}
+
+INT_PTR CALLBACK App::UpdateProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto* app = reinterpret_cast<App*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Vyriz updates"));
+        SendDlgItemMessageW(window, IDC_UPDATE_PROGRESS, PBM_SETRANGE32, 0, 100);
+        app->updateTheme_.apply(window, app->settings_.appearance);
+        return TRUE;
+    }
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!app) return FALSE;
+    switch (message) {
+    case WM_COMMAND:
+        if (LOWORD(wparam) == IDOK && app->updateView_ == UpdateView::Offered) app->downloadUpdate(false);
+        if (LOWORD(wparam) == IDCANCEL) app->closeUpdate();
+        return TRUE;
+    case WM_CLOSE: app->closeUpdate(); return TRUE;
+    case WM_NCDESTROY: app->updateWindow_ = nullptr; return FALSE;
+    default: return app->updateTheme_.handle(window, message, wparam, lparam);
+    }
+}
+
 void App::showSettings() {
     if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
     if (settingsWindow_) {
@@ -2523,6 +2809,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         FillLanguages(window,IDC_LANGUAGE,settings.language);
         FillThemes(window,IDC_THEME,settings.appearance.theme);
         SetDlgItemTextW(window,IDC_ADVANCED,Tr(L"Advanced…"));
+        SetDlgItemTextW(window,IDC_UPDATES_BUTTON,Tr(L"Updates…"));
         SetDlgItemTextW(window,IDC_RECORD_SHORTCUT,Tr(L"Record shortcut…"));
         app->settingsPalette_=UsePalette(settings.appearance);
         app->settingsBrush_=CreateSolidBrush(app->settingsPalette_.panel);
@@ -2591,6 +2878,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
                 InvalidateRect(GetDlgItem(window, IDC_THEME_PREVIEW), nullptr, FALSE);
             }
             return TRUE;
+        case IDC_UPDATES_BUTTON: app->configureUpdates(window); return TRUE;
         case IDC_ADVANCED: {
             AdvancedDraft draft{app->settings_, app->appearanceDraft_, {}};
             draft.settings.advanced = app->advancedDraft_;
@@ -2645,6 +2933,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         }
         case IDOK: {
             Settings update;
+            update.updates = app->settings_.updates;
             update.video = app->settings_.video;
             update.ocrLanguage = app->settings_.ocrLanguage;
             update.regions = app->settings_.regions;
@@ -2706,6 +2995,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
 void App::shutdown() {
     if (exiting_) return;
     exiting_ = true;
+    if (updateTask_) updateTask_->cancelled = true;
+    if (updateWindow_) DestroyWindow(updateWindow_);
     cancelDelay();
     recorder_.complete(true);
     CloseEditor();
@@ -2747,6 +3038,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         settings_.appearance.theme=choice.theme;
         UiLanguage=choice.language;
         writeSettings(settings_);
+        welcomeNeeded_ = false;
         updateTray();
         if (action==IDC_WELCOME_CUSTOMIZE) showSettings();
         return 0;
@@ -2775,7 +3067,23 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
             SetTimer(hwnd_, TrayClickTimer, GetDoubleClickTime(), nullptr);
         }
         return 0;
+    case UpdateMessage:
+        if (updateRestored_) {
+            updateView_ = UpdateView::Failed;
+            updateError_ = L"The update could not be installed. Vyriz reopened the previous version.";
+            renderUpdate(true);
+        } else if (settings_.updates.news && !startupNews_.empty()) {
+            updateView_ = UpdateView::News;
+            renderUpdate(true);
+        }
+        return 0;
     case WM_TIMER:
+        if (wparam == UpdateStartupTimer) {
+            KillTimer(hwnd_, UpdateStartupTimer);
+            if (!updateTask_ && updateView_ != UpdateView::Prepared && !AnotherVyrizUpdateIsRunning()) CleanVyrizUpdate();
+            if (settings_.updates.check && updateView_ == UpdateView::Idle && !updateRestored_) checkUpdate(false);
+        }
+        if (wparam == UpdatePollTimer) updateTick();
         if (wparam == RecordingTimer) checkRecording();
         if (wparam == DelayTimer) tickDelay();
         if (wparam == ScrollTimer) sampleScroll();
@@ -2848,20 +3156,35 @@ LRESULT CALLBACK App::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    // A second launch brings up settings and keeps the registered hotkeys with
-    // the process that already owns them.
+    int argc = 0, status = 1;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && RunVyrizUpdateWorker(argc, argv, status)) {
+        LocalFree(argv);
+        return status;
+    }
+    const bool updated = argc == 3 && std::wcscmp(argv[1], L"--vyriz-updated") == 0;
+    const bool restored = argc == 2 && std::wcscmp(argv[1], L"--vyriz-restored") == 0;
+    const std::wstring updateSignal = updated ? argv[2] : L"";
+    if (argv) LocalFree(argv);
+    // Preserve the single-instance identity shared with older Vyriz and Kadr builds.
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\Kadr.Screenshot.1");
     if (!single) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND window = FindWindowW(WindowClass, nullptr);
         if (window) PostMessageW(window, WM_APP + 3, 0, 0);
         CloseHandle(single);
-        return 0;
+        return updated ? 1 : 0;
+    }
+    if (!updated && !restored && (AnotherVyrizUpdateIsRunning() || RecoverVyrizUpdate(status))) {
+        CloseHandle(single);
+        return status;
     }
     App app;
-    int status = 1;
-    if (app.initialize(instance)) status = app.run();
-    else MessageBoxW(nullptr, Tr(L"Could not start the application."), Title, MB_OK | MB_ICONERROR);
+    if (app.initialize(instance)) {
+        if (updated || restored)
+            app.updateLaunched(updated ? FinishVyrizUpdate(updateSignal.c_str()) : std::wstring{}, restored);
+        status = app.run();
+    } else MessageBoxW(nullptr, Tr(L"Could not start the application."), Title, MB_OK | MB_ICONERROR);
     CloseHandle(single);
     return status;
 }
