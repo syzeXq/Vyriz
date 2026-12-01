@@ -1,5 +1,7 @@
 #include "form.h"
 #include "i18n.h"
+#include "hotkey.h"
+#include <commctrl.h>
 #include <cwchar>
 #include <cstddef>
 
@@ -10,6 +12,54 @@ struct Form {
     std::vector<InputField>& fields;
     DialogTheme theme;
 };
+
+LRESULT CALLBACK ShortcutInput(HWND field, UINT message, WPARAM key, LPARAM flags,
+                               UINT_PTR id, DWORD_PTR) {
+    constexpr wchar_t snapshotDown[] = L"Kadr.Shortcut.SnapshotDown";
+    if (message == WM_KILLFOCUS) RemovePropW(field, snapshotDown);
+    if (message == WM_NCDESTROY) {
+        RemovePropW(field, snapshotDown);
+        RemoveWindowSubclass(field, ShortcutInput, id);
+    }
+    if (message == WM_CHAR || message == WM_SYSCHAR) return 0;
+    if (message == WM_GETDLGCODE) {
+        const auto* event = reinterpret_cast<const MSG*>(flags);
+        if (event && (event->message == WM_KEYDOWN || event->message == WM_SYSKEYDOWN) &&
+            key != VK_TAB && key != VK_ESCAPE && key != VK_RETURN) return DLGC_WANTMESSAGE;
+    }
+    if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN || (message == WM_KEYUP && key == VK_SNAPSHOT)) {
+        if (key == VK_ESCAPE || key == VK_TAB || key == VK_RETURN)
+            return DefSubclassProc(field, message, key, flags);
+        if (key == VK_BACK) { SetWindowTextW(field, L""); return 0; }
+
+        std::wstring chord;
+        if (GetKeyState(VK_CONTROL) & 0x8000) chord += L"Ctrl+";
+        if (GetKeyState(VK_SHIFT) & 0x8000) chord += L"Shift+";
+        if ((GetKeyState(VK_MENU) & 0x8000) || (flags & (1L << 29))) chord += L"Alt+";
+        if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) chord += L"Win+";
+
+        if (key >= VK_F1 && key <= VK_F24) chord += L"F" + std::to_wstring(key - VK_F1 + 1);
+        else if (((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9')) && !chord.empty())
+            chord += static_cast<wchar_t>(key);
+        else {
+            for (const auto& [name, code] : NamedHotkeys) {
+                if (key != code || (chord.empty() && key != VK_SNAPSHOT && key != VK_PAUSE)) continue;
+                // Print Screen can arrive as a key-up alone. If key-down was handled, keep its modifiers.
+                if (key == VK_SNAPSHOT) {
+                    if (message == WM_KEYUP && RemovePropW(field, snapshotDown)) return 0;
+                    if (message != WM_KEYUP) SetPropW(field, snapshotDown, reinterpret_cast<HANDLE>(1));
+                }
+                chord += name;
+                break;
+            }
+            if (chord.empty() || chord.back() == L'+') return 0;
+        }
+        SetWindowTextW(field, chord.c_str());
+        SendMessageW(field, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    return DefSubclassProc(field, message, key, flags);
+}
 
 INT_PTR CALLBACK FormProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
@@ -32,9 +82,14 @@ INT_PTR CALLBACK FormProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
             const int id = 100 + static_cast<int>(i);
             control(L"STATIC", Tr(field.label.c_str()), SS_LEFT, 10, y + 2, 152, 14, -1);
             if (field.choices.empty()) {
-                const auto edit = control(L"EDIT", field.value.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+                const auto edit = control(L"EDIT", field.value.c_str(), WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL | (field.recordShortcut ? ES_READONLY : 0),
                                           166, y, 165, 15, id);
                 SendMessageW(edit, EM_SETLIMITTEXT, MAX_PATH - 40, 0);
+                if (field.recordShortcut) {
+                    SetWindowSubclass(edit, ShortcutInput, 1, 0);
+                    SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Tr(L"Press the combination")));
+                    SetFocus(edit);
+                }
             } else {
                 HWND combo = control(L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
                                      166, y, 165, 120, id);
@@ -48,6 +103,11 @@ INT_PTR CALLBACK FormProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         control(L"BUTTON", Tr(L"Cancel"), BS_PUSHBUTTON | WS_TABSTOP, 264, y + 2, 67, 16, IDCANCEL);
         SendMessageW(window, DM_SETDEFID, IDOK, 0);
         form.theme.apply(window, form.appearance);
+        for (std::size_t i = 0; i < form.fields.size(); ++i) {
+            if (!form.fields[i].recordShortcut) continue;
+            SetFocus(GetDlgItem(window, 100 + static_cast<int>(i)));
+            return FALSE;
+        }
         return TRUE;
     }
     auto* form = reinterpret_cast<Form*>(GetWindowLongPtrW(window, DWLP_USER));

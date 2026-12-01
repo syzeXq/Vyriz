@@ -83,6 +83,7 @@ BEGIN
     LTEXT "Scrolling capture", IDC_LABEL_SCROLL, 186, 170, 110, 11
     EDITTEXT IDC_SCROLL, 299, 167, 86, 15, ES_AUTOHSCROLL | WS_TABSTOP
     LTEXT "Separate shortcuts with commas.\nLeave a field blank to disable its hotkey.", IDC_KEY_HINT, 186, 194, 199, 23
+    PUSHBUTTON "Record shortcut…", IDC_RECORD_SHORTCUT, 186, 224, 97, 16
     PUSHBUTTON "Reset hotkeys", IDC_RESET_KEYS, 289, 224, 96, 16
 
     LTEXT "Screenshot file", IDC_SECTION_IMAGE, 24, 42, 320, 13
@@ -125,8 +126,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 4,0,1,0
-PRODUCTVERSION 4,0,1,0
+FILEVERSION 4,1,0,0
+PRODUCTVERSION 4,1,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -137,8 +138,8 @@ BEGIN
             VALUE "FileDescription", "Kadr screenshot editor\0"
             VALUE "InternalName", "Kadr\0"
             VALUE "ProductName", "Kadr\0"
-            VALUE "ProductVersion", "4.0.1\0"
-            VALUE "FileVersion", "4.0.1\0"
+            VALUE "ProductVersion", "4.1.0\0"
+            VALUE "FileVersion", "4.1.0\0"
         END
     END
     BLOCK "VarFileInfo"

@@ -4,12 +4,17 @@
 #include "appearance.h"
 #include <memory>
 
-enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick };
+enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick, Exact };
 enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record };
+struct EditorInput {
+    std::wstring file;
+    bool picture = false;
+    RECT screenRegion{};
+};
 using EditorCallback = void (*)(EditorResult, Image, RECT);
 
 void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearance& appearance, int importMegapixels,
-                const AdvancedOptions& options, EditorCallback callback, const std::wstring& project = {});
+                const AdvancedOptions& options, EditorCallback callback, const EditorInput& input = {});
 void FocusEditor();
 void RefreshEditorDisplay();
 void CloseEditor();

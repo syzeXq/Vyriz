@@ -2,6 +2,7 @@
 #include "options.h"
 #include "ocr.h"
 #include "recording.h"
+#include "hotkey.h"
 #include "editor.h"
 #include "resource.h"
 #include "stitch.h"
@@ -44,7 +45,7 @@ constexpr int FirstHotkey = 100;
 constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -63,8 +64,18 @@ constexpr ActionInfo Actions[]{
     {L"Monitor under pointer", L"Monitor", L"", IDC_MONITOR},
     {L"Repeat last region", L"Repeat", L"", IDC_REPEAT},
     {L"Record screen…", L"Record", L"Ctrl+Alt+R", IDC_RECORD_HOTKEY},
+    {L"Exact region…", L"ExactRegion", L"", 0},
+    {L"Saved region 1", L"SavedRegion1", L"", 0},
+    {L"Saved region 2", L"SavedRegion2", L"", 0},
+    {L"Saved region 3", L"SavedRegion3", L"", 0},
+    {L"Open image…", L"OpenImage", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
+
+struct SavedRegion {
+    RECT area{};
+    std::wstring name, layout;
+};
 
 struct Settings {
     bool copy = true;
@@ -78,6 +89,7 @@ struct Settings {
     int importMegapixels = DefaultImportMegapixels;
     Appearance appearance;
     VideoSettings video;
+    std::array<SavedRegion, 3> regions;
     AdvancedOptions advanced;
     std::array<std::wstring, std::size(Actions)> keys;
 };
@@ -162,17 +174,14 @@ bool ParseBinding(const std::wstring& input, Binding& binding) {
                 return true;
             }
         }
-        constexpr std::pair<const wchar_t*, UINT> namedKeys[]{
-            {L"print screen", VK_SNAPSHOT}, {L"printscreen", VK_SNAPSHOT}, {L"prtsc", VK_SNAPSHOT},
-            {L"insert", VK_INSERT}, {L"home", VK_HOME}, {L"end", VK_END}, {L"delete", VK_DELETE},
-            {L"page up", VK_PRIOR}, {L"page down", VK_NEXT}, {L"space", VK_SPACE},
-            {L"pause", VK_PAUSE}, {L"up", VK_UP}, {L"down", VK_DOWN}, {L"left", VK_LEFT}, {L"right", VK_RIGHT},
-        };
-        for (const auto& [name, key] : namedKeys) {
-            if (word == name) {
-                binding.key = key;
-                return key == VK_SNAPSHOT || key == VK_PAUSE || binding.mods != 0;
-            }
+        if (word == L"printscreen" || word == L"prtsc") {
+            binding.key = VK_SNAPSHOT;
+            return true;
+        }
+        for (const auto& [name, key] : NamedHotkeys) {
+            if (_wcsicmp(word.c_str(), name) != 0) continue;
+            binding.key = key;
+            return key == VK_SNAPSHOT || key == VK_PAUSE || binding.mods != 0;
         }
         return false;
     }
@@ -354,7 +363,9 @@ private:
     Recorder recorder_;
     VideoSettings recordingOptions_;
     std::wstring lastVideo_;
-    bool choosingRecording_ = false;
+    bool choosingRecording_ = false, choosingRegion_ = false, hotkeyRecording_ = false;
+    int exactSlot_ = -1;
+    std::wstring exactName_, exactLayout_;
     ULONGLONG lastRecordingSecond_ = 0;
     HANDLE worker_ = nullptr;
     UINT_PTR nextSequence_ = 0;
@@ -389,6 +400,10 @@ private:
     void compare();
     void diagnostic();
     void openProject();
+    void openImage();
+    void exactCapture(int slot);
+    void finishExact(RECT area);
+    void recordShortcut(HWND owner);
     void settingsTransfer(bool save);
     void enqueue(std::unique_ptr<SaveJob> job);
     void startSave();
@@ -517,6 +532,17 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.video.folder = setting(L"VideoFolder", L"");
     if (candidate.video.width == 1) candidate.video.width = 854;
     if (candidate.video.height == 1) candidate.video.height = 480;
+    for (std::size_t i = 0; i < candidate.regions.size(); ++i) {
+        auto& region = candidate.regions[i];
+        const auto key = L"Region" + std::to_wstring(i + 1);
+        const auto coordinates = setting((key + L"Pixels").c_str(), L"");
+        RECT area{};
+        if (swscanf(coordinates.c_str(), L"%ld,%ld,%ld,%ld", &area.left, &area.top, &area.right, &area.bottom) == 4 &&
+            area.left >= -1000000 && area.top >= -1000000 && area.right <= 1000000 && area.bottom <= 1000000 &&
+            !IsRectEmpty(&area)) region.area = area;
+        region.name = setting((key + L"Name").c_str(), L"").substr(0, 48);
+        region.layout = setting((key + L"Layout").c_str(), L"");
+    }
     return candidate;
 }
 
@@ -587,6 +613,15 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
         add((key + L"Folder").c_str(), profile.folder);
         add((key + L"Format").c_str(), std::to_wstring(int(profile.output.format)));
         add((key + L"Quality").c_str(), std::to_wstring(profile.output.jpegQuality));
+    }
+    for (std::size_t i = 0; i < settings.regions.size(); ++i) {
+        const auto& region = settings.regions[i];
+        const auto key = L"Region" + std::to_wstring(i + 1);
+        const auto& r = region.area;
+        add((key + L"Pixels").c_str(), std::to_wstring(r.left) + L"," + std::to_wstring(r.top) + L"," +
+            std::to_wstring(r.right) + L"," + std::to_wstring(r.bottom));
+        add((key + L"Name").c_str(), region.name);
+        add((key + L"Layout").c_str(), region.layout);
     }
     for (std::size_t i = 0; i < settings.keys.size(); ++i) add(Actions[i].setting, settings.keys[i]);
 
@@ -768,7 +803,10 @@ int App::run() {
 void App::EditorComplete(EditorResult result, Image image, RECT area) {
     if (result == EditorResult::Captured || result == EditorResult::Copy || result == EditorResult::Save ||
         result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr) {
-        if (result == EditorResult::Captured && !IsRectEmpty(&area)) active->lastRegion_ = area;
+        if (result == EditorResult::Captured && !IsRectEmpty(&area)) {
+            active->lastRegion_ = area;
+            active->finishExact(area);
+        }
         active->output(std::move(image), result);
     }
     if (result == EditorResult::Scroll) active->beginScroll(area);
@@ -777,7 +815,7 @@ void App::EditorComplete(EditorResult result, Image image, RECT area) {
 }
 
 void App::start(Action action, HWND foreground, int profile, bool delayed) {
-    if (exiting_ || choosingRecording_) return;
+    if (exiting_ || choosingRecording_ || choosingRegion_ || hotkeyRecording_) return;
     if (recorder_.active()) {
         if (action == Action::Record) stopRecording();
         return;
@@ -789,7 +827,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (settingsWindow_) { SetForegroundWindow(settingsWindow_); return; }
     if (IsEditorOpen()) { FocusEditor(); return; }
     if (!foreground) foreground = GetForegroundWindow();
-    if (settings_.advanced.delay && !delayed && action != Action::Record) {
+    if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::OpenImage) {
         delayed_ = Delayed{action, foreground, profile};
         if (!SetTimer(hwnd_, DelayTimer, settings_.advanced.delay * 1000, nullptr)) {
             delayed_.reset();
@@ -799,6 +837,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
         report(Tr(L"Delayed capture scheduled. Open the tray menu to cancel."));
         return;
     }
+    exactSlot_ = -1;
     activeProfile_ = profile;
     lastAction_ = action;
     windowTitle_.clear();
@@ -813,6 +852,11 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     };
     const bool cursor = settings_.advanced.cursor;
     switch (action) {
+    case Action::Exact: exactCapture(-1); break;
+    case Action::OpenImage: openImage(); break;
+    case Action::Area1: case Action::Area2: case Action::Area3:
+        exactCapture(static_cast<int>(action) - static_cast<int>(Action::Area1));
+        break;
     case Action::Record: {
         choosingRecording_ = true;
         recordingOptions_ = settings_.video;
@@ -1372,7 +1416,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffKadr 4.0.1\r\n";
+    std::wstring data = L"\ufeffKadr 4.1.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1396,7 +1440,7 @@ void App::openProject() {
     activeProfile_ = 0;
     windowTitle_.clear();
     OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
-               settings_.advanced, EditorComplete, path);
+               settings_.advanced, EditorComplete, {path});
 }
 
 void App::settingsTransfer(bool save) {
@@ -1414,6 +1458,180 @@ void App::settingsTransfer(bool save) {
     std::wstring problem;
     if (!applySettings(selected, problem) || !problem.empty())
         MessageBoxW(hwnd_, problem.c_str(), Tr(L"Settings · Kadr"), MB_ICONINFORMATION);
+}
+
+BOOL CALLBACK CollectDisplayLayout(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+    auto& items = *reinterpret_cast<std::vector<std::wstring>*>(data);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+        const RECT& bounds = info.rcMonitor;
+        items.push_back(std::wstring(info.szDevice) + L":" + std::to_wstring(bounds.left) + L"," +
+                        std::to_wstring(bounds.top) + L"," + std::to_wstring(bounds.right) + L"," +
+                        std::to_wstring(bounds.bottom));
+    }
+    return TRUE;
+}
+
+std::wstring CurrentDisplayLayout() {
+    std::vector<std::wstring> displays;
+    EnumDisplayMonitors(nullptr, nullptr, CollectDisplayLayout, reinterpret_cast<LPARAM>(&displays));
+    std::sort(displays.begin(), displays.end());
+    std::wstring result;
+    for (const auto& item : displays) result += item + L";";
+    return result;
+}
+
+void App::exactCapture(int slot) {
+    const RECT desktop = DesktopBounds();
+    const auto layout = CurrentDisplayLayout();
+    if (Width(desktop) <= 0 || Height(desktop) <= 0) return;
+    RECT initial = lastRegion_;
+    if (slot >= 0 && !IsRectEmpty(&settings_.regions[slot].area)) {
+        const auto& saved = settings_.regions[slot];
+        initial = saved.area;
+        RECT inside{};
+        if (!layout.empty() && layout == saved.layout && IntersectRect(&inside, &initial, &desktop) &&
+            EqualRect(&inside, &initial)) {
+            auto image = Image::Capture(initial, settings_.advanced.cursor);
+            if (image) lastRegion_ = initial;
+            output(std::move(image));
+            return;
+        }
+    }
+    RECT inside{};
+    if (!IntersectRect(&inside, &initial, &desktop))
+        initial = {desktop.left, desktop.top, desktop.left + std::min(640, Width(desktop)),
+                   desktop.top + std::min(480, Height(desktop))};
+    else initial = inside;
+    const std::vector<std::wstring> sizes{L"Custom width and height", L"640 × 480", L"1280 × 720", L"1920 × 1080",
+                                          L"Square (width × width)", L"16:9 (from width)"};
+    const std::vector<std::wstring> slots{L"Do not save", L"Saved region 1", L"Saved region 2", L"Saved region 3"};
+    std::vector<InputField> fields{
+        {L"Left (X), pixels", std::to_wstring(initial.left), {}},
+        {L"Top (Y), pixels", std::to_wstring(initial.top), {}},
+        {L"Width, pixels", std::to_wstring(Width(initial)), {}},
+        {L"Height, pixels", std::to_wstring(Height(initial)), {}},
+        {L"Size preset", L"0", sizes},
+        {L"Save region to", std::to_wstring(slot + 1), slots},
+        {L"Region name", slot >= 0 ? settings_.regions[slot].name : L"", {}},
+    };
+    int width = 0, height = 0, left = 0, top = 0;
+    for (;;) {
+        choosingRegion_ = true;
+        const bool accepted = EditFields(hwnd_, settings_.appearance, L"Exact region…", fields);
+        choosingRegion_ = false;
+        if (!accepted || exiting_) return;
+
+        left = FieldNumber(fields[0].value, desktop.left, desktop.right - 1, desktop.right);
+        top = FieldNumber(fields[1].value, desktop.top, desktop.bottom - 1, desktop.bottom);
+        width = FieldNumber(fields[2].value, 1, Width(desktop), 0);
+        height = FieldNumber(fields[3].value, 1, Height(desktop), 0);
+        switch (FieldNumber(fields[4].value, 0, 5, 0)) {
+        case 1: width = 640; height = 480; break;
+        case 2: width = 1280; height = 720; break;
+        case 3: width = 1920; height = 1080; break;
+        case 4: height = width; break;
+        case 5: height = MulDiv(width, 9, 16); break;
+        }
+        const RECT current = DesktopBounds();
+        if (!EqualRect(&current, &desktop) || CurrentDisplayLayout() != layout) {
+            report(Tr(L"The displays changed. Open Exact region again."), true);
+            return;
+        }
+        if (width > 0 && height > 0 && width <= desktop.right - left && height <= desktop.bottom - top) break;
+        MessageBoxW(hwnd_, Tr(L"The region must fit inside the desktop."), Title, MB_OK | MB_ICONINFORMATION);
+    }
+    const RECT region{left, top, left + width, top + height};
+    exactSlot_ = FieldNumber(fields[5].value, 0, static_cast<int>(settings_.regions.size()), 0) - 1;
+    exactName_ = Trim(fields[6].value).substr(0, 48);
+    exactLayout_ = layout;
+    DwmFlush();
+    OpenEditor(instance_, Mode::Exact, false, settings_.appearance, settings_.importMegapixels,
+               settings_.advanced, EditorComplete, {{}, false, region});
+}
+
+void App::finishExact(RECT area) {
+    if (exactSlot_ < 0 || IsRectEmpty(&area)) return;
+    const auto slot = static_cast<std::size_t>(exactSlot_);
+    exactSlot_ = -1;
+    if (exactLayout_ != CurrentDisplayLayout()) return;
+    Settings update = settings_;
+    update.regions[slot] = {area, exactName_, exactLayout_};
+    if (writeSettings(update)) settings_.regions = std::move(update.regions);
+    else report(Tr(L"Could not write settings to LocalAppData."), true);
+}
+
+void App::openImage() {
+    if (settingsWindow_ || choosingRegion_ || choosingRecording_) return;
+    if (IsEditorOpen()) { FocusEditor(); return; }
+    choosingRegion_ = true;
+    const auto path = PickPath(hwnd_, false,
+        Tr(L"Images (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All files\0*.*\0"),
+        nullptr);
+    choosingRegion_ = false;
+    if (path.empty() || exiting_ || recorder_.active() || scroll_) return;
+    activeProfile_ = 0;
+    lastAction_ = Action::Inline;
+    windowTitle_.clear();
+    OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
+               settings_.advanced, EditorComplete, {path, true});
+}
+
+void App::recordShortcut(HWND owner) {
+    Settings update = settings_;
+    update.keys = advancedKeysDraft_;
+    for (std::size_t i = 0; i <= static_cast<std::size_t>(Action::Scroll); ++i)
+        update.keys[i] = Trim(DialogText(owner, Actions[i].control));
+
+    std::vector<std::wstring> actions;
+    for (const auto& info : Actions) actions.emplace_back(Tr(info.title));
+    std::vector<InputField> fields{
+        {L"Capture action", L"0", actions},
+        {L"Shortcut", L"", {}, true},
+        {L"Capture profile", L"0", {L"Main profile", L"Profile 2", L"Profile 3"}},
+        {L"Existing shortcuts", L"0", {L"Keep and add", L"Replace for this action"}},
+    };
+
+    const auto previous = bindings_;
+    hotkeyRecording_ = true;
+    for (const auto& binding : bindings_) UnregisterHotKey(hwnd_, binding.id);
+    bindings_.clear();
+    const bool accepted = EditFields(owner, appearanceDraft_, L"Record shortcut…", fields);
+    hotkeyRecording_ = false;
+    if (exiting_) return;
+    std::wstring registrationProblem;
+    if (!setBindings(previous, registrationProblem))
+        MessageBoxW(owner, registrationProblem.c_str(), Tr(L"Hotkeys · Kadr"), MB_OK | MB_ICONWARNING);
+    if (!accepted || fields[1].value.empty() || !IsWindow(owner)) return;
+
+    const int action = FieldNumber(fields[0].value, 0, static_cast<int>(Action::Count) - 1, 0);
+    const int profile = FieldNumber(fields[2].value, 0, 2, 0);
+    auto& keys = update.keys[action];
+    if (fields[3].value == L"1") keys.clear();
+    if (!keys.empty()) keys += L", ";
+    keys += fields[1].value;
+    if (profile) keys += L"@" + std::to_wstring(profile + 1);
+    std::vector<Binding> bindings;
+    std::wstring problem;
+    if (ParseSettings(update, bindings, problem)) {
+        Binding probe{};
+        if (!ParseBinding(fields[1].value, probe)) return;
+        const bool registered = std::any_of(bindings_.begin(), bindings_.end(), [&](const Binding& other) {
+            return other.mods == probe.mods && other.key == probe.key;
+        });
+        constexpr int probeId = 74;
+        if (!registered && !RegisterHotKey(hwnd_, probeId, probe.mods | MOD_NOREPEAT, probe.key))
+            problem = std::wstring(Tr(Actions[action].title)) + Tr(L" — the shortcut is already in use or unavailable.");
+        else if (!registered) UnregisterHotKey(hwnd_, probeId);
+        if (problem.empty()) {
+            advancedKeysDraft_ = std::move(update.keys);
+            if (action <= static_cast<int>(Action::Scroll))
+                SetDlgItemTextW(owner, Actions[action].control, advancedKeysDraft_[action].c_str());
+            return;
+        }
+    }
+    MessageBoxW(owner, problem.c_str(), Tr(L"Hotkeys · Kadr"), MB_OK | MB_ICONWARNING);
 }
 
 void App::menu() {
@@ -1442,6 +1660,14 @@ void App::menu() {
     } else {
         for (std::size_t i = 0; i < std::size(Actions); ++i) {
             std::wstring title = Tr(Actions[i].title);
+            if (i >= static_cast<std::size_t>(Action::Area1) && i <= static_cast<std::size_t>(Action::Area3)) {
+                const auto& region = settings_.regions[i - static_cast<std::size_t>(Action::Area1)];
+                if (!region.name.empty()) {
+                    title = region.name;
+                    for (std::size_t at = 0; (at = title.find(L'&', at)) != title.npos; at += 2)
+                        title.insert(at, 1, L'&');
+                }
+            }
             const int firstKey = FirstHotkey + static_cast<int>(i) * KeysPerAction;
             const auto registered = std::any_of(bindings_.begin(), bindings_.end(), [firstKey](const Binding& item) {
                 return item.id == firstKey;
@@ -1554,7 +1780,7 @@ constexpr int CaptureFields[] = {
     IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP, IDC_SECTION_KEYS,
     IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
     IDC_LABEL_WINDOW, IDC_WINDOW, IDC_LABEL_SCREEN, IDC_SCREEN, IDC_LABEL_SCROLL, IDC_SCROLL,
-    IDC_KEY_HINT, IDC_RESET_KEYS,
+    IDC_KEY_HINT, IDC_RESET_KEYS, IDC_RECORD_SHORTCUT,
 };
 constexpr int ImageFields[] = {
     IDC_SECTION_IMAGE, IDC_LABEL_FORMAT, IDC_FORMAT, IDC_FORMAT_HINT, IDC_LABEL_QUALITY,
@@ -2007,7 +2233,7 @@ void PaintSettingsBackground(HWND window, HDC dc, int page, const Palette& palet
 }
 
 void App::showSettings() {
-    if (scroll_ || recorder_.active() || choosingRecording_) return;
+    if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_) return;
     if (settingsWindow_) {
         SetForegroundWindow(settingsWindow_);
         return;
@@ -2059,6 +2285,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         FillLanguages(window,IDC_LANGUAGE,settings.language);
         FillThemes(window,IDC_THEME,settings.appearance.theme);
         SetDlgItemTextW(window,IDC_ADVANCED,Tr(L"Advanced…"));
+        SetDlgItemTextW(window,IDC_RECORD_SHORTCUT,Tr(L"Record shortcut…"));
         app->settingsPalette_=UsePalette(settings.appearance);
         app->settingsBrush_=CreateSolidBrush(app->settingsPalette_.panel);
         for (std::size_t i = 0; i < std::size(ImportSizes); ++i) {
@@ -2166,6 +2393,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             app->appearanceDraft_ = Appearance{};
             ShowAppearance(window, app->appearanceDraft_, true);
             return TRUE;
+        case IDC_RECORD_SHORTCUT: app->recordShortcut(window); return TRUE;
         case IDC_RESET_KEYS:
             for (std::size_t i = 0; i < std::size(Actions); ++i) {
                 SetDlgItemTextW(window, Actions[i].control, Actions[i].defaultKey);
@@ -2180,6 +2408,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDOK: {
             Settings update;
             update.video = app->settings_.video;
+            update.regions = app->settings_.regions;
             update.advanced = app->advancedDraft_;
             update.language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
             update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
@@ -2329,6 +2558,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     case WM_HOTKEY:
+        if (hotkeyRecording_) return 0;
         if (scroll_) {
             if (wparam == CancelScrollKey) endScroll(false);
             else if (wparam == UndoScrollKey) undoScroll();
@@ -2347,6 +2577,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         RefreshEditorDisplay();
         endScroll(false);
         lastRegion_ = {};
+        exactSlot_ = -1;
         return 0;
     case OcrCompleteMessage: {
         std::unique_ptr<OcrResult> result(reinterpret_cast<OcrResult*>(lparam));

@@ -1,4 +1,4 @@
-# Kadr 4.0.1 user guide
+# Kadr 4.1.0 user guide
 
 ## Install and set up
 
@@ -61,7 +61,7 @@ Use **Shift-click** or **Ctrl-click** to add or remove layers from a selection a
 
 ### Save and reopen editable work
 
-Choose **More actions → Save editable project** to write a `.kadr` file with the original canvas, crop and layers. Choose **Open editable project** in the tray to resume editing. Use **Save image** to export a flattened picture. Projects with a canvas larger than the currently visible desktop can extend outside the editor viewport. The full canvas is retained for export.
+Choose **More actions → Save editable project** to write a `.kadr` file with the original canvas, crop and layers. Choose **Open editable project** in the tray to resume editing. Use **Save image** to export a flattened picture. For projects larger than the window, zoom out or scroll to reach the rest of the canvas. The full canvas is retained for export.
 
 ## Export and reuse
 
@@ -90,6 +90,27 @@ In Windows 10, use **Settings → Time & Language → Language → Add a preferr
 Settings live at `%LOCALAPPDATA%\Kadr\settings.ini`. The tray’s **Maintenance** menu exports and imports them as a local INI file. That file records paths, so update folder or custom font paths after moving it to another computer. Choose **Save local diagnostic report** to save the version, architecture, display sizes, capture mode, output format and save status as a text file. Review or share it manually if needed.
 
 If settings or an image format fail, verify the save folder is writable and check free disk space. If a display change interrupts capture, press the shortcut again. If OCR cannot start, check the Windows OCR language features and whether local policy allows Windows PowerShell.
+
+## Zoom and open an image
+
+Choose **Open image** from the tray to edit a PNG, JPEG, BMP or TIFF. It opens in a resizable window and starts fitted to the available space. Editable projects use the same window. Save a new image with **Ctrl + S** or choose the filename and format with **Ctrl + Shift + S**. Use **Save editable project** to keep the layers. The window title identifies images reduced to fit the decoding budget.
+
+- **Ctrl + wheel** zooms toward the pointer. **Ctrl + +** and **Ctrl + −** zoom from the center.
+- **Ctrl + 0** restores 100%. **Ctrl + F** fits the canvas. Both are also in **More actions → View**.
+- **Space + left-drag** or **middle-drag** pans. The wheel scrolls vertically and **Shift + wheel** scrolls horizontally. File and project windows have scrollbars.
+- Zoom and panning affect the view. Annotations, crop coordinates and export use the canvas pixels.
+
+## Exact and saved regions
+
+1. Choose **Exact region** from the tray and enter the top-left **X/Y**, width and height in screen pixels. Coordinates can be negative on a display to the left of or above the primary display.
+2. Use custom dimensions or a size preset. Square and 16:9 derive the height from the entered width. Choose a save slot and name to reuse the region.
+3. Apply to preview the outline. **Arrow keys** move it by one pixel and **Shift + arrow** moves it by ten. **Enter** captures and **Esc** cancels.
+
+You can save three named regions and assign each a hotkey and output profile. A saved region captures immediately on the same display layout. After a change to the layout, Kadr prompts you to verify the coordinates and preview the region. Use **Exact region** to overwrite a slot.
+
+## Record a shortcut
+
+Open **Settings → Capture → Record shortcut**. Pick the action, focus the **Shortcut** field and press the combination. Choose a capture profile and decide whether to append the binding or replace the action's list. Choose **Apply**, then **Save** in Settings. Kadr checks for duplicates and shortcuts that Windows reserves or another application owns. The comma-separated fields remain available.
 
 ## Screen recording
 
