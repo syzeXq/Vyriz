@@ -9,6 +9,8 @@
 #include "tray_menu.h"
 #include "updater.h"
 #include "history.h"
+#include "upload.h"
+#include <atomic>
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -37,6 +39,7 @@ constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT SaveMessage = WM_APP + 2;
 constexpr UINT WelcomeMessage = WM_APP + 6;
 constexpr UINT UpdateMessage = WM_APP + 7;
+constexpr UINT UploadMessage = WM_APP + 9;
 constexpr UINT UpdateStartupTimer = 6, UpdatePollTimer = 7, HistoryTimer = 8;
 constexpr int TrayId = 1;
 constexpr UINT ScrollTimer = 1;
@@ -113,6 +116,7 @@ struct Settings {
     std::array<Action, 3> trayCommands = DefaultTrayCommands;
     bool copy = true;
     bool save = true;
+    bool upload = false;
     bool right = true;
     bool notify = false;
     bool startup = false;
@@ -142,10 +146,35 @@ struct SaveJob {
     HWND notify = nullptr;
     UINT_PTR sequence = 0;
     std::uint64_t captureNumber = 0;
-    bool saved = false;
+    DWORD clipboardSequence = 0;
+    bool saved = false, uploadOnly = false;
+    UINT_PTR uploadEpoch = 0;
     DWORD error = 0;
     const Image& source() const { return shared ? *shared : image; }
+    ~SaveJob() { if (uploadOnly && !savedPath.empty()) DeleteFileW(savedPath.c_str()); }
 };
+
+struct UploadJob {
+    HWND notify = nullptr;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    std::uint64_t captureNumber = 0;
+    DWORD clipboardSequence = 0;
+    UploadedScreenshot result;
+    std::atomic<bool> finished{false};
+    ~UploadJob() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+};
+
+unsigned __stdcall UploadWorker(void* data) {
+    const std::unique_ptr<std::shared_ptr<UploadJob>> owner(
+        static_cast<std::shared_ptr<UploadJob>*>(data));
+    auto& task = **owner;
+    task.result = UploadScreenshot(task.file);
+    CloseHandle(task.file);
+    task.file = INVALID_HANDLE_VALUE;
+    task.finished.store(true, std::memory_order_release);
+    PostMessageW(task.notify, UploadMessage, 0, 0);
+    return 0;
+}
 
 struct ScrollSession {
     RECT area{};
@@ -350,6 +379,13 @@ std::wstring NewFilename(std::wstring name, const std::wstring& title, unsigned 
 }
 
 bool SaveJobImage(SaveJob& job) {
+    if (job.uploadOnly) {
+        wchar_t folder[MAX_PATH]{}, file[MAX_PATH]{};
+        const DWORD length = GetTempPathW(MAX_PATH, folder);
+        if (!length || length >= MAX_PATH || !GetTempFileNameW(folder, L"Vyr", 0, file)) return false;
+        job.savedPath = file;
+        return SaveImageAs(job.source(), file, job.options);
+    }
     if (job.path.empty()) return SaveImage(job.source(), job.folder, job.name, job.options, &job.savedPath);
     if (!SaveImageAs(job.source(), job.path, job.options)) return false;
     job.savedPath = job.path;
@@ -410,6 +446,13 @@ private:
     std::deque<std::unique_ptr<SaveJob>> pending_;
     std::unique_ptr<SaveJob> saving_, failedSave_;
     std::wstring lastSaved_;
+    UINT_PTR uploadEpoch_ = 1;
+    std::shared_ptr<UploadJob> upload_;
+    std::deque<std::shared_ptr<UploadJob>> pendingUploads_;
+    std::deque<UploadedScreenshot> uploadHistory_;
+    void queueUpload(const SaveJob& job);
+    void startUpload();
+    void completeUpload();
     bool saveFailed_ = false;
     ClipboardState clipboardState_ = ClipboardState::Idle;
     Recorder recorder_;
@@ -558,6 +601,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.language=static_cast<Language>(ReadNumber(language,0,0,2));
     candidate.copy = setting(L"Copy", L"1") == L"1";
     candidate.save = setting(L"Save", L"1") == L"1";
+    candidate.upload = setting(L"UploadScreenshots", L"0") == L"1";
     candidate.right = setting(L"RightButton", L"1") == L"1";
     candidate.notify = setting(L"Notifications", L"0") == L"1";
     candidate.startup = setting(L"Startup", L"0") == L"1";
@@ -690,6 +734,7 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"Language", std::to_wstring(static_cast<int>(settings.language)));
     add(L"Copy", settings.copy ? L"1" : L"0");
     add(L"Save", settings.save ? L"1" : L"0");
+    add(L"UploadScreenshots", settings.upload ? L"1" : L"0");
     add(L"RightButton", settings.right ? L"1" : L"0");
     add(L"Notifications", settings.notify ? L"1" : L"0");
     add(L"Startup", settings.startup ? L"1" : L"0");
@@ -842,6 +887,10 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
     if (!candidate.advanced.keepUnsaved || (lastCapturePixels_ &&
         lastCapturePixels_->bytes() > std::size_t(candidate.advanced.memoryMiB) * 1024 * 1024))
         lastCapturePixels_.reset();
+    if (settings_.upload != candidate.upload) {
+        ++uploadEpoch_;
+        pendingUploads_.clear();
+    }
     settings_ = candidate;
     UiLanguage = settings_.language;
     updateTray();
@@ -1209,7 +1258,8 @@ void App::output(Image image, EditorResult result) {
     const bool copy = result == EditorResult::Copy || (result == EditorResult::Captured && profile.copy);
     const bool save = result == EditorResult::Save || result == EditorResult::SaveAs ||
                       (result == EditorResult::Captured && profile.save);
-    if (!copy && !save && !allowCache) return;
+    const bool upload = capture && settings_.upload;
+    if (!copy && !save && !upload && !allowCache) return;
     const int width = options.exportWidth ? options.exportWidth : std::max(1, MulDiv(image.width, options.exportSize, 100));
     if (width != image.width) {
         auto resized = ResizeImage(image, width, std::max(1, MulDiv(image.height, width, image.width)));
@@ -1248,7 +1298,7 @@ void App::output(Image image, EditorResult result) {
         clipboardRetries_ = 8;
         tryClipboard();
     }
-    if (save) {
+    if (save || upload) {
         auto job = std::make_unique<SaveJob>();
         job->image = std::move(image);
         job->shared = std::move(shared);
@@ -1263,6 +1313,11 @@ void App::output(Image image, EditorResult result) {
         job->name = NewFilename(options.filename, windowTitle_, ++fileCounter_, now);
         job->path = std::move(path);
         job->captureNumber = capture ? captureNumber_ : 0;
+        job->uploadOnly = !save;
+        if (upload) {
+            job->uploadEpoch = uploadEpoch_;
+            job->clipboardSequence = GetClipboardSequenceNumber();
+        }
         job->options = outputOptions;
         job->notify = hwnd_;
         enqueue(std::move(job));
@@ -1322,6 +1377,13 @@ void App::completeSave(bool notify) {
 }
 
 void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
+    if (result->uploadOnly) {
+        if (notify && settings_.upload && result->uploadEpoch == uploadEpoch_) {
+            if (result->saved) queueUpload(*result);
+            else report(Tr(L"Could not prepare the screenshot for upload."), true);
+        }
+        return;
+    }
     lastSaveError_ = result->error;
     saveFailed_ = !result->saved;
     if (saveFailed_) {
@@ -1349,6 +1411,62 @@ void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
         auto message = std::wstring(Tr(L"Screenshot saved.")) + L" " + lastSaved_;
         report(message.c_str());
     }
+    if (notify && settings_.upload && result->uploadEpoch == uploadEpoch_) queueUpload(*result);
+}
+
+void App::queueUpload(const SaveJob& job) {
+    if (pendingUploads_.size() >= 8) {
+        report(Tr(L"The upload queue is full. This screenshot was not uploaded."), true);
+        return;
+    }
+    auto task = std::make_shared<UploadJob>();
+    const DWORD flags = FILE_FLAG_SEQUENTIAL_SCAN | (job.uploadOnly ? FILE_FLAG_DELETE_ON_CLOSE : 0);
+    task->file = CreateFileW(job.savedPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, flags, nullptr);
+    if (task->file == INVALID_HANDLE_VALUE) {
+        report(Tr(L"Could not open the screenshot for upload."), true);
+        return;
+    }
+    task->notify = hwnd_;
+    task->captureNumber = job.captureNumber;
+    task->clipboardSequence = job.clipboardSequence;
+    pendingUploads_.push_back(std::move(task));
+    startUpload();
+}
+
+void App::startUpload() {
+    while (!upload_ && !pendingUploads_.empty()) {
+        auto task = std::move(pendingUploads_.front());
+        pendingUploads_.pop_front();
+        auto* workerData = new std::shared_ptr<UploadJob>(task);
+        const auto thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, UploadWorker, workerData, 0, nullptr));
+        if (thread) {
+            CloseHandle(thread);
+            upload_ = std::move(task);
+        } else {
+            delete workerData;
+            report(Tr(L"Could not start the screenshot upload."), true);
+        }
+    }
+}
+
+void App::completeUpload() {
+    if (!upload_ || !upload_->finished.load(std::memory_order_acquire)) return;
+    auto task = std::move(upload_);
+    if (task->result.link.empty()) {
+        auto error = std::wstring(Tr(L"Screenshot upload failed."));
+        if (task->result.status) error += L" (HTTP " + std::to_wstring(task->result.status) + L")";
+        report(error.c_str(), true);
+    } else {
+        uploadHistory_.push_front(std::move(task->result));
+        if (uploadHistory_.size() > 8) uploadHistory_.pop_back();
+        const bool copied = settings_.upload && task->captureNumber == captureNumber_ && !clipboard_ &&
+            task->clipboardSequence == GetClipboardSequenceNumber() && CopyText(hwnd_, uploadHistory_.front().link);
+        if (!copied || settings_.notify)
+            report(Tr(copied ? L"Screenshot uploaded. Link copied to the clipboard."
+                             : L"Screenshot uploaded. Copy its link from the tray."));
+    }
+    startUpload();
 }
 
 void App::showOutputStatus() {
@@ -1369,6 +1487,11 @@ void App::showOutputStatus() {
     if (!lastSaved_.empty()) status += L"\n" + lastSaved_;
     if (failedSave_) status += L"\n\n" + std::wstring(Tr(L"Retry last save is available in the tray."));
     if (!lastVideo_.empty()) status += L"\n\n" + std::wstring(Tr(L"Video saved")) + L"\n" + lastVideo_;
+    if (upload_ || !pendingUploads_.empty()) {
+        status += L"\n\n" + std::wstring(Tr(L"Screenshots waiting for upload"));
+        status += L" " + std::to_wstring(pendingUploads_.size() + bool(upload_));
+    }
+    if (!uploadHistory_.empty()) status += L"\n\n" + uploadHistory_.front().link;
     MessageBoxW(hwnd_, status.c_str(), Tr(L"Capture status"), MB_OK | MB_ICONINFORMATION);
 }
 
@@ -1719,7 +1842,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffVyriz 4.7.0\r\n";
+    std::wstring data = L"\ufeffVyriz 4.8.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1757,7 +1880,8 @@ void App::settingsTransfer(bool save) {
         report(Tr(L"Choose a settings file exported by Vyriz."), true);
         return;
     }
-    const auto selected = loadSettings(path);
+    auto selected = loadSettings(path);
+    selected.upload = settings_.upload;
     std::wstring problem;
     if (!applySettings(selected, problem) || !problem.empty())
         MessageBoxW(hwnd_, problem.c_str(), Tr(L"Settings · Vyriz"), MB_ICONINFORMATION);
@@ -2056,6 +2180,8 @@ void App::menu() {
     constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
     constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
     constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
+    constexpr int uploadBase = 80;
+    const auto uploads = uploadHistory_;
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
     };
@@ -2126,6 +2252,14 @@ void App::menu() {
         if (!pinned(Action::ReadText)) action(tools, Action::ReadText, L"Recognize text (OCR)");
         separator(tools);
         add(tools, statusItem, L"Capture status");
+        if (!uploads.empty()) {
+            const auto uploaded = submenu(tools, L"Recent uploads");
+            for (std::size_t i = 0; i < uploads.size(); ++i) {
+                const auto file = popup.menu.submenu(uploaded, uploads[i].link.c_str());
+                add(file, uploadBase + int(i) * 2, L"Copy link");
+                add(file, uploadBase + int(i) * 2 + 1, L"Copy deletion link");
+            }
+        }
         add(tools, videoSettingsItem, L"Recording settings");
         const HMENU maintenance = submenu(tools, L"Maintenance");
         add(maintenance, exportItem, L"Export settings…");
@@ -2154,6 +2288,17 @@ void App::menu() {
     } else if (choice == stopVideoItem) stopRecording();
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == statusItem) showOutputStatus();
+    else if (choice >= uploadBase && std::size_t((choice - uploadBase) / 2) < uploads.size()) {
+        const auto index = choice - uploadBase;
+        const auto& uploaded = uploads[index / 2];
+        if (!CopyText(hwnd_, index % 2 ? uploaded.deleteLink : uploaded.link))
+            report(Tr(L"Could not copy the link. Another app may be using the clipboard."), true);
+        else {
+            KillTimer(hwnd_, ClipboardTimer);
+            clipboard_.reset();
+            clipboardState_ = ClipboardState::Copied;
+        }
+    }
     else if (choice == updateItem) checkUpdate(true);
     else if (choice == retryItem) retrySave();
     else if (choice == ShowLastVideo || choice == ShowLastScreenshot) {
@@ -2230,9 +2375,11 @@ constexpr int HighlightFields[] = {
     IDC_HIGHLIGHT_PREVIEW, IDC_HIGHLIGHT_HINT,
 };
 
+constexpr int UploadFields[] = {IDC_UPLOAD, IDC_UPLOAD_PUBLIC, IDC_UPLOAD_CLIPBOARD};
+
 constexpr std::pair<int, const wchar_t*> SettingsPages[]{
     {IDC_PAGE_CAPTURE, L"Capture"}, {IDC_PAGE_HOTKEYS, L"Hotkeys"}, {IDC_PAGE_IMAGE, L"Image"},
-    {IDC_PAGE_STYLE, L"Appearance"}, {IDC_PAGE_FONTS, L"Fonts"}, {IDC_PAGE_HIGHLIGHT, L"Highlight"},
+    {IDC_PAGE_STYLE, L"Appearance"}, {IDC_PAGE_FONTS, L"Fonts"}, {IDC_PAGE_HIGHLIGHT, L"Highlight"}, {IDC_PAGE_UPLOAD, L"Upload"},
 };
 
 void ShowSettingsPage(HWND window, int page) {
@@ -2249,6 +2396,7 @@ void ShowSettingsPage(HWND window, int page) {
     show(IDC_PAGE_STYLE, StyleFields);
     show(IDC_PAGE_FONTS, FontFields);
     show(IDC_PAGE_HIGHLIGHT, HighlightFields);
+    show(IDC_PAGE_UPLOAD, UploadFields);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
@@ -3103,6 +3251,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         const auto& settings = app->settings_;
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_UPLOAD, settings.upload ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_RIGHT, settings.right ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_NOTIFY, settings.notify ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_STARTUP, settings.startup ? BST_CHECKED : BST_UNCHECKED);
@@ -3189,7 +3338,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_PAGE_IMAGE:
         case IDC_PAGE_STYLE:
         case IDC_PAGE_FONTS:
-        case IDC_PAGE_HIGHLIGHT:
+        case IDC_PAGE_HIGHLIGHT: case IDC_PAGE_UPLOAD:
             app->settingsPage_ = LOWORD(wparam);
             ShowSettingsPage(window, app->settingsPage_);
             return TRUE;
@@ -3345,6 +3494,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             update.language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
             update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
             update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
+            update.upload = IsDlgButtonChecked(window, IDC_UPLOAD) == BST_CHECKED;
             update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
             update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
             update.startup = IsDlgButtonChecked(window, IDC_STARTUP) == BST_CHECKED;
@@ -3407,8 +3557,10 @@ void App::shutdown() {
     CloseEditor();
     endScroll(false);
     if (settingsWindow_) DestroyWindow(settingsWindow_);
+    pendingUploads_.clear();
     completeSave(false);
     for (const auto& item : pending_) {
+        if (item->uploadOnly) continue;
         if (!SaveJobImage(*item))
             report(Tr(L"Could not save one of the last screenshots."), true);
         else if (!item->path.empty()) history_.remember(item->savedPath);
@@ -3531,6 +3683,9 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         endScroll(false);
         lastRegion_ = {};
         exactSlot_ = -1;
+        return 0;
+    case UploadMessage:
+        completeUpload();
         return 0;
     case SaveMessage:
         if (saving_ && saving_->sequence == wparam) {

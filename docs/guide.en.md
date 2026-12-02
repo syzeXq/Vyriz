@@ -1,14 +1,20 @@
-# Vyriz 4.7.0 user guide
+# Vyriz 4.8.0 user guide
 
 ## Install and set up
 
-Download the ZIP, extract it to a folder you can keep, and run `Vyriz-x64.exe` on 64-bit Windows 10 or `Vyriz-x86.exe` on 32-bit Windows 10. The welcome dialog offers English, Ukrainian and Russian. Choose Dark, Light or System, then select **Use these settings** or **Customize**. The defaults are English and Dark. To change them later, open **Settings** from the tray icon next to the clock. Double-clicking the icon also opens settings.
+Download the ZIP, extract it to a folder you can keep, and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11, or `Vyriz-x86.exe` on 32-bit Windows 10. The welcome dialog offers English, Ukrainian and Russian. Choose Dark, Light or System, then select **Use these settings** or **Customize**. The defaults are English and Dark. To change them later, open **Settings** from the tray icon next to the clock. Double-clicking the icon also opens settings.
 
 The default destination is **Pictures → Vyriz**. **Settings → Capture** controls whether to save to disk, copy to the clipboard, show save notifications, start with Windows, and capture with a right-drag. Copy and save are independent. If right-drag is disabled, use **Region** and drag with the left button.
 
 The main tray menu follows the app’s Dark, Light or System appearance. Open **Capture modes** for the other ways to take a screenshot. **Recent captures** lists files and includes the shortcuts to the output folder and the latest video. **Tools** contains image and project opening, comparisons, sensitive-data review, capture status, recording settings and maintenance.
 
 If you are updating from Kadr, exit it before launching Vyriz. Your preferences, shortcuts and save location carry over. Vyriz opens existing **.kadr** projects and uses **.vyriz** for new projects.
+
+## Upload screenshots
+
+Open **Settings → Upload** and enable **Automatically upload screenshots to kappalol.com**, then save. The option starts off. Once enabled, Vyriz uploads completed captures in the background. You can set local saving and image clipboard output separately. Captures use the selected output format and size. Vyriz copies the newest link if the clipboard has stayed unchanged, so a slow upload won't overwrite a newer copy.
+
+Open **Tray → Tools → Recent uploads** to copy a link or its deletion link from the last eight uploads this session. Anyone with the image link can open the file. Open the deletion link yourself to remove the file from the service. The service accepts files up to 100 MiB. When the queue is full, Vyriz reports the upload was skipped. Local output follows your capture settings.
 
 ## Update Vyriz
 

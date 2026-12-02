@@ -1,14 +1,13 @@
 VYRIZ-UPDATE-1
-4.7.0
-x86 @app Vyriz-x86.exe 832512 e0e7a1fcbe6e371a3c8921b6c68993201864c950398a2044a2bc28723af722a7
+4.8.0
+x86 @app Vyriz-x86.exe 852480 9b7f1ac2989af37efa455d8096d25b4707003f3e4ba350e2f1cd7727a28a5c49
 x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 743424 74118c38a40a077c1dc9b1e63980d3cd27079ae306313962b4ae6f9466af4366
+x64 @app Vyriz-x64.exe 763392 27d60db3c1c21b48cedfc9961d1e444774119f3cd149dfd76b140801a1c0da45
 x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
 
-New settings and window capture
+Share screenshots by link
 
-• Capture works while Vyriz settings are open.
-• Press Print Screen and hover a window or native Windows control. Right-click once to capture the highlighted bounds. Right-drag still selects a free region.
-• Settings → Highlight controls the dashed outline, fill, and their independent opacities. The preview guides stay out of the saved image.
-• Settings has sidebar navigation and separate Settings, Tray menu, Toolbar and Annotation fonts. Choose an installed family or a TTF/OTF file.
-• Settings → Appearance offers 20 color palettes, including Black and white, Minimal, Dracula, Nord, Tokyo Night, and Catppuccin.
+• Enable Settings → Upload to send completed screenshots to kappalol.com in the background. Uploads start off on new and upgraded installations.
+• The latest link is copied to the clipboard when it is still safe to replace the contents. Tools → Recent uploads in the tray keeps links and deletion links for the current session.
+• Upload independently of local saving, with a bounded queue and no extra runtime dependencies.
+• Windows 10 and 11 use automatic system proxy resolution and native WinHTTP. Windows 11 can use TLS 1.3 and Windows 10 remains compatible with TLS 1.2.

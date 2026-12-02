@@ -9,6 +9,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $probePath = (Resolve-Path $Probe).Path
 $PackageDir = (Resolve-Path $PackageDir).Path
+$packageExe = Join-Path $PackageDir "Vyriz-$Arch.exe"
+$packageVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($packageExe).ProductVersion
+if ($packageVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a versioned Vyriz executable in the test package' }
 $utf8 = [Text.UTF8Encoding]::new($false)
 $nl = [string][char]10
 $profileDir = Join-Path $env:LOCALAPPDATA 'Kadr'
@@ -50,10 +53,10 @@ function Write-Fixture([string]$Dir, [bool]$Broken) {
     [IO.File]::WriteAllText((Join-Path $stage '1.bin'), 'new nested payload', $utf8)
     $app = Join-Path $stage '3.bin'
     if ($Broken) { [IO.File]::WriteAllText($app, 'bad executable', $utf8) }
-    else { Copy-Item -LiteralPath (Join-Path $PackageDir "Vyriz-$Arch.exe") -Destination $app }
+    else { Copy-Item -LiteralPath $packageExe -Destination $app }
     $rows = @(
         'VYRIZ-UPDATE-1',
-        '4.7.0',
+        $packageVersion,
         (File-Row 'Vyriz-files/levels.txt' 'levels.txt' (Join-Path $stage '0.bin')),
         (File-Row 'Vyriz-files/addons/new.txt' 'new.txt' (Join-Path $stage '1.bin')),
         (File-Row "recorder-$Arch.exe" "recorder-$Arch.exe" (Join-Path $Dir "recorder-$Arch.exe")),
@@ -109,7 +112,7 @@ try {
                 throw 'New file was not rolled back'
             }
         } else {
-            Wait-Until { (Same-File $exe (Join-Path $PackageDir "Vyriz-$Arch.exe")) -and
+            Wait-Until { (Same-File $exe $packageExe) -and
                 !(Test-Path -LiteralPath (Join-Path $stage 'journal')) } 50 'verified executable installed and acknowledged'
             if ($case -eq 'success') {
                 if ((Get-Content -LiteralPath (Join-Path $dir 'Vyriz-files/levels.txt') -Raw) -ne 'changed payload' -or
