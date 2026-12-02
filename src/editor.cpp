@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -739,8 +740,12 @@ struct Editor {
     Image original, rendered;
     AdvancedOptions options;
     Appearance appearance;
-    std::vector<RECT> windows;
-    RECT windowHighlight{}, loupeBox{};
+    struct WindowTarget { HWND window; RECT area; };
+    std::vector<WindowTarget> windows;
+    RECT windowHighlight{}, clickTarget{}, loupeBox{};
+    POINT clickStart{};
+    bool exceededClickSlop = false;
+    std::optional<HighlightPainter> highlightPainter;
     POINT loupeSource{};
     bool project = false, windowed = false;
     POINT viewport{}, panAnchor{}, panOrigin{};
@@ -1013,6 +1018,8 @@ struct Editor {
 
         if (pickingColor) hint = Tr(L"Click a pixel to pick its color · Esc cancels");
         else if (originalPreview()) hint = Tr(L"Original preview");
+        else if (canHighlight() && !IsRectEmpty(&windowHighlight))
+            hint = Tr(L"Right-click captures the highlighted area");
         if (twoLines) {
             label.bottom = label.top + scale(19);
             guide.top = label.bottom;
@@ -1068,6 +1075,48 @@ struct Editor {
         shownMeter = next;
         measured = {Width(area), Height(area)};
         if (!IsRectEmpty(&dirty)) redrawCanvas(dirty);
+    }
+
+    bool canHighlight() const {
+        return mode == Mode::Inline && !project && !windowed && options.highlight.enabled;
+    }
+
+    RECT windowAt(POINT point, bool controls) const {
+        const auto found = std::find_if(windows.begin(), windows.end(), [point](const auto& item) {
+            return PtInRect(&item.area, point);
+        });
+        if (found == windows.end()) return {};
+        RECT result = found->area;
+        if (!controls) return result;
+        HWND target = found->window;
+        const POINT desktop{point.x + screen.left, point.y + screen.top};
+        for (int depth = 0; depth < 8; ++depth) {
+            POINT local = desktop;
+            if (!ScreenToClient(target, &local)) break;
+            const HWND child = ChildWindowFromPointEx(target, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+            if (!child || child == target) break;
+            RECT region{}, clipped{};
+            if (!GetWindowRect(child, &region)) break;
+            OffsetRect(&region, -screen.left, -screen.top);
+            if (!IntersectRect(&clipped, &result, &region) || Width(clipped) < 5 || Height(clipped) < 5 ||
+                !PtInRect(&clipped, point)) break;
+            result = clipped;
+            target = child;
+        }
+        return result;
+    }
+
+    void setWindowHighlight(RECT next) {
+        if (EqualRect(&windowHighlight, &next)) return;
+        const auto old = windowHighlight;
+        windowHighlight = next;
+        redrawCanvas(old);
+        redrawCanvas(next);
+        InvalidateRect(hwnd, &footer, FALSE);
+        if (!IsRectEmpty(&next)) {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+        }
     }
 
     void paintSelection(HDC dc, RECT selection) const {
@@ -1332,6 +1381,11 @@ struct Editor {
                      invalid.left, invalid.top, SRCCOPY);
 
         if (drawing) renderMark(dc, active);
+        if (canHighlight() && !IsRectEmpty(&windowHighlight) &&
+            !selecting && !drawing && !manipulating && !panning && !originalPreview() && !pickingColor) {
+            if (!highlightPainter) highlightPainter.emplace(options.highlight);
+            highlightPainter->draw(dc, windowHighlight);
+        }
         const RECT guide = mode == Mode::Exact ? exactRegion : mode == Mode::WindowPick ? windowHighlight
                                                : selecting ? area : crop;
         paintSelection(dc, guide);
@@ -2086,14 +2140,20 @@ struct Editor {
             return;
         }
         if (originalPreview()) return;
+        const auto pointer = point;
+        const bool overPanel = !hidden && PtInRect(&panel, pointer);
         point = canvasPoint(point);
         if (mode == Mode::WindowPick && !right) {
-            move(point);
-            if (!IsRectEmpty(&windowHighlight)) finish(EditorResult::Captured, windowHighlight);
+            const auto target = windowAt(point, false);
+            if (!IsRectEmpty(&target)) finish(EditorResult::Captured, target);
             return;
         }
+        clickTarget = right && canHighlight() && !overPanel ? windowAt(point, options.highlight.controls) : RECT{};
+        clickStart = pointer;
+        exceededClickSlop = false;
+        if (canHighlight()) setWindowHighlight({});
         const bool chooseWithEditor = mode == Mode::Inline &&
-            ((right && rightButton) || (!right && tool == Tool::Region));
+            ((right && (rightButton || !IsRectEmpty(&clickTarget))) || (!right && tool == Tool::Region));
         if ((!right && choosing) || chooseWithEditor) {
             if (!IsRectEmpty(&crop)) redrawCanvas(crop);
             if (selected != NoLayer) invalidateElement(selectedBounds);
@@ -2140,15 +2200,14 @@ struct Editor {
             updateViewport();
             return;
         }
+        if (selecting && selectingWithRight && canHighlight()) {
+            exceededClickSlop = exceededClickSlop || std::abs(point.x - clickStart.x) >= std::max(2, GetSystemMetrics(SM_CXDRAG)) ||
+                                                  std::abs(point.y - clickStart.y) >= std::max(2, GetSystemMetrics(SM_CYDRAG));
+            if (!rightButton) return;
+        }
         if (selecting || drawing || manipulating) point = canvasPoint(point);
         if (mode == Mode::WindowPick) {
-            const auto old = windowHighlight;
-            const auto window = std::find_if(windows.begin(), windows.end(), [point](const RECT& r) { return PtInRect(&r, point); });
-            windowHighlight = window == windows.end() ? RECT{} : *window;
-            if (!EqualRect(&old, &windowHighlight)) {
-                InvalidateRect(hwnd, &old, FALSE);
-                InvalidateRect(hwnd, &windowHighlight, FALSE);
-            }
+            setWindowHighlight(windowAt(canvasPoint(point), false));
         } else if (manipulating) {
             previewManipulation(point);
         } else if (selecting) {
@@ -2201,11 +2260,17 @@ struct Editor {
             RECT dirty = active.tool == Tool::Pen ? before : Unite(before, Normalized(active.start, point));
             InflateRect(&dirty, 18 + size * 2, 18 + size * 2);
             redrawCanvas(dirty);
-        } else if (!hidden && !buttons.empty()) {
-            const auto it = std::find_if(buttons.begin(), buttons.end(),
-                                         [&point](const Button& button) { return PtInRect(&button.rect, point); });
-            const int next = it == buttons.end() ? -1 : static_cast<int>(it - buttons.begin());
-            setHover(next);
+        } else {
+            if (canHighlight()) {
+                const bool overPanel = !hidden && PtInRect(&panel, point);
+                setWindowHighlight(overPanel || originalPreview() || pickingColor ? RECT{} :
+                                   windowAt(canvasPoint(point), options.highlight.controls));
+            }
+            if (!hidden && !buttons.empty()) {
+                const auto it = std::find_if(buttons.begin(), buttons.end(),
+                                             [&point](const Button& button) { return PtInRect(&button.rect, point); });
+                setHover(it == buttons.end() ? -1 : static_cast<int>(it - buttons.begin()));
+            }
         }
     }
 
@@ -2226,9 +2291,11 @@ struct Editor {
             loupeBox = {};
             updateMeasurement();
             ReleaseCapture();
-            const RECT chosen = area;
+            const bool click = right && !exceededClickSlop && !IsRectEmpty(&clickTarget);
+            const RECT chosen = click ? clickTarget : area;
+            clickTarget = {};
             area = {};
-            if (Width(chosen) < 2 || Height(chosen) < 2) {
+            if ((right && !rightButton && !click) || Width(chosen) < 2 || Height(chosen) < 2) {
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return;
             }
@@ -2286,7 +2353,8 @@ struct Editor {
 
 BOOL CALLBACK CollectWindow(HWND window, LPARAM data) {
     auto& state = *reinterpret_cast<Editor*>(data);
-    if (!IsWindowVisible(window) || IsIconic(window) || window == GetShellWindow()) return TRUE;
+    if (!IsWindowVisible(window) || IsIconic(window) || window == GetShellWindow() ||
+        (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TRANSPARENT)) return TRUE;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
         return TRUE;
@@ -2296,7 +2364,7 @@ BOOL CALLBACK CollectWindow(HWND window, LPARAM data) {
     if (!IntersectRect(&visible, &region, &state.screen) || Width(visible) <= 4 || Height(visible) <= 4)
         return TRUE;
     OffsetRect(&visible, -state.screen.left, -state.screen.top);
-    state.windows.push_back(visible);
+    state.windows.push_back({window, visible});
     return TRUE;
 }
 
@@ -2334,7 +2402,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_DROPFILES: state->dropFile(reinterpret_cast<HDROP>(wparam)); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: state->paint(); return 0;
-    case WM_MOUSELEAVE: state->setHover(-1); return 0;
+    case WM_MOUSELEAVE: state->setHover(-1); state->setWindowHighlight({}); return 0;
     case WM_MOUSEMOVE: state->move(point); return 0;
     case WM_TIMER:
         if (wparam == MeasureTimer) { state->updateMeasurement(); return 0; }
@@ -2538,9 +2606,8 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
             return;
         }
     }
-    if (mode == Mode::WindowPick) {
+    if (mode == Mode::WindowPick || state->canHighlight())
         EnumWindows(CollectWindow, reinterpret_cast<LPARAM>(state.get()));
-    }
 
     WNDCLASSEXW type{};
     type.cbSize = sizeof(type);
@@ -2588,6 +2655,10 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     if (!state->hwnd) return;
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
+    if (state->canHighlight() || mode == Mode::WindowPick) {
+        POINT pointer{};
+        if (GetCursorPos(&pointer) && ScreenToClient(hwnd, &pointer)) state->move(pointer);
+    }
     UpdateWindow(hwnd);
 }
 

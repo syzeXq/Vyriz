@@ -1,4 +1,4 @@
-# Vyriz 4.6.0 user guide
+# Vyriz 4.7.0 user guide
 
 ## Install and set up
 
@@ -32,6 +32,12 @@ Install 4.5 once from the ZIP if you are using 4.4 or earlier. Updates after tha
 The tray menu also offers **Window under pointer** to outline a window before you click, **Monitor under pointer** to capture a single display, and **Repeat last region** to capture new pixels from the previous coordinates in the current session. The window modes capture what is visible in the window bounds. Move other windows out of the way before capturing.
 
 Press **Esc** to cancel and **Tab** to hide or reveal the editor toolbar. The selection frame shows its pixel dimensions. In **Settings → Advanced**, enable the selection magnifier, include the cursor in still captures, or set a delay of 2, 5 or 10 seconds. Cancel a pending capture from the tray menu. For delayed active-window capture, Vyriz uses the window that was active when you pressed the shortcut.
+
+### Capture a highlighted window or control
+
+Press **Print Screen**, move over a window and right-click once when it is highlighted. The screenshot uses the selected bounds. You can still right-drag any area when right-drag capture is enabled. Capture also works while the Vyriz settings window is open.
+
+In **Settings → Highlight**, toggle the feature, include native Windows controls, and choose the outline and fill colors and their separate opacity values. The dashed outline and tint are preview guides. They stay out of the screenshot. Apps that draw their own interface, such as web browsers, can be captured as whole windows when their contents are unavailable as native controls.
 
 ### Hotkeys and profiles
 
@@ -115,6 +121,12 @@ Choose **Review sensitive data** in the OCR window or editor. You can also choos
 Use **Copy redacted image** or **Save redacted PNG** to share a flattened copy with the checked areas covered. OCR uses local Windows components. Vyriz removes the temporary image and result files after recognition.
 
 [Microsoft’s Windows OCR language instructions](https://learn.microsoft.com/en-us/windows/powertoys/text-extractor#supported-languages)
+
+## Settings layout and fonts
+
+Use the sidebar to switch between **Capture**, **Hotkeys**, **Image**, **Appearance**, **Fonts** and **Highlight**. The **Fonts** page has separate choices for the settings window, tray menu, editor toolbar and annotations. Choose an installed family or a **TTF / OTF** file. The settings window previews its font immediately. Click **Save** to apply it and use the tray font the next time you open the menu. **Reset interface fonts** restores the settings and tray defaults.
+
+In **Settings → Appearance → Color palette**, choose from 20 presets. **Black and white** uses a black surface and white accent. **Minimal** and **Minimal Dark** are neutral alternatives. The collection also includes adaptations of Dracula, Nord, Tokyo Night, Catppuccin, GitHub and Solarized. Selection previews immediately. Use **Accent** or **Panel color** to adjust it, and **Save** to apply it.
 
 ## Appearance, memory and portable settings
 

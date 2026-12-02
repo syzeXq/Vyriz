@@ -1,13 +1,14 @@
 VYRIZ-UPDATE-1
-4.6.0
-x86 @app Vyriz-x86.exe 812032 6cfcee53d1c9cccb97d54ee1e9d857c2fa2504955b7939770e79784d3fa8d549
+4.7.0
+x86 @app Vyriz-x86.exe 832512 e0e7a1fcbe6e371a3c8921b6c68993201864c950398a2044a2bc28723af722a7
 x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 723456 db53cc50aff3f8115f5e25ec5b622c178e4e4da457cb38bcdbfc70bb1b7e3b05
+x64 @app Vyriz-x64.exe 743424 74118c38a40a077c1dc9b1e63980d3cd27079ae306313962b4ae6f9466af4366
 x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
 
-Capture history and quick access
+New settings and window capture
 
-• Open Recent captures → Capture history to search saved images by name, path or date. Select an image to preview it or mark it as a favorite.
-• Tools → Open clipboard image opens the clipboard as its own canvas. A shortcut can be assigned in Capture settings.
-• Tools → Drop an image opens a drop window. A file dropped directly on an open editor is added as a movable layer.
-• Settings → Appearance → Tray commands lets you choose the three quick actions on the main menu.
+• Capture works while Vyriz settings are open.
+• Press Print Screen and hover a window or native Windows control. Right-click once to capture the highlighted bounds. Right-drag still selects a free region.
+• Settings → Highlight controls the dashed outline, fill, and their independent opacities. The preview guides stay out of the saved image.
+• Settings has sidebar navigation and separate Settings, Tray menu, Toolbar and Annotation fonts. Choose an installed family or a TTF/OTF file.
+• Settings → Appearance offers 20 color palettes, including Black and white, Minimal, Dracula, Nord, Tokyo Night, and Catppuccin.

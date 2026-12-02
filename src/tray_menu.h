@@ -28,6 +28,7 @@ private:
     HMENU root_ = nullptr;
     HBRUSH background_ = nullptr;
     HFONT font_ = nullptr;
+    PrivateFont fontResource_;
     Palette palette_{};
     int dpi_ = 96;
     std::list<Entry> items_;

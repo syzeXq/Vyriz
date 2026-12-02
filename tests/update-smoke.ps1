@@ -53,7 +53,7 @@ function Write-Fixture([string]$Dir, [bool]$Broken) {
     else { Copy-Item -LiteralPath (Join-Path $PackageDir "Vyriz-$Arch.exe") -Destination $app }
     $rows = @(
         'VYRIZ-UPDATE-1',
-        '4.6.0',
+        '4.7.0',
         (File-Row 'Vyriz-files/levels.txt' 'levels.txt' (Join-Path $stage '0.bin')),
         (File-Row 'Vyriz-files/addons/new.txt' 'new.txt' (Join-Path $stage '1.bin')),
         (File-Row "recorder-$Arch.exe" "recorder-$Arch.exe" (Join-Path $Dir "recorder-$Arch.exe")),

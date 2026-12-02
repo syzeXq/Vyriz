@@ -800,6 +800,144 @@ void Test46(HWND tray, const std::wstring& folder, const std::wstring& config) {
     PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
 }
 
+void RightClick(HWND window, POINT point) {
+    SendMessageW(window, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(point.x, point.y));
+    SendMessageW(window, WM_RBUTTONUP, 0, MAKELPARAM(point.x, point.y));
+}
+
+HWND StartTestCapture(HWND tray) {
+    PostMessageW(tray, WM_HOTKEY, 100, 0);
+    const auto editor = Await(L"Kadr.Editor", nullptr, 4500);
+    Check(editor != nullptr, "Print Screen opens the capture overlay");
+    Pump(120);
+    return editor;
+}
+
+POINT ToCanvas(POINT screen) {
+    return {screen.x - GetSystemMetrics(SM_XVIRTUALSCREEN), screen.y - GetSystemMetrics(SM_YVIRTUALSCREEN)};
+}
+
+void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
+    PostMessageW(tray, WM_APP + 3, 0, 0);
+    auto settings = Await(nullptr, L"Settings · Vyriz");
+    Check(settings != nullptr, "redesigned settings are open");
+    Pump(200);
+    Check(IsWindowVisible(settings) != 0, "settings are visible on the desktop");
+    RECT bounds{};
+    GetWindowRect(settings, &bounds);
+    const POINT origin = ToCanvas({bounds.left + 230, bounds.top + 165});
+    auto editor = StartTestCapture(tray);
+    Drag(editor, true, origin, {origin.x + 79, origin.y + 52});
+    Pump(220);
+    Check(ClipboardRegion(80, 53) && IsWindowVisible(settings),
+          "capture succeeds while the settings window stays open");
+
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_FONTS, 0);
+    Pump(120);
+    Check(IsWindowVisible(GetDlgItem(settings, IDC_SETTINGS_FONT_FILE)) &&
+          IsWindowVisible(GetDlgItem(settings, IDC_TRAY_FONT_FILE)) &&
+          !IsWindowVisible(GetDlgItem(settings, IDC_COPY)), "sidebar switches to separate settings and tray font controls");
+    const auto firstFont = ControlText(settings, IDC_SETTINGS_FONT_FACE);
+    wchar_t windows[MAX_PATH]{};
+    Check(GetWindowsDirectoryW(windows, std::size(windows)) > 0, "Windows fonts directory available");
+    std::wstring font;
+    for (const auto* name : {L"consola.ttf", L"cour.ttf", L"arial.ttf", L"tahoma.ttf"}) {
+        font = std::wstring(windows) + L"\\Fonts\\" + name;
+        if (GetFileAttributesW(font.c_str()) != INVALID_FILE_ATTRIBUTES) break;
+    }
+    Check(GetFileAttributesW(font.c_str()) != INVALID_FILE_ATTRIBUTES, "installed TrueType file exists");
+    const auto fixture = folder + L"\\chosen-test-font.ttf";
+    Check(CopyFileW(font.c_str(), fixture.c_str(), TRUE) != 0, "local font fixture available outside Windows Fonts");
+    font = fixture;
+    PostMessageW(settings, WM_COMMAND, IDC_SETTINGS_FONT_FILE, 0);
+    EnterFilePath(settings, font);
+    for (int i = 0; i < 35 && ControlText(settings, IDC_SETTINGS_FONT_FACE) == firstFont; ++i)
+        Pump(70);
+    Check(ControlText(settings, IDC_SETTINGS_FONT_FACE) != firstFont,
+          "settings font applies live after choosing a file");
+    PostMessageW(settings, WM_COMMAND, IDC_TRAY_FONT_FILE, 0);
+    EnterFilePath(settings, font);
+    Pump(200);
+    SendMessageW(settings, WM_COMMAND, IDOK, 0);
+    Pump(200);
+    wchar_t value[MAX_PATH]{};
+    GetPrivateProfileStringW(L"Kadr", L"SettingsFontFile", L"", value, std::size(value), config.c_str());
+    Check(std::wstring(value) == font, "settings font choice is saved");
+    GetPrivateProfileStringW(L"Kadr", L"TrayFontFile", L"", value, std::size(value), config.c_str());
+    Check(std::wstring(value) == font, "tray font choice is saved independently");
+
+    const auto instance = GetModuleHandleW(nullptr);
+    HWND target = CreateWindowExW(WS_EX_TOPMOST, L"STATIC", L"", WS_POPUP | WS_VISIBLE | SS_WHITERECT,
+                                  180, 285, 330, 220, nullptr, nullptr, instance, nullptr);
+    HWND control = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_WHITERECT,
+                                   65, 50, 133, 70, target, nullptr, instance, nullptr);
+    Check(target && control, "native window and child control created");
+    SetForegroundWindow(target);
+    UpdateWindow(target);
+    UpdateWindow(control);
+    Pump(190);
+    RECT native{};
+    GetWindowRect(control, &native);
+    POINT corner = ToCanvas({native.left, native.top});
+    const POINT inside{corner.x + 54, corner.y + 29};
+    SetCursorPos(native.left + 54, native.top + 29);
+    editor = StartTestCapture(tray);
+    SendMessageW(editor, WM_MOUSEMOVE, 0, MAKELPARAM(inside.x, inside.y));
+    Check(VisiblePixel(editor, corner.x + 3, corner.y) == RGB(255, 0, 0) &&
+          VisiblePixel(editor, corner.x + 9, corner.y) != RGB(255, 0, 0),
+          "custom outline is dashed");
+    const auto tinted = VisiblePixel(editor, inside.x, inside.y);
+    Check(GetGValue(tinted) > GetRValue(tinted) && GetRValue(tinted) > 0,
+          "custom green fill is translucent");
+    RightClick(editor, inside);
+    Pump(200);
+    Check(!IsWindow(editor) && ClipboardRegion(133, 70, 54, 29, 0xffffff),
+          "one right-click captures the exact child control without overlay pixels");
+
+    PostMessageW(tray, WM_APP + 3, 0, 0);
+    settings = Await(nullptr, L"Settings · Vyriz");
+    Check(settings != nullptr, "settings reopened to disable the highlight");
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_STYLE, 0);
+    Pump(120);
+    Check(SendDlgItemMessageW(settings, IDC_PALETTE_PRESET, CB_GETCOUNT, 0, 0) >= 21,
+          "appearance offers a large palette collection");
+    const auto choosePalette = [&](int index) {
+        Check(SendDlgItemMessageW(settings, IDC_PALETTE_PRESET, CB_SETCURSEL, index, 0) == index,
+              "palette selected");
+        SendMessageW(settings, WM_COMMAND, MAKEWPARAM(IDC_PALETTE_PRESET, CBN_SELCHANGE), 0);
+    };
+    choosePalette(2);
+    Check(ControlText(settings, IDC_PANEL_COLOR) == L"Panel #F5F5F2",
+          "Minimal instantly previews its light surface");
+    choosePalette(1);
+    Check(ControlText(settings, IDC_PANEL_COLOR) == L"Panel #000000" &&
+          ControlText(settings, IDC_ACCENT) == L"Accent #FFFFFF",
+          "black-and-white palette uses a pure black surface and white accent");
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_HIGHLIGHT, 0);
+    Pump(120);
+    SendDlgItemMessageW(settings, IDC_HIGHLIGHT_FILL_OPACITY, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"27"));
+    SendDlgItemMessageW(settings, IDC_HIGHLIGHT_ENABLED, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(settings, WM_COMMAND, IDC_HIGHLIGHT_ENABLED, 0);
+    SendMessageW(settings, WM_COMMAND, IDOK, 0);
+    Pump(230);
+    Check(GetPrivateProfileIntW(L"Kadr", L"CaptureHighlight", 1, config.c_str()) == 0 &&
+          GetPrivateProfileIntW(L"Kadr", L"HighlightFillOpacity", 0, config.c_str()) == 27,
+          "highlight switch and opacity persist");
+    Check(GetPrivateProfileIntW(L"Kadr", L"PanelColor", 1, config.c_str()) == 0 &&
+          GetPrivateProfileIntW(L"Kadr", L"Accent", 0, config.c_str()) == 0xffffff,
+          "chosen palette is saved");
+    CheckTrayPalette(tray, RGB(0, 0, 0));
+
+    editor = StartTestCapture(tray);
+    RightClick(editor, inside);
+    Pump(170);
+    Check(IsWindow(editor), "a right-click no longer snaps when the highlight is disabled");
+    Drag(editor, true, inside, {inside.x + 32, inside.y + 22});
+    Pump(170);
+    Check(!IsWindow(editor) && ClipboardRegion(33, 23), "manual right-drag still captures a custom region");
+    DestroyWindow(target);
+}
+
 LRESULT CALLBACK OcrBackdrop(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
     PAINTSTRUCT paint{};
@@ -1016,6 +1154,8 @@ int wmain(int argc, wchar_t** argv) {
                           L"VideoFPS=10\r\nVideoBitrate=600\r\nVideoEncoder=" + std::to_wstring(codec) + L"\r\n";
     if (codec == -3 || codec == -4) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\nFilename=Kadr_{date}_{time}\r\n"
                                 L"OpenClipboard=Ctrl+Alt+V\r\nDropImage=Ctrl+Alt+D\r\nHistory=Ctrl+Alt+H\r\n";
+    if (codec == -5) contents += L"CaptureHighlight=1\r\nHighlightControls=1\r\nHighlightBorder=255\r\n"
+                                L"HighlightFill=65280\r\nHighlightBorderOpacity=100\r\nHighlightFillOpacity=34\r\n";
     HANDLE file = CreateFileW(config.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     Check(file != INVALID_HANDLE_VALUE &&
@@ -1082,6 +1222,7 @@ int wmain(int argc, wchar_t** argv) {
         else Test46(tray, folder, config);
         if (SUCCEEDED(com)) CoUninitialize();
     }
+    else if (codec == -5) Test47(tray, folder, config);
     else if (codec == -2) TestOcr(tray, folder, config, {width, height});
     else if (codec < 0) TestEditor(tray, folder, config);
     else {

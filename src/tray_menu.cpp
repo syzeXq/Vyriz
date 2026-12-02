@@ -12,8 +12,10 @@ TrayMenu::TrayMenu(const Appearance& appearance) : root_(CreatePopupMenu()), pal
     }
     NONCLIENTMETRICSW metrics{};
     metrics.cbSize = sizeof(metrics);
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) {
+        ApplyFontFace(metrics.lfMenuFont, appearance.trayFont, fontResource_);
         font_ = CreateFontIndirectW(&metrics.lfMenuFont);
+    }
     MENUINFO info{sizeof(info), MIM_BACKGROUND, 0, 0, background_, 0, 0};
     if (root_ && background_) SetMenuInfo(root_, &info);
 }

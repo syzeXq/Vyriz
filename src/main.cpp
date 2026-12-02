@@ -392,7 +392,8 @@ private:
     UpdateView updateView_ = UpdateView::Idle;
     std::wstring updateError_, startupNews_;
     bool updateManual_ = false, autoFlow_ = false, updateRestored_ = false, choosingUpdates_ = false;
-    HFONT settingsHeading_ = nullptr;
+    HFONT settingsFont_ = nullptr, settingsHeading_ = nullptr, settingsTitle_ = nullptr;
+    PrivateFont settingsFontResource_;
     bool settingsHighContrast_ = false;
     int settingsPage_ = IDC_PAGE_CAPTURE;
     Appearance appearanceDraft_;
@@ -424,7 +425,7 @@ private:
     int clipboardRetries_ = 0;
     bool trayReady_ = false;
     bool welcomeNeeded_ = false;
-    HBRUSH settingsBrush_ = nullptr;
+    HBRUSH settingsBrush_ = nullptr, settingsRailBrush_ = nullptr;
     Palette settingsPalette_{};
     bool exiting_ = false;
     bool reviewingOcr_ = false;
@@ -504,6 +505,9 @@ private:
     Settings loadSettings(const std::wstring& path) const;
     bool writeSettings(const Settings& settings, const std::wstring& path = {});
     void showSettings();
+    void refreshSettingsStyle(HWND window);
+    void refreshSettingsFonts(HWND window);
+    void releaseSettingsFonts();
     bool applySettings(const Settings& candidate, std::wstring& problem);
     bool setBindings(const std::vector<Binding>& desired, std::wstring& problem);
     void addTray();
@@ -587,9 +591,18 @@ Settings App::loadSettings(const std::wstring& path) const {
     appearance.penSize = ReadNumber(setting(L"PenSize", L"4"), 4, 1, 28);
     appearance.toolbarFont = {setting(L"ToolbarFont", DefaultFont), setting(L"ToolbarFontFile", L"")};
     appearance.textFont = {setting(L"TextFont", DefaultFont), setting(L"TextFontFile", L"")};
+    appearance.settingsFont = {setting(L"SettingsFont", DefaultFont), setting(L"SettingsFontFile", L"")};
+    appearance.trayFont = {setting(L"TrayFont", L""), setting(L"TrayFontFile", L"")};
     for (std::size_t i = 0; i < candidate.keys.size(); ++i)
         candidate.keys[i] = setting(Actions[i].setting, Actions[i].defaultKey);
     auto& options = candidate.advanced;
+    auto& highlight = options.highlight;
+    highlight.enabled = setting(L"CaptureHighlight", L"1") == L"1";
+    highlight.controls = setting(L"HighlightControls", L"1") == L"1";
+    highlight.border = ReadColor(setting(L"HighlightBorder", L""), highlight.border);
+    highlight.fill = ReadColor(setting(L"HighlightFill", L""), highlight.fill);
+    highlight.borderOpacity = ReadNumber(setting(L"HighlightBorderOpacity", L""), highlight.borderOpacity, 0, 100);
+    highlight.fillOpacity = ReadNumber(setting(L"HighlightFillOpacity", L""), highlight.fillOpacity, 0, 100);
     options.autoTrim = setting(L"AutoTrim", L"0") == L"1";
     options.cursor = setting(L"Cursor", L"0") == L"1";
     options.loupe = setting(L"Loupe", L"0") == L"1";
@@ -699,7 +712,18 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"ToolbarFontFile", appearance.toolbarFont.file);
     add(L"TextFont", appearance.textFont.face);
     add(L"TextFontFile", appearance.textFont.file);
+    add(L"SettingsFont", appearance.settingsFont.face);
+    add(L"SettingsFontFile", appearance.settingsFont.file);
+    add(L"TrayFont", appearance.trayFont.face);
+    add(L"TrayFontFile", appearance.trayFont.file);
     const auto& options = settings.advanced;
+    const auto& highlight = options.highlight;
+    add(L"CaptureHighlight", highlight.enabled ? L"1" : L"0");
+    add(L"HighlightControls", highlight.controls ? L"1" : L"0");
+    add(L"HighlightBorder", std::to_wstring(highlight.border));
+    add(L"HighlightFill", std::to_wstring(highlight.fill));
+    add(L"HighlightBorderOpacity", std::to_wstring(highlight.borderOpacity));
+    add(L"HighlightFillOpacity", std::to_wstring(highlight.fillOpacity));
     add(L"AutoTrim", options.autoTrim ? L"1" : L"0");
     add(L"Cursor", options.cursor ? L"1" : L"0");
     add(L"Loupe", options.loupe ? L"1" : L"0");
@@ -911,7 +935,8 @@ bool App::initialize(HINSTANCE instance) {
 int App::run() {
     MSG event{};
     while (GetMessageW(&event, nullptr, 0, 0) > 0) {
-        if (settingsWindow_ && IsDialogMessageW(settingsWindow_, &event)) continue;
+        if (settingsWindow_ && (event.hwnd == settingsWindow_ || IsChild(settingsWindow_, event.hwnd)) &&
+            IsDialogMessageW(settingsWindow_, &event)) continue;
         if (updateWindow_ && IsDialogMessageW(updateWindow_, &event)) continue;
         TranslateMessage(&event);
         DispatchMessageW(&event);
@@ -958,6 +983,16 @@ void App::tickDelay() {
     SetWindowTextW(item.display, caption.c_str());
 }
 
+bool IsStillCapture(Action action) {
+    switch (action) {
+    case Action::Inline: case Action::Quick: case Action::After: case Action::Window: case Action::Screen:
+    case Action::Scroll: case Action::PickWindow: case Action::Monitor: case Action::Repeat: case Action::Exact:
+    case Action::Area1: case Action::Area2: case Action::Area3:
+        return true;
+    default: return false;
+    }
+}
+
 void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (exiting_ || choosingRecording_ || choosingRegion_ || hotkeyRecording_ || reviewingOcr_) return;
     if (recorder_.active()) {
@@ -968,7 +1003,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
         if (action == Action::Scroll) endScroll(true);
         return;
     }
-    if (settingsWindow_) { SetForegroundWindow(settingsWindow_); return; }
+    if (settingsWindow_ && !IsStillCapture(action)) { SetForegroundWindow(settingsWindow_); return; }
     if (IsEditorOpen()) { FocusEditor(); return; }
     if (!foreground) foreground = GetForegroundWindow();
     cancelDelay();
@@ -1684,7 +1719,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffVyriz 4.6.0\r\n";
+    std::wstring data = L"\ufeffVyriz 4.7.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -2167,8 +2202,10 @@ void App::menu() {
 
 constexpr int CaptureFields[] = {
     IDC_SECTION_OUTPUT, IDC_COPY, IDC_SAVE, IDC_LABEL_FOLDER, IDC_FOLDER, IDC_BROWSE,
-    IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP, IDC_SECTION_KEYS,
-    IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
+    IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP,
+};
+constexpr int HotkeyFields[] = {
+    IDC_SECTION_KEYS, IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
     IDC_LABEL_WINDOW, IDC_WINDOW, IDC_LABEL_SCREEN, IDC_SCREEN, IDC_LABEL_SCROLL, IDC_SCROLL,
     IDC_KEY_HINT, IDC_RESET_KEYS, IDC_RECORD_SHORTCUT,
 };
@@ -2177,20 +2214,41 @@ constexpr int ImageFields[] = {
     IDC_QUALITY, IDC_QUALITY_HINT, IDC_LABEL_IMPORT_SIZE, IDC_IMPORT_SIZE, IDC_IMPORT_HINT,
 };
 constexpr int StyleFields[] = {
-    IDC_SECTION_THEME, IDC_LABEL_THEME, IDC_THEME, IDC_ACCENT, IDC_PANEL_COLOR, IDC_THEME_PREVIEW,
-    IDC_SECTION_STYLE, IDC_LABEL_TOOLBAR_FONT, IDC_TOOLBAR_FACE, IDC_TOOLBAR_FONT, IDC_TOOLBAR_FILE,
-    IDC_LABEL_TEXT_FONT, IDC_TEXT_FACE, IDC_TEXT_FONT, IDC_TEXT_FILE, IDC_PEN_COLOR,
-    IDC_LABEL_PEN_SIZE, IDC_PEN_SIZE, IDC_RESET_STYLE, IDC_TRAY_COMMANDS,
+    IDC_SECTION_THEME, IDC_LABEL_THEME, IDC_THEME, IDC_PALETTE_PRESET_LABEL, IDC_PALETTE_PRESET,
+    IDC_ACCENT, IDC_PANEL_COLOR, IDC_THEME_PREVIEW,
+    IDC_SECTION_STYLE, IDC_PEN_COLOR, IDC_LABEL_PEN_SIZE, IDC_PEN_SIZE, IDC_RESET_STYLE, IDC_TRAY_COMMANDS,
+};
+constexpr int FontFields[] = {
+    IDC_SETTINGS_FONT_LABEL, IDC_SETTINGS_FONT_FACE, IDC_SETTINGS_FONT_INSTALLED, IDC_SETTINGS_FONT_FILE,
+    IDC_TRAY_FONT_LABEL, IDC_TRAY_FONT_FACE, IDC_TRAY_FONT_INSTALLED, IDC_TRAY_FONT_FILE,
+    IDC_LABEL_TOOLBAR_FONT, IDC_TOOLBAR_FACE, IDC_TOOLBAR_FONT, IDC_TOOLBAR_FILE,
+    IDC_LABEL_TEXT_FONT, IDC_TEXT_FACE, IDC_TEXT_FONT, IDC_TEXT_FILE, IDC_RESET_UI_FONTS,
+};
+constexpr int HighlightFields[] = {
+    IDC_HIGHLIGHT_ENABLED, IDC_HIGHLIGHT_CONTROLS, IDC_HIGHLIGHT_BORDER, IDC_HIGHLIGHT_FILL,
+    IDC_HIGHLIGHT_BORDER_LABEL, IDC_HIGHLIGHT_FILL_LABEL, IDC_HIGHLIGHT_BORDER_OPACITY, IDC_HIGHLIGHT_FILL_OPACITY,
+    IDC_HIGHLIGHT_PREVIEW, IDC_HIGHLIGHT_HINT,
+};
+
+constexpr std::pair<int, const wchar_t*> SettingsPages[]{
+    {IDC_PAGE_CAPTURE, L"Capture"}, {IDC_PAGE_HOTKEYS, L"Hotkeys"}, {IDC_PAGE_IMAGE, L"Image"},
+    {IDC_PAGE_STYLE, L"Appearance"}, {IDC_PAGE_FONTS, L"Fonts"}, {IDC_PAGE_HIGHLIGHT, L"Highlight"},
 };
 
 void ShowSettingsPage(HWND window, int page) {
-    CheckRadioButton(window, IDC_PAGE_CAPTURE, IDC_PAGE_STYLE, page);
+    for (const auto& [id, label] : SettingsPages) {
+        CheckDlgButton(window, id, id == page ? BST_CHECKED : BST_UNCHECKED);
+        if (id == page) SetDlgItemTextW(window, IDC_SETTINGS_PAGE_TITLE, Tr(label));
+    }
     const auto show = [window, page](int tab, const auto& fields) {
         for (int id : fields) ShowWindow(GetDlgItem(window, id), page == tab ? SW_SHOW : SW_HIDE);
     };
     show(IDC_PAGE_CAPTURE, CaptureFields);
+    show(IDC_PAGE_HOTKEYS, HotkeyFields);
     show(IDC_PAGE_IMAGE, ImageFields);
     show(IDC_PAGE_STYLE, StyleFields);
+    show(IDC_PAGE_FONTS, FontFields);
+    show(IDC_PAGE_HIGHLIGHT, HighlightFields);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
@@ -2556,14 +2614,71 @@ void DescribeColor(HWND window, int id, const wchar_t* label, COLORREF color) {
     SetDlgItemTextW(window, id, hex);
 }
 
+struct ColorPreset {
+    const wchar_t* label;
+    Theme theme;
+    COLORREF panel, accent;
+};
+
+constexpr COLORREF PaletteRgb(unsigned value) { return RGB(value >> 16, value >> 8, value); }
+
+// Each entry takes two colors from a public palette and uses the standard Vyriz surface and text roles.
+constexpr ColorPreset ColorPresets[]{
+    {L"Black and white", Theme::Dark, PaletteRgb(0x000000), PaletteRgb(0xffffff)},
+    {L"Minimal", Theme::Light, PaletteRgb(0xf5f5f2), PaletteRgb(0x343d40)},
+    {L"Minimal Dark", Theme::Dark, PaletteRgb(0x191a1c), PaletteRgb(0xcacccc)},
+    {L"GitHub Dark", Theme::Dark, PaletteRgb(0x0d1117), PaletteRgb(0x58a6ff)},
+    {L"GitHub Light", Theme::Light, PaletteRgb(0xffffff), PaletteRgb(0x0969da)},
+    {L"One Dark", Theme::Dark, PaletteRgb(0x282c34), PaletteRgb(0x61afef)},
+    {L"Dracula", Theme::Dark, PaletteRgb(0x282a36), PaletteRgb(0xbd93f9)},
+    {L"Tokyo Night", Theme::Dark, PaletteRgb(0x1a1b26), PaletteRgb(0x7aa2f7)},
+    {L"Nord", Theme::Dark, PaletteRgb(0x2e3440), PaletteRgb(0x88c0d0)},
+    {L"Catppuccin Mocha", Theme::Dark, PaletteRgb(0x1e1e2e), PaletteRgb(0xcba6f7)},
+    {L"Catppuccin Latte", Theme::Light, PaletteRgb(0xeff1f5), PaletteRgb(0x8839ef)},
+    {L"Rosé Pine", Theme::Dark, PaletteRgb(0x191724), PaletteRgb(0xebbcba)},
+    {L"Rosé Pine Dawn", Theme::Light, PaletteRgb(0xfaf4ed), PaletteRgb(0xd7827e)},
+    {L"Everforest", Theme::Dark, PaletteRgb(0x2d353b), PaletteRgb(0xa7c080)},
+    {L"Gruvbox Dark", Theme::Dark, PaletteRgb(0x282828), PaletteRgb(0xd79921)},
+    {L"Solarized Dark", Theme::Dark, PaletteRgb(0x002b36), PaletteRgb(0x2aa198)},
+    {L"Solarized Light", Theme::Light, PaletteRgb(0xfdf6e3), PaletteRgb(0x268bd2)},
+    {L"Ayu Mirage", Theme::Dark, PaletteRgb(0x1f2430), PaletteRgb(0xffcc66)},
+    {L"Monokai", Theme::Dark, PaletteRgb(0x272822), PaletteRgb(0xa6e22e)},
+    {L"Night Owl", Theme::Dark, PaletteRgb(0x011627), PaletteRgb(0x7fdbca)},
+};
+constexpr auto CustomPaletteRow = std::size(ColorPresets) + 1;
+
+int ColorPresetRow(const Appearance& appearance) {
+    if (appearance.panel == CLR_INVALID && appearance.accent == DefaultAccent) return 0;
+    for (std::size_t i = 0; i < std::size(ColorPresets); ++i) {
+        const auto& preset = ColorPresets[i];
+        if (appearance.theme == preset.theme && appearance.panel == preset.panel && appearance.accent == preset.accent)
+            return static_cast<int>(i + 1);
+    }
+    return static_cast<int>(CustomPaletteRow);
+}
+
+void ShowColorPreset(HWND window, const Appearance& appearance) {
+    const auto combo = GetDlgItem(window, IDC_PALETTE_PRESET);
+    const auto row = ColorPresetRow(appearance);
+    const auto count = SendMessageW(combo, CB_GETCOUNT, 0, 0);
+    if (row == static_cast<int>(CustomPaletteRow) && count == static_cast<LRESULT>(CustomPaletteRow))
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"Custom colors")));
+    else if (row != static_cast<int>(CustomPaletteRow) && count > static_cast<LRESULT>(CustomPaletteRow))
+        SendMessageW(combo, CB_DELETESTRING, CustomPaletteRow, 0);
+    SendMessageW(combo, CB_SETCURSEL, row, 0);
+}
+
 void ShowAppearance(HWND window, const Appearance& appearance, bool resetPenSize) {
     SendDlgItemMessageW(window, IDC_THEME, CB_SETCURSEL, static_cast<int>(appearance.theme), 0);
+    ShowColorPreset(window, appearance);
     DescribeColor(window, IDC_ACCENT, Tr(L"Accent"), appearance.accent);
     if (appearance.panel == CLR_INVALID) SetDlgItemTextW(window, IDC_PANEL_COLOR, Tr(L"Panel · theme default"));
     else DescribeColor(window, IDC_PANEL_COLOR, Tr(L"Panel"), appearance.panel);
     DescribeColor(window, IDC_PEN_COLOR, Tr(L"Pen"), appearance.pen);
     SetDlgItemTextW(window, IDC_TOOLBAR_FACE, appearance.toolbarFont.face.c_str());
     SetDlgItemTextW(window, IDC_TEXT_FACE, appearance.textFont.face.c_str());
+    SetDlgItemTextW(window, IDC_SETTINGS_FONT_FACE, appearance.settingsFont.face.empty() ? DefaultFont : appearance.settingsFont.face.c_str());
+    SetDlgItemTextW(window, IDC_TRAY_FONT_FACE, appearance.trayFont.face.empty() ? Tr(L"Windows menu font") : appearance.trayFont.face.c_str());
     if (resetPenSize) SetDlgItemInt(window, IDC_PEN_SIZE, appearance.penSize, FALSE);
     InvalidateRect(GetDlgItem(window, IDC_THEME_PREVIEW), nullptr, FALSE);
 }
@@ -2571,6 +2686,8 @@ void ShowAppearance(HWND window, const Appearance& appearance, bool resetPenSize
 void PaintThemePreview(const DRAWITEMSTRUCT& item, const Appearance& appearance) {
     const Palette palette = UsePalette(appearance);
     const HDC dc = item.hDC;
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+    const auto previous = font ? SelectObject(dc, font) : nullptr;
     const HBRUSH brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc, palette.panel);
     FillRect(dc, &item.rcItem, brush);
@@ -2590,41 +2707,71 @@ void PaintThemePreview(const DRAWITEMSTRUCT& item, const Appearance& appearance)
     FillRect(dc, &sample, brush);
     SetTextColor(dc, palette.onAccent);
     DrawTextW(dc, Tr(L"Done"), -1, &sample, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    if (previous) SelectObject(dc, previous);
+}
+
+COLORREF SettingsRail(const Palette& colors) {
+    const auto channel = [](int a, int b) { return (a * 3 + b) / 4; };
+    return RGB(channel(GetRValue(colors.panel), GetRValue(colors.hover)),
+               channel(GetGValue(colors.panel), GetGValue(colors.hover)),
+               channel(GetBValue(colors.panel), GetBValue(colors.hover)));
 }
 
 void PaintSettingsBackground(HWND window, HDC dc, int page, const Palette& palette) {
     RECT canvas{};
     GetClientRect(window, &canvas);
-    const HBRUSH stock = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    SetDCBrushColor(dc, palette.hover);
-    FillRect(dc, &canvas, stock);
-
-    HGDIOBJ oldBrush = SelectObject(dc, stock);
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+    const auto stock = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc, palette.panel);
-    SetDCPenColor(dc, palette.border);
-    RECT radius{0, 0, 8, 6};
-    MapDialogRect(window, &radius);
-    const auto card = [&](RECT box, RECT accent) {
-        MapDialogRect(window, &box);
-        MapDialogRect(window, &accent);
-        SetDCBrushColor(dc, palette.panel);
-        RoundRect(dc, box.left, box.top, box.right, box.bottom, radius.right, radius.bottom);
-        SetDCBrushColor(dc, palette.accent);
-        FillRect(dc, &accent, stock);
+    FillRect(dc, &canvas, stock);
+    const auto rule = [&](RECT line, COLORREF color) {
+        MapDialogRect(window, &line);
+        SetDCBrushColor(dc, color);
+        FillRect(dc, &line, stock);
     };
-    if (page == IDC_PAGE_CAPTURE) {
-        card({10, 32, 166, 160}, {20, 43, 22, 52});
-        card({10, 167, 166, 247}, {20, 178, 22, 187});
-        card({176, 32, 396, 247}, {186, 43, 188, 52});
-    } else if (page == IDC_PAGE_STYLE) {
-        card({10, 32, 396, 118}, {20, 43, 22, 52});
-        card({10, 122, 396, 241}, {20, 133, 22, 142});
-    } else {
-        card({10, 32, 396, 247}, {20, 43, 22, 52});
+    rule({0, 0, 126, 316}, SettingsRail(palette));
+    rule({126, 0, 127, 316}, palette.hover);
+    rule({147, 47, 452, 48}, palette.hover);
+    rule({147, 278, 452, 279}, palette.hover);
+    if (page == IDC_PAGE_CAPTURE) rule({147, 184, 452, 185}, palette.hover);
+    if (page == IDC_PAGE_IMAGE) rule({147, 207, 452, 208}, palette.hover);
+    if (page == IDC_PAGE_STYLE) rule({147, 177, 452, 178}, palette.hover);
+    if (page == IDC_PAGE_FONTS)
+        for (int y : {108, 158, 208}) rule({147, y, 452, y + 1}, palette.hover);
+}
+
+void ShowHighlight(HWND window, const HighlightOptions& options, bool restoreValues) {
+    if (restoreValues) {
+        CheckDlgButton(window, IDC_HIGHLIGHT_ENABLED, options.enabled ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_HIGHLIGHT_CONTROLS, options.controls ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemInt(window, IDC_HIGHLIGHT_BORDER_OPACITY, options.borderOpacity, FALSE);
+        SetDlgItemInt(window, IDC_HIGHLIGHT_FILL_OPACITY, options.fillOpacity, FALSE);
     }
-    SelectObject(dc, oldPen);
-    SelectObject(dc, oldBrush);
+    DescribeColor(window, IDC_HIGHLIGHT_BORDER, Tr(L"Outline"), options.border);
+    DescribeColor(window, IDC_HIGHLIGHT_FILL, Tr(L"Fill"), options.fill);
+    for (int id : {IDC_HIGHLIGHT_CONTROLS, IDC_HIGHLIGHT_BORDER, IDC_HIGHLIGHT_FILL, IDC_HIGHLIGHT_BORDER_LABEL,
+                   IDC_HIGHLIGHT_FILL_LABEL, IDC_HIGHLIGHT_BORDER_OPACITY, IDC_HIGHLIGHT_FILL_OPACITY, IDC_HIGHLIGHT_HINT})
+        EnableWindow(GetDlgItem(window, id), options.enabled);
+    InvalidateRect(GetDlgItem(window, IDC_HIGHLIGHT_PREVIEW), nullptr, FALSE);
+}
+
+void PaintHighlightSample(const DRAWITEMSTRUCT& item, const HighlightOptions& config, const Palette& colors) {
+    const auto stock = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    auto outer = item.rcItem;
+    SetDCBrushColor(item.hDC, colors.hover);
+    FillRect(item.hDC, &outer, stock);
+    RECT label = outer;
+    InflateRect(&label, -8, -8);
+    label.bottom = label.top + 21;
+    SetBkMode(item.hDC, TRANSPARENT);
+    SetTextColor(item.hDC, colors.text);
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(item.hwndItem, WM_GETFONT, 0, 0));
+    const auto previous = font ? SelectObject(item.hDC, font) : nullptr;
+    DrawTextW(item.hDC, Tr(L"Preview"), -1, &label, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    if (previous) SelectObject(item.hDC, previous);
+    RECT shape{label.left, label.bottom + 6, label.right, outer.bottom - 10};
+    SetDCBrushColor(item.hDC, colors.panel);
+    FillRect(item.hDC, &shape, stock);
+    if (config.enabled) HighlightPainter(config).draw(item.hDC, shape);
 }
 
 struct UpdatePreferences {
@@ -2877,13 +3024,64 @@ INT_PTR CALLBACK App::UpdateProc(HWND window, UINT message, WPARAM wparam, LPARA
     }
 }
 
+void App::releaseSettingsFonts() {
+    for (const auto font : {settingsFont_, settingsHeading_, settingsTitle_})
+        if (font) DeleteObject(font);
+    settingsFont_ = settingsHeading_ = settingsTitle_ = nullptr;
+}
+
+void App::refreshSettingsFonts(HWND window) {
+    LOGFONTW log{};
+    const auto baseline = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0));
+    if (!baseline || !GetObjectW(baseline, sizeof(log), &log)) return;
+    ApplyFontFace(log, appearanceDraft_.settingsFont, settingsFontResource_);
+    log.lfQuality = CLEARTYPE_QUALITY;
+    const auto body = CreateFontIndirectW(&log);
+    log.lfWeight = FW_SEMIBOLD;
+    const auto heading = CreateFontIndirectW(&log);
+    log.lfHeight = MulDiv(log.lfHeight, 17, 10);
+    log.lfWeight = FW_BOLD;
+    const auto title = CreateFontIndirectW(&log);
+    for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        const int id = GetDlgCtrlID(child);
+        auto font = body;
+        switch (id) {
+        case IDC_SETTINGS_WORDMARK: case IDC_SETTINGS_PAGE_TITLE: font = title; break;
+        case IDC_SECTION_OUTPUT: case IDC_SECTION_BEHAVIOR: case IDC_SECTION_KEYS: case IDC_SECTION_IMAGE:
+        case IDC_SECTION_THEME: case IDC_SECTION_STYLE: case IDC_SETTINGS_FONT_LABEL: case IDC_TRAY_FONT_LABEL:
+        case IDC_LABEL_TOOLBAR_FONT: case IDC_LABEL_TEXT_FONT: font = heading; break;
+        }
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font ? font : baseline), FALSE);
+    }
+    releaseSettingsFonts();
+    settingsFont_ = body;
+    settingsHeading_ = heading;
+    settingsTitle_ = title;
+    RECT row{0, 0, 0, 16};
+    MapDialogRect(window, &row);
+    for (const auto id : {IDC_LANGUAGE, IDC_FORMAT, IDC_THEME, IDC_IMPORT_SIZE, IDC_PALETTE_PRESET}) {
+        SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), row.bottom);
+        SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, 0, row.bottom);
+    }
+    RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void App::refreshSettingsStyle(HWND window) {
+    settingsPalette_ = UsePalette(appearanceDraft_);
+    if (settingsBrush_) DeleteObject(settingsBrush_);
+    if (settingsRailBrush_) DeleteObject(settingsRailBrush_);
+    settingsBrush_ = CreateSolidBrush(settingsPalette_.panel);
+    settingsRailBrush_ = CreateSolidBrush(SettingsRail(settingsPalette_));
+    settingsTheme_.apply(window, appearanceDraft_, true);
+}
+
 void App::showSettings() {
     if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
     if (settingsWindow_) {
         SetForegroundWindow(settingsWindow_);
         return;
     }
-    CloseEditor();
+    if (IsEditorOpen()) { FocusEditor(); return; }
     settingsWindow_ = CreateDialogParamW(instance_, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc,
                                           reinterpret_cast<LPARAM>(this));
     if (settingsWindow_) {
@@ -2902,17 +3100,6 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         contrast.cbSize = sizeof(contrast);
         app->settingsHighContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
                                      (contrast.dwFlags & HCF_HIGHCONTRASTON);
-        LOGFONTW heading{};
-        const HFONT font = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0));
-        if (font && GetObjectW(font, sizeof(heading), &heading)) {
-            heading.lfWeight = FW_SEMIBOLD;
-            app->settingsHeading_ = CreateFontIndirectW(&heading);
-            if (app->settingsHeading_) {
-                for (int id : {IDC_SECTION_OUTPUT, IDC_SECTION_BEHAVIOR, IDC_SECTION_KEYS,
-                               IDC_SECTION_IMAGE, IDC_SECTION_THEME, IDC_SECTION_STYLE})
-                    SendDlgItemMessageW(window, id, WM_SETFONT, reinterpret_cast<WPARAM>(app->settingsHeading_), FALSE);
-            }
-        }
         const auto& settings = app->settings_;
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
@@ -2929,12 +3116,15 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             SendDlgItemMessageW(window, IDC_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
         FillLanguages(window,IDC_LANGUAGE,settings.language);
         FillThemes(window,IDC_THEME,settings.appearance.theme);
+        SendDlgItemMessageW(window, IDC_PALETTE_PRESET, CB_ADDSTRING, 0,
+                            reinterpret_cast<LPARAM>(Tr(L"Theme colors")));
+        for (const auto& preset : ColorPresets)
+            SendDlgItemMessageW(window, IDC_PALETTE_PRESET, CB_ADDSTRING, 0,
+                                reinterpret_cast<LPARAM>(Tr(preset.label)));
         SetDlgItemTextW(window,IDC_ADVANCED,Tr(L"Advanced…"));
         SetDlgItemTextW(window,IDC_UPDATES_BUTTON,Tr(L"Updates…"));
         SetDlgItemTextW(window,IDC_TRAY_COMMANDS,Tr(L"Tray commands…"));
         SetDlgItemTextW(window,IDC_RECORD_SHORTCUT,Tr(L"Record shortcut…"));
-        app->settingsPalette_=UsePalette(settings.appearance);
-        app->settingsBrush_=CreateSolidBrush(app->settingsPalette_.panel);
         for (std::size_t i = 0; i < std::size(ImportSizes); ++i) {
             SendDlgItemMessageW(window, IDC_IMPORT_SIZE, CB_ADDSTRING, 0,
                                 reinterpret_cast<LPARAM>(Tr(ImportSizes[i].name)));
@@ -2949,8 +3139,12 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         app->appearanceDraft_ = settings.appearance;
         app->advancedDraft_ = settings.advanced;
         app->advancedKeysDraft_ = settings.keys;
-        app->settingsTheme_.apply(window, settings.appearance);
+        app->refreshSettingsStyle(window);
+        app->refreshSettingsFonts(window);
         ShowAppearance(window, app->appearanceDraft_, true);
+        for (const auto id : {IDC_HIGHLIGHT_BORDER_OPACITY, IDC_HIGHLIGHT_FILL_OPACITY})
+            SendDlgItemMessageW(window, id, EM_SETLIMITTEXT, 3, 0);
+        ShowHighlight(window, app->advancedDraft_.highlight, true);
         app->settingsPage_ = IDC_PAGE_CAPTURE;
         ShowSettingsPage(window, app->settingsPage_);
         return TRUE;
@@ -2962,28 +3156,40 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         if (app->settingsHighContrast_) return FALSE;
         PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam), app->settingsPage_, app->settingsPalette_);
         return TRUE;
-    case WM_DRAWITEM:
-        if (wparam != IDC_THEME_PREVIEW) return FALSE;
-        PaintThemePreview(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), app->appearanceDraft_);
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        if (app->settingsTheme_.drawCombo(item)) return TRUE;
+        if (wparam == IDC_THEME_PREVIEW) PaintThemePreview(item, app->appearanceDraft_);
+        else if (wparam == IDC_HIGHLIGHT_PREVIEW)
+            PaintHighlightSample(item, app->advancedDraft_.highlight, app->settingsPalette_);
+        else return FALSE;
         return TRUE;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX:
     case WM_CTLCOLORBTN: {
         if (app->settingsHighContrast_) return FALSE;
         const int control = GetDlgCtrlID(reinterpret_cast<HWND>(lparam));
-        if (message == WM_CTLCOLORBTN && control != IDC_COPY && control != IDC_SAVE &&
-            control != IDC_RIGHT && control != IDC_NOTIFY && control != IDC_STARTUP) return FALSE;
         const HDC dc = reinterpret_cast<HDC>(wparam);
-        SetBkColor(dc, app->settingsPalette_.panel);
-        SetTextColor(dc, control == IDC_KEY_HINT ? app->settingsPalette_.muted : app->settingsPalette_.text);
-        return reinterpret_cast<INT_PTR>(app->settingsBrush_);
+        const bool rail = control == IDC_SETTINGS_WORDMARK || control == IDC_SETTINGS_LANGUAGE_LABEL || control == IDC_LANGUAGE;
+        const auto background = rail ? SettingsRail(app->settingsPalette_) : app->settingsPalette_.panel;
+        const bool subdued = control == IDC_KEY_HINT || control == IDC_QUALITY_HINT || control == IDC_IMPORT_HINT ||
+            control == IDC_HIGHLIGHT_HINT || control == IDC_SETTINGS_LANGUAGE_LABEL || control == IDC_FORMAT_HINT ||
+            control == IDC_SETTINGS_FONT_FACE || control == IDC_TRAY_FONT_FACE ||
+            control == IDC_TOOLBAR_FACE || control == IDC_TEXT_FACE || !IsWindowEnabled(reinterpret_cast<HWND>(lparam));
+        SetBkColor(dc, background);
+        SetTextColor(dc, subdued ? app->settingsPalette_.muted : app->settingsPalette_.text);
+        return reinterpret_cast<INT_PTR>(rail ? app->settingsRailBrush_ : app->settingsBrush_);
     }
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
         case IDC_PAGE_CAPTURE:
+        case IDC_PAGE_HOTKEYS:
         case IDC_PAGE_IMAGE:
         case IDC_PAGE_STYLE:
+        case IDC_PAGE_FONTS:
+        case IDC_PAGE_HIGHLIGHT:
             app->settingsPage_ = LOWORD(wparam);
             ShowSettingsPage(window, app->settingsPage_);
             return TRUE;
@@ -2992,12 +3198,34 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             return TRUE;
         case IDC_THEME:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
-                app->appearanceDraft_.theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
-                app->settingsPalette_ = UsePalette(app->appearanceDraft_);
-                if (app->settingsBrush_) DeleteObject(app->settingsBrush_);
-                app->settingsBrush_ = CreateSolidBrush(app->settingsPalette_.panel);
-                app->settingsTheme_.apply(window, app->appearanceDraft_);
-                InvalidateRect(GetDlgItem(window, IDC_THEME_PREVIEW), nullptr, FALSE);
+                auto& appearance = app->appearanceDraft_;
+                const auto theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
+                const auto row = ColorPresetRow(appearance);
+                if (theme != appearance.theme && row > 0 && row < static_cast<int>(CustomPaletteRow)) {
+                    appearance.accent = DefaultAccent;
+                    appearance.panel = CLR_INVALID;
+                }
+                appearance.theme = theme;
+                app->refreshSettingsStyle(window);
+                ShowAppearance(window, appearance, false);
+            }
+            return TRUE;
+        case IDC_PALETTE_PRESET:
+            if (HIWORD(wparam) == CBN_SELCHANGE) {
+                const auto choice = SendDlgItemMessageW(window, IDC_PALETTE_PRESET, CB_GETCURSEL, 0, 0);
+                if (choice < 0 || choice >= static_cast<LRESULT>(CustomPaletteRow)) return TRUE;
+                auto& appearance = app->appearanceDraft_;
+                if (choice == 0) {
+                    appearance.accent = DefaultAccent;
+                    appearance.panel = CLR_INVALID;
+                } else {
+                    const auto& preset = ColorPresets[choice - 1];
+                    appearance.theme = preset.theme;
+                    appearance.panel = preset.panel;
+                    appearance.accent = preset.accent;
+                }
+                app->refreshSettingsStyle(window);
+                ShowAppearance(window, appearance, false);
             }
             return TRUE;
         case IDC_UPDATES_BUTTON: app->configureUpdates(window); return TRUE;
@@ -3022,6 +3250,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             COLORREF color = target == CLR_INVALID ? UsePalette(style).panel : target;
             if (PickColor(window, color, app->settingsColors_)) {
                 target = color;
+                app->refreshSettingsStyle(window);
                 ShowAppearance(window, style, false);
             }
             return TRUE;
@@ -3029,18 +3258,59 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_TOOLBAR_FONT:
         case IDC_TOOLBAR_FILE:
         case IDC_TEXT_FONT:
-        case IDC_TEXT_FILE: {
+        case IDC_TEXT_FILE:
+        case IDC_SETTINGS_FONT_INSTALLED:
+        case IDC_SETTINGS_FONT_FILE:
+        case IDC_TRAY_FONT_INSTALLED:
+        case IDC_TRAY_FONT_FILE: {
             const int id = LOWORD(wparam);
             auto& style = app->appearanceDraft_;
-            auto& choice = id == IDC_TOOLBAR_FONT || id == IDC_TOOLBAR_FILE ? style.toolbarFont : style.textFont;
-            const bool changed = id == IDC_TOOLBAR_FILE || id == IDC_TEXT_FILE
-                ? PickFontFile(window, choice) : PickScreenFont(window, choice);
-            if (changed) ShowAppearance(window, style, false);
+            auto& choice = id == IDC_TOOLBAR_FONT || id == IDC_TOOLBAR_FILE ? style.toolbarFont
+                : id == IDC_SETTINGS_FONT_INSTALLED || id == IDC_SETTINGS_FONT_FILE ? style.settingsFont
+                : id == IDC_TRAY_FONT_INSTALLED || id == IDC_TRAY_FONT_FILE ? style.trayFont : style.textFont;
+            const bool file = id == IDC_TOOLBAR_FILE || id == IDC_TEXT_FILE ||
+                id == IDC_SETTINGS_FONT_FILE || id == IDC_TRAY_FONT_FILE;
+            if (file ? PickFontFile(window, choice) : PickScreenFont(window, choice)) {
+                if (&choice == &style.settingsFont) app->refreshSettingsFonts(window);
+                ShowAppearance(window, style, false);
+            }
             return TRUE;
         }
+        case IDC_RESET_UI_FONTS:
+            app->appearanceDraft_.settingsFont = Appearance{}.settingsFont;
+            app->appearanceDraft_.trayFont = Appearance{}.trayFont;
+            app->refreshSettingsFonts(window);
+            ShowAppearance(window, app->appearanceDraft_, false);
+            return TRUE;
         case IDC_RESET_STYLE:
             app->appearanceDraft_ = Appearance{};
+            app->refreshSettingsStyle(window);
+            app->refreshSettingsFonts(window);
             ShowAppearance(window, app->appearanceDraft_, true);
+            return TRUE;
+        case IDC_HIGHLIGHT_ENABLED:
+        case IDC_HIGHLIGHT_CONTROLS: {
+            auto& options = app->advancedDraft_.highlight;
+            options.enabled = IsDlgButtonChecked(window, IDC_HIGHLIGHT_ENABLED) == BST_CHECKED;
+            options.controls = IsDlgButtonChecked(window, IDC_HIGHLIGHT_CONTROLS) == BST_CHECKED;
+            ShowHighlight(window, options, false);
+            return TRUE;
+        }
+        case IDC_HIGHLIGHT_BORDER:
+        case IDC_HIGHLIGHT_FILL: {
+            auto& options = app->advancedDraft_.highlight;
+            auto& color = LOWORD(wparam) == IDC_HIGHLIGHT_BORDER ? options.border : options.fill;
+            if (PickColor(window, color, app->settingsColors_)) ShowHighlight(window, options, false);
+            return TRUE;
+        }
+        case IDC_HIGHLIGHT_BORDER_OPACITY:
+        case IDC_HIGHLIGHT_FILL_OPACITY:
+            if (HIWORD(wparam) == EN_CHANGE) {
+                auto& options = app->advancedDraft_.highlight;
+                auto& opacity = LOWORD(wparam) == IDC_HIGHLIGHT_BORDER_OPACITY ? options.borderOpacity : options.fillOpacity;
+                opacity = ReadNumber(DialogText(window, LOWORD(wparam)), opacity, 0, 100);
+                InvalidateRect(GetDlgItem(window, IDC_HIGHLIGHT_PREVIEW), nullptr, FALSE);
+            }
             return TRUE;
         case IDC_RECORD_SHORTCUT: app->recordShortcut(window); return TRUE;
         case IDC_RESET_KEYS:
@@ -3055,6 +3325,16 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             return TRUE;
         }
         case IDOK: {
+            if (IsEditorOpen()) { FocusEditor(); return TRUE; }
+            const int outline = ReadNumber(DialogText(window, IDC_HIGHLIGHT_BORDER_OPACITY), -1, 0, 100);
+            const int fill = ReadNumber(DialogText(window, IDC_HIGHLIGHT_FILL_OPACITY), -1, 0, 100);
+            if (app->advancedDraft_.highlight.enabled && (outline < 0 || fill < 0)) {
+                app->settingsPage_ = IDC_PAGE_HIGHLIGHT;
+                ShowSettingsPage(window, app->settingsPage_);
+                MessageBoxW(window, Tr(L"Enter an opacity from 0 to 100."), Title, MB_OK | MB_ICONINFORMATION);
+                SetFocus(GetDlgItem(window, outline < 0 ? IDC_HIGHLIGHT_BORDER_OPACITY : IDC_HIGHLIGHT_FILL_OPACITY));
+                return TRUE;
+            }
             Settings update;
             update.updates = app->settings_.updates;
             update.trayCommands = app->settings_.trayCommands;
@@ -3106,9 +3386,10 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
     case WM_CLOSE: DestroyWindow(window); return TRUE;
     case WM_NCDESTROY:
         if (app->settingsBrush_) DeleteObject(app->settingsBrush_);
-        app->settingsBrush_=nullptr;
-        if (app->settingsHeading_) DeleteObject(app->settingsHeading_);
-        app->settingsHeading_ = nullptr;
+        if (app->settingsRailBrush_) DeleteObject(app->settingsRailBrush_);
+        app->settingsBrush_ = app->settingsRailBrush_ = nullptr;
+        app->releaseSettingsFonts();
+        app->settingsFontResource_.load({});
         app->settingsWindow_ = nullptr;
         break;
     default: break;
