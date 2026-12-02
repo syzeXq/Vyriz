@@ -23,23 +23,25 @@ void HighlightPainter::draw(HDC dc, RECT area) {
             fill_ = Image::Allocate(1, 1);
             if (fill_) *fill_.pixels = Premultiply(options_.fill, options_.fillOpacity);
         }
-        Blend(dc, area, fill_, 1, 1);
+        RECT clip{}, visible{};
+        if (GetClipBox(dc, &clip) > NULLREGION && IntersectRect(&visible, &area, &clip))
+            Blend(dc, visible, fill_, 1, 1);
     }
     if (!options_.borderOpacity) return;
     const int width = Width(area), height = Height(area);
     const auto ink = Premultiply(options_.border, options_.borderOpacity);
     const int edgeX = std::min(2, width), edgeY = std::min(2, height);
     if (horizontal_.width < width) {
-        horizontal_ = Image::Allocate(width, 2);
+        horizontal_ = Image::Allocate(std::max({width, 256, horizontal_.width * 2}), 2);
         if (horizontal_) {
-            for (int x = 0; x < width; ++x)
-                horizontal_.pixels[x] = horizontal_.pixels[x + width] = x % 12 < 7 ? ink : 0;
+            for (int x = 0; x < horizontal_.width; ++x)
+                horizontal_.pixels[x] = horizontal_.pixels[x + horizontal_.width] = x % 12 < 7 ? ink : 0;
         }
     }
     if (vertical_.height < height) {
-        vertical_ = Image::Allocate(2, height);
+        vertical_ = Image::Allocate(2, std::max({height, 256, vertical_.height * 2}));
         if (vertical_) {
-            for (int y = 0; y < height; ++y)
+            for (int y = 0; y < vertical_.height; ++y)
                 vertical_.pixels[y * 2] = vertical_.pixels[y * 2 + 1] = y % 12 < 7 ? ink : 0;
         }
     }

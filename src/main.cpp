@@ -12,6 +12,7 @@
 #include "upload.h"
 #include <atomic>
 
+#include <bcrypt.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shlobj.h>
@@ -56,7 +57,7 @@ constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 constexpr std::size_t UnsavedLimit = 64u * 1024 * 1024;
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -86,6 +87,7 @@ constexpr ActionInfo Actions[]{
     {L"Open clipboard image", L"OpenClipboard", L"", 0},
     {L"Drop an image…", L"DropImage", L"", 0},
     {L"Capture history…", L"History", L"", 0},
+    {L"Search region with Google Lens…", L"Lens", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -111,12 +113,68 @@ struct UpdateOptions {
 
 enum class UpdateView { Idle, Checking, Offered, Downloading, Prepared, Current, Failed, News };
 
+enum class MonitorScope { Desktop, Pointer, Primary, Foreground };
+constexpr const wchar_t* MonitorScopes[]{
+    L"All displays", L"Display under the pointer", L"Primary display", L"Display with the active window"
+};
+
+constexpr const wchar_t* FolderLayouts[]{L"No date subfolder", L"Month (YYYY-MM)", L"Year / month (YYYY/MM)"};
+
+RECT CaptureBounds(MonitorScope scope, HWND foreground) {
+    MONITORINFO info{sizeof(info), {}, {}, 0};
+    HMONITOR selected = nullptr;
+    POINT cursor{};
+    switch (scope) {
+    case MonitorScope::Pointer:
+        if (GetCursorPos(&cursor)) selected = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        break;
+    case MonitorScope::Primary: selected = MonitorFromPoint({}, MONITOR_DEFAULTTOPRIMARY); break;
+    case MonitorScope::Foreground:
+        if (foreground) selected = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+        break;
+    case MonitorScope::Desktop: break;
+    }
+    return selected && GetMonitorInfoW(selected, &info) ? info.rcMonitor : DesktopBounds();
+}
+
+std::wstring ProcessPath(DWORD pid) {
+    const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    wchar_t path[32768]{};
+    DWORD length = std::size(path);
+    const bool found = QueryFullProcessImageNameW(process, 0, path, &length);
+    CloseHandle(process);
+    return found ? std::wstring(path, length) : std::wstring{};
+}
+
+std::wstring WindowProcessPath(HWND window) {
+    DWORD pid = 0;
+    if (window) GetWindowThreadProcessId(window, &pid);
+    return pid ? ProcessPath(pid) : std::wstring{};
+}
+
+bool OpenLens(HWND owner, const std::wstring& link) {
+    std::wstring url = L"https://lens.google.com/uploadbyurl?url=";
+    constexpr wchar_t hex[] = L"0123456789ABCDEF";
+    for (const auto ch : link) {
+        if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+            (ch >= L'0' && ch <= L'9') || ch == L'.' || ch == L'-' || ch == L'_') url += ch;
+        else {
+            url += L'%';
+            url += hex[(ch >> 4) & 15];
+            url += hex[ch & 15];
+        }
+    }
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(owner, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+
 struct Settings {
     UpdateOptions updates;
     std::array<Action, 3> trayCommands = DefaultTrayCommands;
     bool copy = true;
     bool save = true;
     bool upload = false;
+    MonitorScope monitorScope = MonitorScope::Desktop;
     bool right = true;
     bool notify = false;
     bool startup = false;
@@ -147,7 +205,7 @@ struct SaveJob {
     UINT_PTR sequence = 0;
     std::uint64_t captureNumber = 0;
     DWORD clipboardSequence = 0;
-    bool saved = false, uploadOnly = false;
+    bool saved = false, uploadOnly = false, lens = false;
     UINT_PTR uploadEpoch = 0;
     DWORD error = 0;
     const Image& source() const { return shared ? *shared : image; }
@@ -159,6 +217,7 @@ struct UploadJob {
     HANDLE file = INVALID_HANDLE_VALUE;
     std::uint64_t captureNumber = 0;
     DWORD clipboardSequence = 0;
+    bool lens = false;
     UploadedScreenshot result;
     std::atomic<bool> finished{false};
     ~UploadJob() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
@@ -352,13 +411,26 @@ std::wstring SelectFolder(HWND owner, const std::wstring& current) {
     return selected;
 }
 
-std::wstring NewFilename(std::wstring name, const std::wstring& title, unsigned number, const SYSTEMTIME& now) {
+std::wstring RandomFilenameToken() {
+    std::array<UCHAR, 8> bytes{};
+    if (BCryptGenRandom(nullptr, bytes.data(), DWORD(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        return std::to_wstring(GetTickCount64());
+    constexpr wchar_t chars[] = L"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    std::wstring token;
+    for (const UCHAR byte : bytes) token += chars[byte % (std::size(chars) - 1)];
+    return token;
+}
+
+std::wstring NewFilename(std::wstring name, const std::wstring& title, const std::wstring& app,
+                         unsigned number, const SYSTEMTIME& now) {
     wchar_t date[32]{}, time[32]{};
     swprintf(date, std::size(date), L"%04u-%02u-%02u", now.wYear, now.wMonth, now.wDay);
     swprintf(time, std::size(time), L"%02u-%02u-%02u-%03u", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
     const std::pair<const wchar_t*, std::wstring> fields[]{
         {L"{date}", date}, {L"{time}", time}, {L"{counter}", std::to_wstring(number)},
         {L"{window}", title.empty() ? L"Desktop" : title},
+        {L"{app}", app.empty() ? L"Desktop" : app.substr(0, 48)},
+        {L"{random}", name.find(L"{random}") == name.npos ? std::wstring{} : RandomFilenameToken()},
     };
     for (const auto& [key, value] : fields) {
         std::size_t at = 0;
@@ -470,6 +542,8 @@ private:
     bool welcomeNeeded_ = false;
     HBRUSH settingsBrush_ = nullptr, settingsRailBrush_ = nullptr;
     Palette settingsPalette_{};
+    Image settingsBackground_;
+    int paintedSettingsPage_ = 0;
     bool exiting_ = false;
     bool reviewingOcr_ = false;
     DWORD lastOcrError_ = 0;
@@ -477,7 +551,7 @@ private:
     Action lastAction_ = Action::Inline;
     DWORD lastSaveError_ = 0;
     RECT lastRegion_{};
-    std::wstring windowTitle_;
+    std::wstring windowTitle_, windowApp_;
     std::deque<std::wstring> recent_;
     HistoryIndex history_;
     unsigned fileCounter_ = 0;
@@ -547,7 +621,7 @@ private:
     void readSettings();
     Settings loadSettings(const std::wstring& path) const;
     bool writeSettings(const Settings& settings, const std::wstring& path = {});
-    void showSettings();
+    void showSettings(int page = IDC_PAGE_CAPTURE);
     void refreshSettingsStyle(HWND window);
     void refreshSettingsFonts(HWND window);
     void releaseSettingsFonts();
@@ -602,6 +676,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.copy = setting(L"Copy", L"1") == L"1";
     candidate.save = setting(L"Save", L"1") == L"1";
     candidate.upload = setting(L"UploadScreenshots", L"0") == L"1";
+    candidate.monitorScope = static_cast<MonitorScope>(ReadNumber(setting(L"MonitorScope", L""), 0, 0, 3));
     candidate.right = setting(L"RightButton", L"1") == L"1";
     candidate.notify = setting(L"Notifications", L"0") == L"1";
     candidate.startup = setting(L"Startup", L"0") == L"1";
@@ -653,7 +728,8 @@ Settings App::loadSettings(const std::wstring& path) const {
     options.snap = setting(L"Snap", L"1") == L"1";
     options.toolbarBottom = setting(L"ToolbarBottom", L"0") == L"1";
     options.filename = setting(L"Filename", options.filename.c_str());
-    if (options.filename == L"Kadr_{date}_{time}") options.filename = AdvancedOptions{}.filename;
+    const bool oldDefaultName = options.filename == L"Kadr_{date}_{time}" || options.filename == L"Vyriz_{date}_{time}";
+    if (oldDefaultName) options.filename = AdvancedOptions{}.filename;
     options.toolbar = setting(L"Toolbar", L"");
     options.delay = ReadNumber(setting(L"Delay", L""), 0, 0, 10);
     options.scrollTop = ReadNumber(setting(L"ScrollTop", L""), 0, 0, 2000);
@@ -661,7 +737,9 @@ Settings App::loadSettings(const std::wstring& path) const {
     options.exportSize = ReadNumber(setting(L"ExportSize", L""), 100, 1, 100);
     options.exportWidth = ReadNumber(setting(L"ExportWidth", L""), 0, 0, 16384);
     options.memoryMiB = ReadNumber(setting(L"MemoryMiB", L""), 96, 16, 192);
-    options.dateFolders = setting(L"DateFolders", L"0") == L"1";
+    const auto oldDateFolders = setting(L"DateFolders", L"");
+    const int migratedLayout = oldDateFolders == L"1" ? 2 : oldDateFolders == L"0" && !oldDefaultName ? 0 : 1;
+    options.folderLayout = ReadNumber(setting(L"FolderLayout", L""), migratedLayout, 0, 2);
     options.keepUnsaved = setting(L"KeepUnsaved", L"0") == L"1";
     options.toolbarSize = ReadNumber(setting(L"ToolbarSize", L""), 32, 24, 48);
     for (std::size_t i = 0; i < options.profiles.size(); ++i) {
@@ -735,6 +813,7 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"Copy", settings.copy ? L"1" : L"0");
     add(L"Save", settings.save ? L"1" : L"0");
     add(L"UploadScreenshots", settings.upload ? L"1" : L"0");
+    add(L"MonitorScope", std::to_wstring(static_cast<int>(settings.monitorScope)));
     add(L"RightButton", settings.right ? L"1" : L"0");
     add(L"Notifications", settings.notify ? L"1" : L"0");
     add(L"Startup", settings.startup ? L"1" : L"0");
@@ -782,7 +861,8 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"ExportSize", std::to_wstring(options.exportSize));
     add(L"ExportWidth", std::to_wstring(options.exportWidth));
     add(L"MemoryMiB", std::to_wstring(options.memoryMiB));
-    add(L"DateFolders", options.dateFolders ? L"1" : L"0");
+    add(L"DateFolders", options.folderLayout ? L"1" : L"0");
+    add(L"FolderLayout", std::to_wstring(options.folderLayout));
     add(L"KeepUnsaved", options.keepUnsaved ? L"1" : L"0");
     add(L"ToolbarSize", std::to_wstring(options.toolbarSize));
     for (std::size_t i = 0; i < options.profiles.size(); ++i) {
@@ -889,7 +969,8 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
         lastCapturePixels_.reset();
     if (settings_.upload != candidate.upload) {
         ++uploadEpoch_;
-        pendingUploads_.clear();
+        pendingUploads_.erase(std::remove_if(pendingUploads_.begin(), pendingUploads_.end(),
+            [](const auto& job) { return !job->lens; }), pendingUploads_.end());
     }
     settings_ = candidate;
     UiLanguage = settings_.language;
@@ -996,7 +1077,7 @@ int App::run() {
 void App::EditorComplete(EditorResult result, Image image, RECT area) {
     if (result == EditorResult::Captured || result == EditorResult::Copy || result == EditorResult::Save ||
         result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr ||
-        result == EditorResult::ReviewSensitive) {
+        result == EditorResult::ReviewSensitive || result == EditorResult::Lens) {
         if (result == EditorResult::Captured && !IsRectEmpty(&area)) {
             active->lastRegion_ = area;
             active->finishExact(area);
@@ -1036,7 +1117,7 @@ bool IsStillCapture(Action action) {
     switch (action) {
     case Action::Inline: case Action::Quick: case Action::After: case Action::Window: case Action::Screen:
     case Action::Scroll: case Action::PickWindow: case Action::Monitor: case Action::Repeat: case Action::Exact:
-    case Action::Area1: case Action::Area2: case Action::Area3:
+    case Action::Area1: case Action::Area2: case Action::Area3: case Action::Lens:
         return true;
     default: return false;
     }
@@ -1057,7 +1138,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (!foreground) foreground = GetForegroundWindow();
     cancelDelay();
     if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::OpenImage &&
-        action != Action::ReadText && action != Action::RedactText && action != Action::EditLast &&
+        action != Action::ReadText && action != Action::RedactText && action != Action::Lens && action != Action::EditLast &&
         action != Action::OpenClipboard && action != Action::DropImage && action != Action::History) {
         if (!SetTimer(hwnd_, DelayTimer, 100, nullptr)) {
             report(Tr(L"Could not start the capture timer."), true);
@@ -1084,6 +1165,15 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     activeProfile_ = profile;
     lastAction_ = action;
     windowTitle_.clear();
+    windowApp_.clear();
+    if (settings_.advanced.filename.find(L"{app}") != std::wstring::npos && foreground && foreground != hwnd_) {
+        const auto path = WindowProcessPath(foreground);
+        if (!path.empty()) {
+            windowApp_ = path.substr(path.find_last_of(L"\\/") + 1);
+            if (windowApp_.size() > 4 && _wcsicmp(windowApp_.c_str() + windowApp_.size() - 4, L".exe") == 0)
+                windowApp_.resize(windowApp_.size() - 4);
+        }
+    }
     if (settings_.advanced.filename.find(L"{window}") != std::wstring::npos) {
         wchar_t title[256]{};
         if (foreground && foreground != hwnd_) GetWindowTextW(foreground, title, std::size(title));
@@ -1091,7 +1181,8 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     }
     const auto open = [&](Mode mode, bool right = false) {
         EditorInput input;
-        if (mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive)
+        input.captureBounds = CaptureBounds(settings_.monitorScope, foreground);
+        if (mode != Mode::Lens && mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive)
             input.outputLabel = captureLabel();
         OpenEditor(instance_, mode, right, settings_.appearance, settings_.importMegapixels,
                    settings_.advanced, EditorComplete, input);
@@ -1106,6 +1197,13 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     case Action::EditLast: editLastCapture(); break;
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
+    case Action::Lens: {
+        const auto accepted = MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_,
+            Tr(L"Search sends the selected region to kappalol.com and opens Google Lens. Anyone with the link can view it."),
+            L"Google Lens", MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
+        if (accepted && !exiting_) open(Mode::Lens);
+        break;
+    }
     case Action::Area1: case Action::Area2: case Action::Area3:
         exactCapture(static_cast<int>(action) - static_cast<int>(Action::Area1));
         break;
@@ -1186,7 +1284,10 @@ std::wstring App::captureLabel() const {
     if (profile.copy) label += Tr(L"Clipboard");
     if (profile.copy && profile.save) label += L" + ";
     if (profile.save) label += ImageFormats[static_cast<int>(profile.output.format)].name;
-    if (!profile.copy && !profile.save) label += Tr(L"No automatic output");
+    if (settings_.upload) {
+        if (profile.copy || profile.save) label += L" + ";
+        label += Tr(L"Upload");
+    } else if (!profile.copy && !profile.save) label += Tr(L"No automatic output");
     return label;
 }
 
@@ -1248,6 +1349,7 @@ void App::output(Image image, EditorResult result) {
     const auto& options = settings_.advanced;
     const auto profile = captureProfile();
     const bool capture = result == EditorResult::Captured;
+    const bool lens = result == EditorResult::Lens;
     if (capture) {
         ++captureNumber_;
         lastCapturePixels_.reset();
@@ -1258,9 +1360,10 @@ void App::output(Image image, EditorResult result) {
     const bool copy = result == EditorResult::Copy || (result == EditorResult::Captured && profile.copy);
     const bool save = result == EditorResult::Save || result == EditorResult::SaveAs ||
                       (result == EditorResult::Captured && profile.save);
-    const bool upload = capture && settings_.upload;
+    const bool upload = lens || (capture && settings_.upload);
     if (!copy && !save && !upload && !allowCache) return;
-    const int width = options.exportWidth ? options.exportWidth : std::max(1, MulDiv(image.width, options.exportSize, 100));
+    const int width = lens ? image.width : options.exportWidth ? options.exportWidth
+                    : std::max(1, MulDiv(image.width, options.exportSize, 100));
     if (width != image.width) {
         auto resized = ResizeImage(image, width, std::max(1, MulDiv(image.height, width, image.width)));
         if (!resized) {
@@ -1269,7 +1372,7 @@ void App::output(Image image, EditorResult result) {
         }
         image = std::move(resized);
     }
-    auto outputOptions = profile.output;
+    auto outputOptions = lens ? ExportOptions{} : profile.output;
     std::wstring path;
     if (result == EditorResult::SaveAs) {
         constexpr wchar_t filter[] = L"PNG (*.png)\0*.png\0JPEG (*.jpg)\0*.jpg\0BMP (*.bmp)\0*.bmp\0TIFF (*.tiff)\0*.tiff\0";
@@ -1305,15 +1408,16 @@ void App::output(Image image, EditorResult result) {
         job->folder = profile.folder.empty() ? settings_.folder : profile.folder;
         SYSTEMTIME now{};
         GetLocalTime(&now);
-        if (options.dateFolders && path.empty()) {
+        if (options.folderLayout && path.empty() && save) {
             wchar_t folder[16]{};
-            std::swprintf(folder, std::size(folder), L"%04u\\%02u", now.wYear, now.wMonth);
+            std::swprintf(folder, std::size(folder), options.folderLayout == 2 ? L"%04u\\%02u" : L"%04u-%02u", now.wYear, now.wMonth);
             job->folder = JoinPath(job->folder, folder);
         }
-        job->name = NewFilename(options.filename, windowTitle_, ++fileCounter_, now);
+        job->name = NewFilename(options.filename, windowTitle_, windowApp_, ++fileCounter_, now);
         job->path = std::move(path);
         job->captureNumber = capture ? captureNumber_ : 0;
         job->uploadOnly = !save;
+        job->lens = lens;
         if (upload) {
             job->uploadEpoch = uploadEpoch_;
             job->clipboardSequence = GetClipboardSequenceNumber();
@@ -1378,7 +1482,7 @@ void App::completeSave(bool notify) {
 
 void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
     if (result->uploadOnly) {
-        if (notify && settings_.upload && result->uploadEpoch == uploadEpoch_) {
+        if (notify && (result->lens || (settings_.upload && result->uploadEpoch == uploadEpoch_))) {
             if (result->saved) queueUpload(*result);
             else report(Tr(L"Could not prepare the screenshot for upload."), true);
         }
@@ -1430,6 +1534,7 @@ void App::queueUpload(const SaveJob& job) {
     task->notify = hwnd_;
     task->captureNumber = job.captureNumber;
     task->clipboardSequence = job.clipboardSequence;
+    task->lens = job.lens;
     pendingUploads_.push_back(std::move(task));
     startUpload();
 }
@@ -1460,6 +1565,12 @@ void App::completeUpload() {
     } else {
         uploadHistory_.push_front(std::move(task->result));
         if (uploadHistory_.size() > 8) uploadHistory_.pop_back();
+        if (task->lens) {
+            if (!OpenLens(hwnd_, uploadHistory_.front().link))
+                report(Tr(L"Could not open Google Lens. The link is in Recent uploads."), true);
+            startUpload();
+            return;
+        }
         const bool copied = settings_.upload && task->captureNumber == captureNumber_ && !clipboard_ &&
             task->clipboardSequence == GetClipboardSequenceNumber() && CopyText(hwnd_, uploadHistory_.front().link);
         if (!copied || settings_.notify)
@@ -1842,7 +1953,8 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffVyriz 4.8.0\r\n";
+    std::wstring data = L"\ufeffVyriz " + std::wstring(VyrizVersion) + L"\r\n";
+    data += L"Executable: " + ProcessPath(GetCurrentProcessId()) + L"\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1865,6 +1977,7 @@ void App::openProject() {
     if (path.empty()) return;
     activeProfile_ = 0;
     windowTitle_.clear();
+    windowApp_.clear();
     OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
                settings_.advanced, EditorComplete, {path, false, {}, captureLabel()});
 }
@@ -1997,6 +2110,7 @@ void App::openDocument(const std::wstring& path) {
     activeProfile_ = 0;
     lastAction_ = Action::Inline;
     windowTitle_.clear();
+    windowApp_.clear();
     OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
                settings_.advanced, EditorComplete, {path, true, {}, captureLabel()});
 }
@@ -2180,7 +2294,7 @@ void App::menu() {
     constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
     constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
     constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
-    constexpr int uploadBase = 80;
+    constexpr int uploadBase = 80, uploadCommands = 3, uploadSettingsItem = 53;
     const auto uploads = uploadHistory_;
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
@@ -2246,18 +2360,21 @@ void App::menu() {
         add(tools, projectItem, L"Open editable project…");
         add(tools, compareItem, L"Compare images…");
         action(tools, Action::RedactText);
+        action(tools, Action::Lens);
         action(tools, Action::OpenClipboard);
         action(tools, Action::DropImage);
         if (!pinned(Action::Record)) action(tools, Action::Record);
         if (!pinned(Action::ReadText)) action(tools, Action::ReadText, L"Recognize text (OCR)");
         separator(tools);
         add(tools, statusItem, L"Capture status");
+        add(tools, uploadSettingsItem, L"Upload settings…");
         if (!uploads.empty()) {
             const auto uploaded = submenu(tools, L"Recent uploads");
             for (std::size_t i = 0; i < uploads.size(); ++i) {
                 const auto file = popup.menu.submenu(uploaded, uploads[i].link.c_str());
-                add(file, uploadBase + int(i) * 2, L"Copy link");
-                add(file, uploadBase + int(i) * 2 + 1, L"Copy deletion link");
+                add(file, uploadBase + int(i) * uploadCommands, L"Copy link");
+                add(file, uploadBase + int(i) * uploadCommands + 1, L"Copy deletion link");
+                add(file, uploadBase + int(i) * uploadCommands + 2, L"Search with Google Lens");
             }
         }
         add(tools, videoSettingsItem, L"Recording settings");
@@ -2288,10 +2405,13 @@ void App::menu() {
     } else if (choice == stopVideoItem) stopRecording();
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == statusItem) showOutputStatus();
-    else if (choice >= uploadBase && std::size_t((choice - uploadBase) / 2) < uploads.size()) {
+    else if (choice == uploadSettingsItem) showSettings(IDC_PAGE_UPLOAD);
+    else if (choice >= uploadBase && std::size_t((choice - uploadBase) / uploadCommands) < uploads.size()) {
         const auto index = choice - uploadBase;
-        const auto& uploaded = uploads[index / 2];
-        if (!CopyText(hwnd_, index % 2 ? uploaded.deleteLink : uploaded.link))
+        const auto& uploaded = uploads[index / uploadCommands];
+        if (index % uploadCommands == 2) {
+            if (!OpenLens(hwnd_, uploaded.link)) report(Tr(L"Could not open Google Lens. The link is in Recent uploads."), true);
+        } else if (!CopyText(hwnd_, index % uploadCommands ? uploaded.deleteLink : uploaded.link))
             report(Tr(L"Could not copy the link. Another app may be using the clipboard."), true);
         else {
             KillTimer(hwnd_, ClipboardTimer);
@@ -2376,10 +2496,13 @@ constexpr int HighlightFields[] = {
 };
 
 constexpr int UploadFields[] = {IDC_UPLOAD, IDC_UPLOAD_PUBLIC, IDC_UPLOAD_CLIPBOARD};
+constexpr int MonitorFields[] = {IDC_MONITOR_SCOPE, IDC_MONITOR_SCOPE_LABEL, IDC_MONITOR_SCOPE_HINT};
+void ShowSettingsPage(HWND window, int page);
 
 constexpr std::pair<int, const wchar_t*> SettingsPages[]{
     {IDC_PAGE_CAPTURE, L"Capture"}, {IDC_PAGE_HOTKEYS, L"Hotkeys"}, {IDC_PAGE_IMAGE, L"Image"},
     {IDC_PAGE_STYLE, L"Appearance"}, {IDC_PAGE_FONTS, L"Fonts"}, {IDC_PAGE_HIGHLIGHT, L"Highlight"}, {IDC_PAGE_UPLOAD, L"Upload"},
+    {IDC_PAGE_MONITORS, L"Displays"},
 };
 
 void ShowSettingsPage(HWND window, int page) {
@@ -2397,6 +2520,7 @@ void ShowSettingsPage(HWND window, int page) {
     show(IDC_PAGE_FONTS, FontFields);
     show(IDC_PAGE_HIGHLIGHT, HighlightFields);
     show(IDC_PAGE_UPLOAD, UploadFields);
+    show(IDC_PAGE_MONITORS, MonitorFields);
     RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
 
@@ -2660,14 +2784,14 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             {IDC_ADV_MEMORY_LABEL, L"Layer / undo memory, MiB"}, {IDC_ADV_BUTTON_LABEL, L"Toolbar button size, px"},
             {IDC_ADV_PICK_LABEL, L"Window under pointer"}, {IDC_ADV_MONITOR_LABEL, L"Monitor under pointer"},
             {IDC_ADV_REPEAT_LABEL, L"Repeat last region"}, {IDC_RECORD_LABEL, L"Recording hotkey"}, {IDC_ADV_NAME_LABEL, L"Filename template"},
-            {IDC_ADV_HELP, L"Filename fields: {date}, {time}, {window}, {counter}. Add @2 or @3 after a shortcut for a capture profile."},
-            {IDC_ADV_DATE_FOLDERS, L"Save captures in year/month folders"},
+            {IDC_ADV_HELP, L"Filename fields: {app}, {random}, {date}, {time}, {window}, {counter}. Add @2 or @3 after a shortcut for a capture profile."},
+
             {IDC_ADV_KEEP_UNSAVED, L"Keep the last unsaved capture in memory"},
             {IDC_ADV_PROFILES, L"Capture profiles…"}, {IDC_ADV_TOOLBAR, L"Toolbar buttons…"},
             {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"}});
         for (const auto& item : {std::pair{IDC_ADV_CURSOR, options.cursor}, {IDC_ADV_LOUPE, options.loupe},
                                {IDC_ADV_SNAP, options.snap}, {IDC_ADV_BOTTOM, options.toolbarBottom},
-                               {IDC_ADV_AUTOTRIM, options.autoTrim}, {IDC_ADV_DATE_FOLDERS, options.dateFolders},
+                               {IDC_ADV_AUTOTRIM, options.autoTrim},
                                {IDC_ADV_KEEP_UNSAVED, options.keepUnsaved}})
             CheckDlgButton(window, item.first, item.second ? BST_CHECKED : BST_UNCHECKED);
         for (const auto& item : {std::pair{IDC_ADV_TOP, options.scrollTop}, {IDC_ADV_SCROLL_BOTTOM, options.scrollBottom},
@@ -2680,6 +2804,9 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             if (!i || DelaySeconds[i] == options.delay) SendDlgItemMessageW(window, IDC_ADV_DELAY, CB_SETCURSEL, i, 0);
         }
         SetDlgItemTextW(window, IDC_ADV_NAME, options.filename.c_str());
+        for (const auto* item : FolderLayouts)
+            SendDlgItemMessageW(window, IDC_ADV_DATE_FOLDERS, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(item)));
+        SendDlgItemMessageW(window, IDC_ADV_DATE_FOLDERS, CB_SETCURSEL, options.folderLayout, 0);
         SendDlgItemMessageW(window, IDC_ADV_NAME, EM_SETLIMITTEXT, 96, 0);
         for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat, Action::Record}) {
             const int i = static_cast<int>(action);
@@ -2728,7 +2855,7 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             options.snap = IsDlgButtonChecked(window, IDC_ADV_SNAP) == BST_CHECKED;
             options.toolbarBottom = IsDlgButtonChecked(window, IDC_ADV_BOTTOM) == BST_CHECKED;
             options.autoTrim = IsDlgButtonChecked(window, IDC_ADV_AUTOTRIM) == BST_CHECKED;
-            options.dateFolders = IsDlgButtonChecked(window, IDC_ADV_DATE_FOLDERS) == BST_CHECKED;
+            options.folderLayout = ReadCombo(window, IDC_ADV_DATE_FOLDERS, int(std::size(FolderLayouts)));
             options.keepUnsaved = IsDlgButtonChecked(window, IDC_ADV_KEEP_UNSAVED) == BST_CHECKED;
             options.delay = DelaySeconds[ReadCombo(window, IDC_ADV_DELAY, int(std::size(DelaySeconds)))];
             options.filename = Trim(DialogText(window, IDC_ADV_NAME));
@@ -2896,9 +3023,7 @@ void ShowHighlight(HWND window, const HighlightOptions& options, bool restoreVal
     }
     DescribeColor(window, IDC_HIGHLIGHT_BORDER, Tr(L"Outline"), options.border);
     DescribeColor(window, IDC_HIGHLIGHT_FILL, Tr(L"Fill"), options.fill);
-    for (int id : {IDC_HIGHLIGHT_CONTROLS, IDC_HIGHLIGHT_BORDER, IDC_HIGHLIGHT_FILL, IDC_HIGHLIGHT_BORDER_LABEL,
-                   IDC_HIGHLIGHT_FILL_LABEL, IDC_HIGHLIGHT_BORDER_OPACITY, IDC_HIGHLIGHT_FILL_OPACITY, IDC_HIGHLIGHT_HINT})
-        EnableWindow(GetDlgItem(window, id), options.enabled);
+    EnableWindow(GetDlgItem(window, IDC_HIGHLIGHT_CONTROLS), options.enabled);
     InvalidateRect(GetDlgItem(window, IDC_HIGHLIGHT_PREVIEW), nullptr, FALSE);
 }
 
@@ -2919,7 +3044,7 @@ void PaintHighlightSample(const DRAWITEMSTRUCT& item, const HighlightOptions& co
     RECT shape{label.left, label.bottom + 6, label.right, outer.bottom - 10};
     SetDCBrushColor(item.hDC, colors.panel);
     FillRect(item.hDC, &shape, stock);
-    if (config.enabled) HighlightPainter(config).draw(item.hDC, shape);
+    HighlightPainter(config).draw(item.hDC, shape);
 }
 
 struct UpdatePreferences {
@@ -3207,7 +3332,7 @@ void App::refreshSettingsFonts(HWND window) {
     settingsTitle_ = title;
     RECT row{0, 0, 0, 16};
     MapDialogRect(window, &row);
-    for (const auto id : {IDC_LANGUAGE, IDC_FORMAT, IDC_THEME, IDC_IMPORT_SIZE, IDC_PALETTE_PRESET}) {
+    for (const auto id : {IDC_LANGUAGE, IDC_FORMAT, IDC_THEME, IDC_IMPORT_SIZE, IDC_PALETTE_PRESET, IDC_MONITOR_SCOPE}) {
         SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), row.bottom);
         SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, 0, row.bottom);
     }
@@ -3215,6 +3340,7 @@ void App::refreshSettingsFonts(HWND window) {
 }
 
 void App::refreshSettingsStyle(HWND window) {
+    settingsBackground_ = {};
     settingsPalette_ = UsePalette(appearanceDraft_);
     if (settingsBrush_) DeleteObject(settingsBrush_);
     if (settingsRailBrush_) DeleteObject(settingsRailBrush_);
@@ -3223,13 +3349,18 @@ void App::refreshSettingsStyle(HWND window) {
     settingsTheme_.apply(window, appearanceDraft_, true);
 }
 
-void App::showSettings() {
+void App::showSettings(int page) {
     if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
     if (settingsWindow_) {
+        if (page != IDC_PAGE_CAPTURE) {
+            settingsPage_ = page;
+            ShowSettingsPage(settingsWindow_, page);
+        }
         SetForegroundWindow(settingsWindow_);
         return;
     }
     if (IsEditorOpen()) { FocusEditor(); return; }
+    settingsPage_ = page;
     settingsWindow_ = CreateDialogParamW(instance_, MAKEINTRESOURCEW(IDD_SETTINGS), nullptr, SettingsProc,
                                           reinterpret_cast<LPARAM>(this));
     if (settingsWindow_) {
@@ -3243,6 +3374,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         auto* app = reinterpret_cast<App*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
         TranslateDialog(window, IDD_SETTINGS);
+        SetWindowTextW(window, (std::wstring(Tr(L"Settings · Vyriz")) + L" " + VyrizVersion).c_str());
         SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app->icon_));
         HIGHCONTRASTW contrast{};
         contrast.cbSize = sizeof(contrast);
@@ -3252,6 +3384,9 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_UPLOAD, settings.upload ? BST_CHECKED : BST_UNCHECKED);
+        for (const auto* item : MonitorScopes)
+            SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(item)));
+        SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_SETCURSEL, static_cast<WPARAM>(settings.monitorScope), 0);
         CheckDlgButton(window, IDC_RIGHT, settings.right ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_NOTIFY, settings.notify ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_STARTUP, settings.startup ? BST_CHECKED : BST_UNCHECKED);
@@ -3294,17 +3429,40 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         for (const auto id : {IDC_HIGHLIGHT_BORDER_OPACITY, IDC_HIGHLIGHT_FILL_OPACITY})
             SendDlgItemMessageW(window, id, EM_SETLIMITTEXT, 3, 0);
         ShowHighlight(window, app->advancedDraft_.highlight, true);
-        app->settingsPage_ = IDC_PAGE_CAPTURE;
         ShowSettingsPage(window, app->settingsPage_);
         return TRUE;
     }
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, DWLP_USER));
     if (!app) return FALSE;
     switch (message) {
-    case WM_ERASEBKGND:
+    case WM_DPICHANGED:
+        app->settingsBackground_ = {};
+        return FALSE;
+    case WM_ERASEBKGND: {
         if (app->settingsHighContrast_) return FALSE;
-        PaintSettingsBackground(window, reinterpret_cast<HDC>(wparam), app->settingsPage_, app->settingsPalette_);
+        const HDC dc = reinterpret_cast<HDC>(wparam);
+        RECT client{};
+        GetClientRect(window, &client);
+        auto& background = app->settingsBackground_;
+        if (background.width != Width(client) || background.height != Height(client) ||
+            app->paintedSettingsPage_ != app->settingsPage_) {
+            background = {};
+            const auto pixels = std::int64_t(Width(client)) * Height(client);
+            if (pixels > 0 && pixels <= 4 * 1024 * 1024)
+                background = Image::Allocate(Width(client), Height(client));
+            if (background) {
+                PaintSettingsBackground(window, background.dc, app->settingsPage_, app->settingsPalette_);
+                app->paintedSettingsPage_ = app->settingsPage_;
+            }
+        }
+        if (background) {
+            RECT dirty{};
+            if (GetClipBox(dc, &dirty) > NULLREGION && IntersectRect(&dirty, &dirty, &client))
+                BitBlt(dc, dirty.left, dirty.top, Width(dirty), Height(dirty), background.dc,
+                       dirty.left, dirty.top, SRCCOPY);
+        } else PaintSettingsBackground(window, dc, app->settingsPage_, app->settingsPalette_);
         return TRUE;
+    }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
         if (app->settingsTheme_.drawCombo(item)) return TRUE;
@@ -3338,7 +3496,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_PAGE_IMAGE:
         case IDC_PAGE_STYLE:
         case IDC_PAGE_FONTS:
-        case IDC_PAGE_HIGHLIGHT: case IDC_PAGE_UPLOAD:
+        case IDC_PAGE_HIGHLIGHT: case IDC_PAGE_UPLOAD: case IDC_PAGE_MONITORS:
             app->settingsPage_ = LOWORD(wparam);
             ShowSettingsPage(window, app->settingsPage_);
             return TRUE;
@@ -3495,6 +3653,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
             update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
             update.upload = IsDlgButtonChecked(window, IDC_UPLOAD) == BST_CHECKED;
+            update.monitorScope = static_cast<MonitorScope>(ReadCombo(window, IDC_MONITOR_SCOPE, int(std::size(MonitorScopes))));
             update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
             update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
             update.startup = IsDlgButtonChecked(window, IDC_STARTUP) == BST_CHECKED;
@@ -3538,6 +3697,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         if (app->settingsBrush_) DeleteObject(app->settingsBrush_);
         if (app->settingsRailBrush_) DeleteObject(app->settingsRailBrush_);
         app->settingsBrush_ = app->settingsRailBrush_ = nullptr;
+        app->settingsBackground_ = {};
         app->releaseSettingsFonts();
         app->settingsFontResource_.load({});
         app->settingsWindow_ = nullptr;
@@ -3737,7 +3897,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (!single) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND window = FindWindowW(WindowClass, nullptr);
-        if (window) PostMessageW(window, WM_APP + 3, 0, 0);
+        if (window) {
+            const auto running = WindowProcessPath(window);
+            const auto launched = ProcessPath(GetCurrentProcessId());
+            if (!updated && !restored && !running.empty() && !launched.empty() && _wcsicmp(running.c_str(), launched.c_str()) != 0) {
+                const auto ini = JoinPath(JoinPath(KnownFolder(FOLDERID_LocalAppData), LegacyProfile), L"settings.ini");
+                const auto language = GetPrivateProfileIntW(LegacyProfile, L"Language", 0, ini.c_str());
+                if (language <= 2) UiLanguage = static_cast<Language>(language);
+                const auto text = std::wstring(Tr(L"Another copy of Vyriz is already running. Exit it from the tray before opening this copy.")) +
+                    L"\n\n" + running;
+                MessageBoxW(nullptr, text.c_str(), (std::wstring(Title) + L" " + VyrizVersion).c_str(), MB_OK | MB_ICONINFORMATION);
+            }
+            PostMessageW(window, WM_APP + 3, 0, 0);
+        }
         CloseHandle(single);
         return updated ? 1 : 0;
     }

@@ -1,4 +1,4 @@
-# Vyriz 4.8.0 user guide
+# Vyriz 4.9.0 user guide
 
 ## Install and set up
 
@@ -9,6 +9,10 @@ The default destination is **Pictures → Vyriz**. **Settings → Capture** cont
 The main tray menu follows the app’s Dark, Light or System appearance. Open **Capture modes** for the other ways to take a screenshot. **Recent captures** lists files and includes the shortcuts to the output folder and the latest video. **Tools** contains image and project opening, comparisons, sensitive-data review, capture status, recording settings and maintenance.
 
 If you are updating from Kadr, exit it before launching Vyriz. Your preferences, shortcuts and save location carry over. Vyriz opens existing **.kadr** projects and uses **.vyriz** for new projects.
+
+Use **Tray → Tools → Search region with Google Lens** to search a selected region. Vyriz first sends it to kappalol.com and opens the results in your browser. You can also choose **Search with Google Lens** for a picture under **Recent uploads**.
+
+Open **Settings → Displays** to limit interactive capture to the display under the pointer, the primary display, or the display with the active window. **All displays** lets you drag across monitors. **Entire desktop** and **Exact region** still use the complete desktop.
 
 ## Upload screenshots
 
@@ -108,7 +112,7 @@ Choose **More actions → Save editable project** to write a `.vyriz` file with 
 
 - In the tray, select **Edit last capture** to reopen the latest capture. You can assign it a shortcut in **Settings → Capture → Record shortcut**.
 - In **Settings → Advanced**, turn on **Keep the last unsaved capture in memory** to reopen a capture you only copied or did not export. Vyriz retains one image until the next capture or exit. The cache uses up to 64 MiB, or the layer and undo memory limit if it is lower.
-- Turn on **Save captures in year/month folders** in **Advanced** to sort automatic saves and **Ctrl + S** under folders like **2026/12**. **Save image as** still uses the path you choose. The same setting applies to all capture profiles and their own folders.
+- In **Advanced**, choose monthly folders such as **2026-12**, nested year/month folders, or no date subfolder. New settings use monthly folders and the **`{app}_{random}`** filename template for names such as **`chrome_K4w7FmS2.png`**. **Save image as** uses the path you choose.
 - In **Recent captures**, expand a filename and choose **Copy path** or **Copy filename** to paste text. Choose **Copy file** to paste the file into Explorer, or **Copy image** to paste the pixels into an editor.
 - The capture toolbar shows the active profile and its output, for example **Profile 1 · Clipboard + PNG**. If you set a capture delay, a countdown appears near the top-right of the current monitor. Use **Cancel delayed capture** in the tray to stop it.
 

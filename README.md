@@ -1,8 +1,8 @@
 # Vyriz
 
-Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG.
+Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG such as `2026-12/chrome_K4w7FmS2.png`. The folder groups captures by month and the filename starts with the active app.
 
-[Download Vyriz 4.8.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.8.0)
+[Download Vyriz 4.9.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.9.0)
 
 ## User guides
 
@@ -12,7 +12,7 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11.
 
 ## Getting started
 
-1. Extract `Vyriz-4.8.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
+1. Extract `Vyriz-4.9.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
 
@@ -32,6 +32,10 @@ In **4.3**, reopen the last capture from the tray, copy a recent capture's filen
 
 After **Print Screen**, hover a window or native control and right-click once to capture its bounds. Right-drag selects a free region. Capture works with the settings window open. Outline color, fill color and opacity are available under **Settings → Highlight**. Use **Settings → Fonts** to choose independent settings, tray, toolbar and annotation fonts. **Settings → Appearance → Color palette** offers 20 presets, including **Black and white**, **Minimal** and adaptations of familiar editor and terminal palettes. [VS Code themes](https://marketplace.visualstudio.com/items?itemName=zhuangtongfa.Material-theme) · [Windows Terminal palettes](https://learn.microsoft.com/windows/terminal/customize-settings/color-schemes) · [Catppuccin palette](https://catppuccin.com/palette/)
 
+## Multiple displays
+
+Set **Settings → Displays** to use all displays, the display under the pointer, the primary display, or the display with the active window for interactive capture. Limiting capture to one display reduces memory usage. **Entire desktop** and **Exact region** continue to cover all displays.
+
 ## History and quick access
 
 In the tray, open **Recent captures → Capture history** to search, preview and favorite saved images. **Tools** can open the clipboard as a canvas or open a drop window. An image dropped on an open canvas becomes a movable layer. In **Settings → Appearance → Tray commands**, choose three actions for the compact tray menu.
@@ -39,6 +43,8 @@ In the tray, open **Recent captures → Capture history** to search, preview and
 ## Share screenshots by link
 
 Enable **Settings → Upload → Automatically upload screenshots to kappalol.com**. The option starts off. When enabled, completed screenshots are sent in the background, even if you turn off local saving. Anyone with the resulting link can open the image. Vyriz copies the newest link when the clipboard is unchanged. Find the eight most recent links and their deletion links for this session in **Tray → Tools → Recent uploads**.
+
+Choose **Tray → Tools → Search region with Google Lens** to select and search an image. Vyriz uploads the selected region to kappalol.com, then opens Google Lens in your browser. You can also search an existing image from **Recent uploads**.
 
 ## Updates
 

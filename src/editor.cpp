@@ -736,7 +736,7 @@ struct Editor {
     HWND previousForeground = nullptr;
     HINSTANCE instance = nullptr;
     EditorCallback callback = nullptr;
-    RECT screen{}, monitor{}, panel{}, footer{}, crop{}, baseCrop{}, area{}, shownMeter{};
+    RECT screen{}, desktopAtOpen{}, monitor{}, panel{}, footer{}, crop{}, baseCrop{}, area{}, shownMeter{};
     Image original, rendered;
     AdvancedOptions options;
     Appearance appearance;
@@ -990,6 +990,9 @@ struct Editor {
             } else {
                 hint = Tr(L"Enter finish   ·   Esc cancel   ·   Tab hide toolbar");
             }
+        } else if (mode == Mode::Lens) {
+            title = L"Google Lens";
+            hint = Tr(L"Drag to search this region");
         } else if (mode == Mode::WindowPick) {
             title = Tr(L"Choose a window");
             hint = Tr(L"Move over a window to preview its bounds. Click to capture.");
@@ -1119,12 +1122,7 @@ struct Editor {
         }
     }
 
-    void paintSelection(HDC dc, RECT selection) const {
-        if (IsRectEmpty(&selection)) return;
-        Frame(dc, selection, palette.guide);
-        InflateRect(&selection, -1, -1);
-        Frame(dc, selection, palette.accent);
-    }
+
 
     void paintMeasurement(HDC dc, const RECT& invalid) const {
         if (!selecting || IsRectEmpty(&shownMeter) ||
@@ -1301,7 +1299,7 @@ struct Editor {
 
     void displayChanged() {
         const RECT current = DesktopBounds();
-        if (windowed && EqualRect(&screen, &current)) return;
+        if (windowed && EqualRect(&desktopAtOpen, &current)) return;
         if (!project && (choosing || (mode != Mode::After && layers.empty() && !drawing))) {
             finish(EditorResult::Cancelled);
             return;
@@ -1318,7 +1316,7 @@ struct Editor {
         if (GetCapture() == hwnd) ReleaseCapture();
         panning = false;
         project = windowed = true;
-        screen = current;
+        screen = desktopAtOpen = current;
         positionDocumentWindow(documentTitle.empty() ? Tr(L"Vyriz — preserved capture") : documentTitle.c_str());
     }
 
@@ -1381,14 +1379,15 @@ struct Editor {
                      invalid.left, invalid.top, SRCCOPY);
 
         if (drawing) renderMark(dc, active);
+        RECT guide = mode == Mode::Exact ? exactRegion : mode == Mode::WindowPick ? windowHighlight
+                                         : selecting ? area : crop;
         if (canHighlight() && !IsRectEmpty(&windowHighlight) &&
-            !selecting && !drawing && !manipulating && !panning && !originalPreview() && !pickingColor) {
+            !selecting && !drawing && !manipulating && !panning && !originalPreview() && !pickingColor)
+            guide = windowHighlight;
+        if (!IsRectEmpty(&guide)) {
             if (!highlightPainter) highlightPainter.emplace(options.highlight);
-            highlightPainter->draw(dc, windowHighlight);
+            highlightPainter->draw(dc, guide);
         }
-        const RECT guide = mode == Mode::Exact ? exactRegion : mode == Mode::WindowPick ? windowHighlight
-                                               : selecting ? area : crop;
-        paintSelection(dc, guide);
         if (selecting && options.loupe && !IsRectEmpty(&loupeBox)) {
             StretchBlt(dc, loupeBox.left, loupeBox.top, Width(loupeBox), Height(loupeBox),
                        display.dc, loupeSource.x, loupeSource.y, 24, 20, SRCCOPY);
@@ -1406,10 +1405,10 @@ struct Editor {
         if (!hwnd || finishing) return;
         finishing = true;
         const RECT desktop = DesktopBounds();
-        if (!project && !EqualRect(&desktop, &screen)) result = EditorResult::Cancelled;
+        if (!project && !EqualRect(&desktop, &desktopAtOpen)) result = EditorResult::Cancelled;
         Image output;
         RECT screenBox = box;
-        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive) {
+        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive || result == EditorResult::Lens) {
             const RECT full = original.bounds();
             if (EqualRect(&box, &full)) {
                 output = rendered ? std::move(rendered) : std::move(original);
@@ -2225,7 +2224,9 @@ struct Editor {
             }
             if (!EqualRect(&before, &area)) {
                 const RECT span = Unite(before, area);
-                // The anchor is fixed. Only the moving edges and their old positions need repainting.
+                // A moving origin changes the phase of the dashes on the opposite edges.
+                if (before.left != area.left || before.top != area.top)
+                    redrawCanvas(span);
                 if (before.left != area.left || before.right != area.right) {
                     RECT vertical = span;
                     if (before.left == area.left)
@@ -2315,7 +2316,7 @@ struct Editor {
             }
             finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
                    : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
-                   : EditorResult::Captured, chosen);
+                   : mode == Mode::Lens ? EditorResult::Lens : EditorResult::Captured, chosen);
         } else if (drawing && !right) {
             move(point);
             drawing = false;
@@ -2538,7 +2539,9 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     if (editor) { FocusEditor(); return; }
     auto state = std::make_shared<Editor>();
     state->previousForeground = GetForegroundWindow();
-    state->screen = DesktopBounds();
+    state->screen = state->desktopAtOpen = DesktopBounds();
+    RECT bounded{};
+    if (IntersectRect(&bounded, &state->desktopAtOpen, &input.captureBounds)) state->screen = bounded;
     state->options = options;
     state->appearance = appearance;
     state->project = !input.file.empty() || bool(document);
@@ -2568,7 +2571,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
         }
         state->documentTitle = Tr(L"Vyriz — editable project");
     } else state->original = Image::Capture(state->screen, options.cursor && mode != Mode::Scroll &&
-        mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive);
+        mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive && mode != Mode::Lens);
     if (!state->original) { callback(EditorResult::Failed, {}, {}); return; }
     state->mode = mode;
     state->palette = UsePalette(appearance);
@@ -2589,6 +2592,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
         state->monitor = monitor.rcMonitor;
     else
         state->monitor = state->screen;
+    if (!IntersectRect(&state->monitor, &state->monitor, &state->screen)) state->monitor = state->screen;
     OffsetRect(&state->monitor, -state->screen.left, -state->screen.top);
     if (state->project) {
         RECT bounds = state->original.bounds();
@@ -2626,7 +2630,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     editor = state;
     if (mode == Mode::Inline || mode == Mode::After) DragAcceptFiles(hwnd, TRUE);
     const RECT desktop = DesktopBounds();
-    if (!EqualRect(&desktop, &state->screen)) {
+    if (!EqualRect(&desktop, &state->desktopAtOpen)) {
         state->finish(EditorResult::Cancelled);
         return;
     }

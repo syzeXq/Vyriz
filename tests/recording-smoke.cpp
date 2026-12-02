@@ -13,8 +13,10 @@
 #include <commctrl.h>
 #include <dlgs.h>
 #include "../src/resource.h"
+#include "../src/updater.h"
 
 namespace {
+constexpr wchar_t SettingsCaption[] = L"Settings · Vyriz " VYRIZ_CURRENT_VERSION;
 HANDLE appProcess = nullptr, limitsJob = nullptr;
 std::wstring configFile, previousConfig, historyFile, previousHistory;
 
@@ -284,7 +286,7 @@ void TestEditor(HWND tray, const std::wstring& folder, const std::wstring& confi
           "saved region shortcut takes the same-sized capture directly");
 
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    const auto settings = Await(nullptr, L"Settings · Vyriz");
+    const auto settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "settings dialog opens");
     PostMessageW(settings, WM_COMMAND, IDC_RECORD_SHORTCUT, 0);
     const auto recorder = Await(nullptr, L"Record shortcut…");
@@ -478,7 +480,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     }
 
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    auto settings = Await(nullptr, L"Settings · Vyriz");
+    auto settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "settings are available for delayed copy-only capture");
     PostMessageW(settings, WM_COMMAND, IDC_ADVANCED, 0);
     const auto advanced = Await(nullptr, L"Advanced settings");
@@ -584,7 +586,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
     Pump(200);
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    settings = Await(nullptr, L"Settings · Vyriz");
+    settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "Vyriz settings open again");
     Pump(140);
     SendMessageW(settings, WM_COMMAND, IDC_PAGE_STYLE, 0);
@@ -596,7 +598,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     CheckLegacyProject(tray, folder);
     Pump(200);
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    settings = Await(nullptr, L"Settings · Vyriz");
+    settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "settings open for update preferences");
     PostMessageW(settings, WM_COMMAND, IDC_UPDATES_BUTTON, 0);
     auto updates = Await(nullptr, L"Update preferences", 5000);
@@ -777,7 +779,7 @@ void Test46(HWND tray, const std::wstring& folder, const std::wstring& config) {
     Pump(200);
 
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    auto settings = Await(nullptr, L"Settings · Vyriz");
+    auto settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "settings open for tray customization");
     Pump(140);
     SendMessageW(settings, WM_COMMAND, IDC_PAGE_STYLE, 0);
@@ -819,10 +821,16 @@ POINT ToCanvas(POINT screen) {
 
 void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    auto settings = Await(nullptr, L"Settings · Vyriz");
+    auto settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "redesigned settings are open");
     Pump(200);
     Check(IsWindowVisible(settings) != 0, "settings are visible on the desktop");
+    const HWND upload = GetDlgItem(settings, IDC_PAGE_UPLOAD);
+    Check(IsWindowVisible(upload), "Upload navigation is visible in the real settings dialog");
+    SendMessageW(upload, BM_CLICK, 0, 0);
+    Check(IsWindowVisible(GetDlgItem(settings, IDC_UPLOAD)) &&
+          IsDlgButtonChecked(settings, IDC_UPLOAD) == BST_UNCHECKED, "Upload opens by mouse and starts disabled");
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_CAPTURE, 0);
     RECT bounds{};
     GetWindowRect(settings, &bounds);
     const POINT origin = ToCanvas({bounds.left + 230, bounds.top + 165});
@@ -894,8 +902,20 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     Check(!IsWindow(editor) && ClipboardRegion(133, 70, 54, 29, 0xffffff),
           "one right-click captures the exact child control without overlay pixels");
 
+    editor = StartTestCapture(tray);
+    const POINT dragStart{corner.x + 12, corner.y + 12};
+    const POINT dragEnd{dragStart.x + 80, dragStart.y + 40};
+    SendMessageW(editor, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(dragStart.x, dragStart.y));
+    SendMessageW(editor, WM_MOUSEMOVE, MK_RBUTTON, MAKELPARAM(dragEnd.x, dragEnd.y));
+    Check(VisiblePixel(editor, dragStart.x + 3, dragStart.y) == RGB(255, 0, 0) &&
+          VisiblePixel(editor, dragStart.x + 9, dragStart.y) != RGB(255, 0, 0),
+          "manual selection uses the same dashed outline");
+    SendMessageW(editor, WM_RBUTTONUP, 0, MAKELPARAM(dragEnd.x, dragEnd.y));
+    Pump(200);
+    Check(ClipboardRegion(81, 41, 40, 20, 0xffffff), "manual selection guide stays out of the captured image");
+
     PostMessageW(tray, WM_APP + 3, 0, 0);
-    settings = Await(nullptr, L"Settings · Vyriz");
+    settings = Await(nullptr, SettingsCaption);
     Check(settings != nullptr, "settings reopened to disable the highlight");
     SendMessageW(settings, WM_COMMAND, IDC_PAGE_STYLE, 0);
     Pump(120);
@@ -1154,6 +1174,7 @@ int wmain(int argc, wchar_t** argv) {
                           L"VideoFPS=10\r\nVideoBitrate=600\r\nVideoEncoder=" + std::to_wstring(codec) + L"\r\n";
     if (codec == -3 || codec == -4) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\nFilename=Kadr_{date}_{time}\r\n"
                                 L"OpenClipboard=Ctrl+Alt+V\r\nDropImage=Ctrl+Alt+D\r\nHistory=Ctrl+Alt+H\r\n";
+    if (codec != -3 && codec != -4) contents += L"FolderLayout=0\r\n";
     if (codec == -5) contents += L"CaptureHighlight=1\r\nHighlightControls=1\r\nHighlightBorder=255\r\n"
                                 L"HighlightFill=65280\r\nHighlightBorderOpacity=100\r\nHighlightFillOpacity=34\r\n";
     HANDLE file = CreateFileW(config.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
