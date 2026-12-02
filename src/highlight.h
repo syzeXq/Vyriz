@@ -4,6 +4,7 @@
 struct HighlightOptions {
     bool enabled = true, controls = true;
     COLORREF border = RGB(119, 232, 205), fill = RGB(119, 232, 205);
+    COLORREF borderAlternate = RGB(12, 18, 22);
     int borderOpacity = 100, fillOpacity = 16;
 };
 

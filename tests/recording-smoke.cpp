@@ -486,7 +486,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     const auto advanced = Await(nullptr, L"Advanced settings");
     Check(advanced != nullptr, "advanced capture settings open");
     Pump(200);
-    Check(SendDlgItemMessageW(advanced, IDC_ADV_DATE_FOLDERS, BM_GETCHECK, 0, 0) == BST_CHECKED,
+    Check(SendDlgItemMessageW(advanced, IDC_ADV_DATE_FOLDERS, CB_GETCURSEL, 0, 0) == 2,
           "dated folder option loads");
     SendDlgItemMessageW(advanced, IDC_ADV_KEEP_UNSAVED, BM_SETCHECK, BST_CHECKED, 0);
     Check(SendDlgItemMessageW(advanced, IDC_ADV_DELAY, CB_SETCURSEL, 1, 0) == 1, "two-second delay selected");
@@ -494,7 +494,7 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     SendDlgItemMessageW(settings, IDC_SAVE, BM_SETCHECK, BST_UNCHECKED, 0);
     SendMessageW(settings, WM_COMMAND, IDOK, 0);
     Pump(200);
-    Check(!IsWindow(settings) && GetPrivateProfileIntW(L"Kadr", L"KeepUnsaved", 0, config.c_str()) == 1,
+    Check(IsWindow(settings) && GetPrivateProfileIntW(L"Kadr", L"KeepUnsaved", 0, config.c_str()) == 1,
           "opt-in for unsaved captures persists");
 
     SetForegroundWindow(backdrop);
@@ -593,7 +593,8 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
     Check(SendDlgItemMessageW(settings, IDC_THEME, CB_SETCURSEL, 1, 0) == 1, "light theme selected");
     SendMessageW(settings, WM_COMMAND, IDOK, 0);
     Pump(200);
-    Check(!IsWindow(settings), "light theme applied without restarting");
+    Check(IsWindow(settings), "light theme applied without closing settings");
+    SendMessageW(settings, WM_COMMAND, IDCANCEL, 0);
     CheckTrayPalette(tray, RGB(248, 251, 253));
     CheckLegacyProject(tray, folder);
     Pump(200);
@@ -787,13 +788,14 @@ void Test46(HWND tray, const std::wstring& folder, const std::wstring& config) {
     const auto commands = Await(nullptr, L"Tray commands", 4500);
     Check(commands != nullptr, "tray commands dialog opens");
     Pump(160);
-    Check(SendDlgItemMessageW(commands, 100, CB_SETCURSEL, 13, 0) == 13, "clipboard image selected for the first tray slot");
+    Check(SendDlgItemMessageW(commands, 100, CB_SETCURSEL, 19, 0) == 19, "clipboard image selected for the first tray slot");
     SendMessageW(commands, WM_COMMAND, IDOK, 0);
     SendMessageW(settings, WM_COMMAND, IDOK, 0);
     Pump(200);
     wchar_t chosen[48]{};
     GetPrivateProfileStringW(L"Kadr", L"TrayCommand1", L"", chosen, 48, config.c_str());
     Check(std::wstring(chosen) == L"OpenClipboard", "custom tray command persists when settings are saved");
+    SendMessageW(settings, WM_COMMAND, IDCANCEL, 0);
     PutClipboardImage(620, 420, blue);
     OpenTrayMenu(tray);
     ChoosePopupItem(L"Open clipboard image", VK_HOME, VK_DOWN, 0);
@@ -825,6 +827,23 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     Check(settings != nullptr, "redesigned settings are open");
     Pump(200);
     Check(IsWindowVisible(settings) != 0, "settings are visible on the desktop");
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_HOTKEYS, 0);
+    Check(IsWindowVisible(GetDlgItem(settings, IDC_LENS_HOTKEY)) &&
+          ControlText(settings, IDC_LENS_HOTKEY) == L"Ctrl+Alt+G", "Lens hotkey is shown with its default");
+    SendDlgItemMessageW(settings, IDC_LENS_HOTKEY, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"Ctrl+Alt+L"));
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_IMAGE, 0);
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_HOTKEYS, 0);
+    Check(ControlText(settings, IDC_LENS_HOTKEY) == L"Ctrl+Alt+L",
+          "editing a shortcut survives switching between settings sections");
+    SendMessageW(settings, WM_COMMAND, IDOK, 0);
+    wchar_t lensKey[48]{};
+    GetPrivateProfileStringW(L"Kadr", L"Lens", L"", lensKey, std::size(lensKey), config.c_str());
+    Check(std::wstring(lensKey) == L"Ctrl+Alt+L" && IsWindow(settings), "Lens hotkey persists and saving keeps settings open");
+    SendDlgItemMessageW(settings, IDC_SETTINGS_AUTOSAVE, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_CAPTURE, 0);
+    Check(GetPrivateProfileIntW(L"Kadr", L"AutosaveSettings", 0, config.c_str()) == 1,
+          "autosave commits changes as the user leaves a section");
+
     const HWND upload = GetDlgItem(settings, IDC_PAGE_UPLOAD);
     Check(IsWindowVisible(upload), "Upload navigation is visible in the real settings dialog");
     SendMessageW(upload, BM_CLICK, 0, 0);
@@ -874,8 +893,9 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
         Pump(70);
     Check(ControlText(settings, IDC_TRAY_FONT_FACE) != firstTrayFont, "tray font picker completes before saving");
     SendMessageW(settings, WM_COMMAND, IDOK, 0);
-    for (int i = 0; i < 50 && IsWindow(settings); ++i) Pump(50);
-    Check(!IsWindow(settings), "settings save closes the dialog");
+    Check(IsWindow(settings) && ControlText(settings, IDC_SETTINGS_STATUS) == L"Settings saved",
+          "saving settings leaves the dialog open and confirms the save");
+    SendMessageW(settings, WM_COMMAND, IDCANCEL, 0);
     wchar_t value[MAX_PATH]{};
     GetPrivateProfileStringW(L"Kadr", L"SettingsFontFile", L"", value, std::size(value), config.c_str());
     Check(std::wstring(value) == font, "settings font choice is saved");
@@ -900,7 +920,7 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     editor = StartTestCapture(tray);
     SendMessageW(editor, WM_MOUSEMOVE, 0, MAKELPARAM(inside.x, inside.y));
     Check(VisiblePixel(editor, corner.x + 3, corner.y) == RGB(255, 0, 0) &&
-          VisiblePixel(editor, corner.x + 9, corner.y) != RGB(255, 0, 0),
+          VisiblePixel(editor, corner.x + 9, corner.y) == RGB(0, 0, 255),
           "custom outline is dashed");
     const auto tinted = VisiblePixel(editor, inside.x, inside.y);
     Check(GetGValue(tinted) > GetRValue(tinted) && GetRValue(tinted) > 0,
@@ -916,7 +936,7 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     SendMessageW(editor, WM_RBUTTONDOWN, MK_RBUTTON, MAKELPARAM(dragStart.x, dragStart.y));
     SendMessageW(editor, WM_MOUSEMOVE, MK_RBUTTON, MAKELPARAM(dragEnd.x, dragEnd.y));
     Check(VisiblePixel(editor, dragStart.x + 3, dragStart.y) == RGB(255, 0, 0) &&
-          VisiblePixel(editor, dragStart.x + 9, dragStart.y) != RGB(255, 0, 0),
+          VisiblePixel(editor, dragStart.x + 9, dragStart.y) == RGB(0, 0, 255),
           "manual selection uses the same dashed outline");
     SendMessageW(editor, WM_RBUTTONUP, 0, MAKELPARAM(dragEnd.x, dragEnd.y));
     Pump(200);
@@ -954,6 +974,7 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     Check(GetPrivateProfileIntW(L"Kadr", L"PanelColor", 1, config.c_str()) == 0 &&
           GetPrivateProfileIntW(L"Kadr", L"Accent", 0, config.c_str()) == 0xffffff,
           "chosen palette is saved");
+    SendMessageW(settings, WM_COMMAND, IDCANCEL, 0);
     CheckTrayPalette(tray, RGB(0, 0, 0));
 
     editor = StartTestCapture(tray);
@@ -1184,7 +1205,7 @@ int wmain(int argc, wchar_t** argv) {
                                 L"OpenClipboard=Ctrl+Alt+V\r\nDropImage=Ctrl+Alt+D\r\nHistory=Ctrl+Alt+H\r\n";
     if (codec != -3 && codec != -4) contents += L"FolderLayout=0\r\n";
     if (codec == -5) contents += L"CaptureHighlight=1\r\nHighlightControls=1\r\nHighlightBorder=255\r\n"
-                                L"HighlightFill=65280\r\nHighlightBorderOpacity=100\r\nHighlightFillOpacity=34\r\n";
+                                L"HighlightFill=65280\r\nHighlightBorderAlternate=16711680\r\nHighlightBorderOpacity=100\r\nHighlightFillOpacity=34\r\n";
     HANDLE file = CreateFileW(config.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     Check(file != INVALID_HANDLE_VALUE &&

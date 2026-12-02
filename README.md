@@ -2,7 +2,7 @@
 
 Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG such as `2026-12/chrome_K4w7FmS2.png`. The folder groups captures by month and the filename starts with the active app.
 
-[Download Vyriz 4.9.1](https://github.com/syzeXq/Vyriz/releases/tag/v4.9.1)
+[Download Vyriz 4.9.2](https://github.com/syzeXq/Vyriz/releases/tag/v4.9.2)
 
 ## User guides
 
@@ -12,7 +12,7 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11.
 
 ## Getting started
 
-1. Extract `Vyriz-4.9.1.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
+1. Extract `Vyriz-4.9.2.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
 
@@ -30,7 +30,7 @@ In **4.3**, reopen the last capture from the tray, copy a recent capture's filen
 
 ## Window capture and settings
 
-After **Print Screen**, hover a window or native control and right-click once to capture its bounds. Right-drag selects a free region. Capture works with the settings window open. Outline color, fill color and opacity are available under **Settings → Highlight**. Use **Settings → Fonts** to choose independent settings, tray, toolbar and annotation fonts. **Settings → Appearance → Color palette** offers 20 presets, including **Black and white**, **Minimal** and adaptations of familiar editor and terminal palettes. [VS Code themes](https://marketplace.visualstudio.com/items?itemName=zhuangtongfa.Material-theme) · [Windows Terminal palettes](https://learn.microsoft.com/windows/terminal/customize-settings/color-schemes) · [Catppuccin palette](https://catppuccin.com/palette/)
+After **Print Screen**, hover a window or native control and right-click once to capture its bounds. Right-drag selects a free region. Capture works with the settings window open. Two alternating outline colors, fill color and opacity are available under **Settings → Highlight**. Use **Settings → Fonts** to choose independent settings, tray, toolbar and annotation fonts. **Settings → Appearance → Color palette** offers 20 presets, including **Black and white**, **Minimal** and adaptations of familiar editor and terminal palettes. [VS Code themes](https://marketplace.visualstudio.com/items?itemName=zhuangtongfa.Material-theme) · [Windows Terminal palettes](https://learn.microsoft.com/windows/terminal/customize-settings/color-schemes) · [Catppuccin palette](https://catppuccin.com/palette/)
 
 ## Multiple displays
 
@@ -38,7 +38,7 @@ Set **Settings → Displays** to use all displays, the display under the pointer
 
 ## History and quick access
 
-In the tray, open **Recent captures → Capture history** to search, preview and favorite saved images. **Tools** can open the clipboard as a canvas or open a drop window. An image dropped on an open canvas becomes a movable layer. In **Settings → Appearance → Tray commands**, choose three actions for the compact tray menu.
+In the tray, open **Recent captures → Capture history** to search, preview and favorite saved images. **Tools** can open the clipboard as a canvas or open a drop window. An image dropped on an open canvas becomes a movable layer. In **Settings → Appearance → Tray commands**, pin up to six actions, including Google Lens. **Pinned commands first** puts everything else in **All commands**. **Ctrl + Alt + G** starts Lens region search. Change it in **Settings → Hotkeys**.
 
 ## Share screenshots by link
 
@@ -48,7 +48,7 @@ Choose **Tray → Tools → Search region with Google Lens** to select and searc
 
 ## Updates
 
-Choose **Tools → Check for updates** in the tray. The update dialog shows the release notes and the download progress. Use **Settings → Updates** to control startup checks, automatic installation and post-update notes. Vyriz downloads only changed app files and keeps a rollback copy until the new version starts.
+Choose **Tools → Check for updates** in the tray. The update dialog shows the release notes and the download progress. Use **Settings → Updates** to control startup checks, automatic installation and post-update notes. **Save** applies settings and leaves the window open. **Autosave settings** saves changes when switching sections, closing settings or restarting for an update. With autosave off, unsaved edits trigger a choice to save, discard or wait. Vyriz downloads only changed app files and keeps a rollback copy until the new version starts.
 
 If you are running 4.4 or earlier, extract the 4.5 ZIP once to get the built-in updater.
 

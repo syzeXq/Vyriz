@@ -30,19 +30,20 @@ void HighlightPainter::draw(HDC dc, RECT area) {
     if (!options_.borderOpacity) return;
     const int width = Width(area), height = Height(area);
     const auto ink = Premultiply(options_.border, options_.borderOpacity);
+    const auto alternate = Premultiply(options_.borderAlternate, options_.borderOpacity);
     const int edgeX = std::min(2, width), edgeY = std::min(2, height);
     if (horizontal_.width < width) {
         horizontal_ = Image::Allocate(std::max({width, 256, horizontal_.width * 2}), 2);
         if (horizontal_) {
             for (int x = 0; x < horizontal_.width; ++x)
-                horizontal_.pixels[x] = horizontal_.pixels[x + horizontal_.width] = x % 12 < 7 ? ink : 0;
+                horizontal_.pixels[x] = horizontal_.pixels[x + horizontal_.width] = x % 12 < 7 ? ink : alternate;
         }
     }
     if (vertical_.height < height) {
         vertical_ = Image::Allocate(2, std::max({height, 256, vertical_.height * 2}));
         if (vertical_) {
             for (int y = 0; y < vertical_.height; ++y)
-                vertical_.pixels[y * 2] = vertical_.pixels[y * 2 + 1] = y % 12 < 7 ? ink : 0;
+                vertical_.pixels[y * 2] = vertical_.pixels[y * 2 + 1] = y % 12 < 7 ? ink : alternate;
         }
     }
     Blend(dc, {area.left, area.top, area.right, area.top + edgeY}, horizontal_, width, edgeY);

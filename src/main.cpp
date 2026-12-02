@@ -87,19 +87,24 @@ constexpr ActionInfo Actions[]{
     {L"Open clipboard image", L"OpenClipboard", L"", 0},
     {L"Drop an image…", L"DropImage", L"", 0},
     {L"Capture history…", L"History", L"", 0},
-    {L"Search region with Google Lens…", L"Lens", L"", 0},
+    {L"Search region with Google Lens…", L"Lens", L"Ctrl+Alt+G", IDC_LENS_HOTKEY},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
-constexpr std::array<Action, 3> DefaultTrayCommands{Action::Inline, Action::Record, Action::ReadText};
-constexpr Action TrayChoices[]{
-    Action::Inline, Action::Quick, Action::After, Action::Window, Action::PickWindow, Action::Monitor,
-    Action::Screen, Action::Scroll, Action::Exact, Action::Repeat, Action::Record, Action::ReadText,
-    Action::OpenImage, Action::OpenClipboard, Action::DropImage, Action::RedactText,
+using TrayCommands = std::array<Action, 6>;
+constexpr TrayCommands DefaultTrayCommands{
+    Action::Inline, Action::Record, Action::ReadText, Action::Count, Action::Count, Action::Count
 };
 
-bool ValidTrayCommands(const std::array<Action, 3>& commands) {
-    return commands[0] != commands[1] && commands[0] != commands[2] && commands[1] != commands[2];
+bool ValidTrayCommands(const TrayCommands& commands) {
+    std::array<bool, std::size(Actions)> seen{};
+    for (const auto command : commands) {
+        if (command == Action::Count) continue;
+        const auto index = static_cast<std::size_t>(command);
+        if (seen[index]) return false;
+        seen[index] = true;
+    }
+    return true;
 }
 
 struct SavedRegion {
@@ -170,7 +175,8 @@ bool OpenLens(HWND owner, const std::wstring& link) {
 
 struct Settings {
     UpdateOptions updates;
-    std::array<Action, 3> trayCommands = DefaultTrayCommands;
+    TrayCommands trayCommands = DefaultTrayCommands;
+    bool compactTray = false, autosave = false;
     bool copy = true;
     bool save = true;
     bool upload = false;
@@ -527,12 +533,15 @@ private:
     UpdateRelease updateOffer_;
     UpdateView updateView_ = UpdateView::Idle;
     std::wstring updateError_, startupNews_;
+    bool restartDeferred_ = false;
     bool updateManual_ = false, autoFlow_ = false, updateRestored_ = false, choosingUpdates_ = false;
     HFONT settingsFont_ = nullptr, settingsHeading_ = nullptr, settingsTitle_ = nullptr;
     PrivateFont settingsFontResource_;
     bool settingsHighContrast_ = false;
     int settingsPage_ = IDC_PAGE_CAPTURE;
     Appearance appearanceDraft_;
+    TrayCommands trayCommandsDraft_ = DefaultTrayCommands;
+    bool compactTrayDraft_ = false;
     AdvancedOptions advancedDraft_;
     std::array<std::wstring, std::size(Actions)> advancedKeysDraft_;
     DialogTheme settingsTheme_;
@@ -608,6 +617,11 @@ private:
     void closeUpdate();
     void renderUpdate(bool show = false);
     bool updateBusy() const;
+    Settings readSettingsDraft(HWND window, int& invalid) const;
+    bool settingsChanged(HWND window) const;
+    bool saveSettingsWindow(HWND window, bool showErrors = true);
+    bool finishSettingsEdits(bool restarting);
+    void navigateSettings(HWND window, int page);
     static void EditorComplete(EditorResult, Image, RECT);
     LRESULT message(UINT message, WPARAM wparam, LPARAM lparam);
     void start(Action action, HWND foreground = nullptr, int profile = 0, bool delayed = false);
@@ -714,13 +728,17 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.updates.check = setting(L"UpdateCheck", L"1") == L"1";
     candidate.updates.automatic = candidate.updates.check && setting(L"UpdateAutomatic", L"0") == L"1";
     candidate.updates.news = setting(L"UpdateNews", L"1") == L"1";
+    candidate.autosave = setting(L"AutosaveSettings", L"0") == L"1";
+    candidate.compactTray = setting(L"CompactTray", L"0") == L"1";
     for (std::size_t i = 0; i < candidate.trayCommands.size(); ++i) {
         const auto key = L"TrayCommand" + std::to_wstring(i + 1);
         const auto token = setting(key.c_str(), L"");
-        const auto choice = std::find_if(std::begin(TrayChoices), std::end(TrayChoices), [&](Action action) {
-            return token == Actions[static_cast<int>(action)].setting;
-        });
-        if (choice != std::end(TrayChoices)) candidate.trayCommands[i] = *choice;
+        if (token == L"-") candidate.trayCommands[i] = Action::Count;
+        else {
+            const auto choice = std::find_if(std::begin(Actions), std::end(Actions),
+                [&](const auto& action) { return token == action.setting; });
+            if (choice != std::end(Actions)) candidate.trayCommands[i] = static_cast<Action>(choice - std::begin(Actions));
+        }
     }
     if (!ValidTrayCommands(candidate.trayCommands)) candidate.trayCommands = DefaultTrayCommands;
     candidate.folder = setting(L"Folder", DefaultFolder().c_str());
@@ -745,11 +763,16 @@ Settings App::loadSettings(const std::wstring& path) const {
     appearance.trayFont = {setting(L"TrayFont", L""), setting(L"TrayFontFile", L"")};
     for (std::size_t i = 0; i < candidate.keys.size(); ++i)
         candidate.keys[i] = setting(Actions[i].setting, Actions[i].defaultKey);
+    if (setting(L"LensShortcutConfigured", L"0") != L"1" && candidate.keys[static_cast<int>(Action::Lens)].empty())
+        candidate.keys[static_cast<int>(Action::Lens)] = Actions[static_cast<int>(Action::Lens)].defaultKey;
     auto& options = candidate.advanced;
     auto& highlight = options.highlight;
     highlight.enabled = setting(L"CaptureHighlight", L"1") == L"1";
     highlight.controls = setting(L"HighlightControls", L"1") == L"1";
     highlight.border = ReadColor(setting(L"HighlightBorder", L""), highlight.border);
+    const auto brightness = 3 * GetRValue(highlight.border) + 6 * GetGValue(highlight.border) + GetBValue(highlight.border);
+    highlight.borderAlternate = ReadColor(setting(L"HighlightBorderAlternate", L""),
+                                          brightness < 1280 ? RGB(255, 255, 255) : highlight.borderAlternate);
     highlight.fill = ReadColor(setting(L"HighlightFill", L""), highlight.fill);
     highlight.borderOpacity = ReadNumber(setting(L"HighlightBorderOpacity", L""), highlight.borderOpacity, 0, 100);
     highlight.fillOpacity = ReadNumber(setting(L"HighlightFillOpacity", L""), highlight.fillOpacity, 0, 100);
@@ -816,9 +839,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     return candidate;
 }
 
-bool App::writeSettings(const Settings& settings, const std::wstring& path) {
-    const auto& destination = path.empty() ? settingsFile_ : path;
-    if (destination.empty()) return false;
+std::wstring SettingsText(const Settings& settings) {
     std::wstring data = L"\ufeff[Kadr]\r\n";
     const auto add = [&data](const wchar_t* key, const std::wstring& value) {
         data += key;
@@ -852,8 +873,14 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"UpdateCheck", settings.updates.check ? L"1" : L"0");
     add(L"UpdateAutomatic", settings.updates.automatic ? L"1" : L"0");
     add(L"UpdateNews", settings.updates.news ? L"1" : L"0");
-    for (std::size_t i = 0; i < settings.trayCommands.size(); ++i)
-        add((L"TrayCommand" + std::to_wstring(i + 1)).c_str(), Actions[static_cast<int>(settings.trayCommands[i])].setting);
+    add(L"AutosaveSettings", settings.autosave ? L"1" : L"0");
+    add(L"LensShortcutConfigured", L"1");
+    add(L"CompactTray", settings.compactTray ? L"1" : L"0");
+    for (std::size_t i = 0; i < settings.trayCommands.size(); ++i) {
+        const auto command = settings.trayCommands[i];
+        add((L"TrayCommand" + std::to_wstring(i + 1)).c_str(),
+            command == Action::Count ? L"-" : Actions[static_cast<int>(command)].setting);
+    }
     add(L"Folder", settings.folder);
     add(L"ImageFormat", ImageFormats[static_cast<int>(settings.output.format)].name);
     add(L"JpegQuality", std::to_wstring(settings.output.jpegQuality));
@@ -877,6 +904,7 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"CaptureHighlight", highlight.enabled ? L"1" : L"0");
     add(L"HighlightControls", highlight.controls ? L"1" : L"0");
     add(L"HighlightBorder", std::to_wstring(highlight.border));
+    add(L"HighlightBorderAlternate", std::to_wstring(highlight.borderAlternate));
     add(L"HighlightFill", std::to_wstring(highlight.fill));
     add(L"HighlightBorderOpacity", std::to_wstring(highlight.borderOpacity));
     add(L"HighlightFillOpacity", std::to_wstring(highlight.fillOpacity));
@@ -917,6 +945,13 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     }
     add(L"OcrLanguage", settings.ocrLanguage);
     for (std::size_t i = 0; i < settings.keys.size(); ++i) add(Actions[i].setting, settings.keys[i]);
+    return data;
+}
+
+bool App::writeSettings(const Settings& settings, const std::wstring& path) {
+    const auto& destination = path.empty() ? settingsFile_ : path;
+    if (destination.empty()) return false;
+    const auto data = SettingsText(settings);
 
     const std::wstring temporary = destination + L".tmp";
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -2247,24 +2282,29 @@ void App::openDropWindow() {
 }
 
 void App::editTrayCommands(HWND owner) {
-    std::vector<std::wstring> choices;
-    for (const auto action : TrayChoices) choices.emplace_back(Actions[static_cast<int>(action)].title);
+    std::vector<std::wstring> choices{L"No command"};
+    for (const auto& action : Actions) choices.emplace_back(action.title);
+    const wchar_t* slots[]{L"First command", L"Second command", L"Third command",
+                          L"Fourth command", L"Fifth command", L"Sixth command"};
     std::vector<InputField> fields;
-    const wchar_t* slots[]{L"First command", L"Second command", L"Third command"};
-    for (std::size_t i = 0; i < std::size(slots); ++i) {
-        const auto item = std::find(std::begin(TrayChoices), std::end(TrayChoices), settings_.trayCommands[i]);
-        fields.push_back({slots[i], std::to_wstring(item - std::begin(TrayChoices)), choices});
+    for (std::size_t i = 0; i < trayCommandsDraft_.size(); ++i) {
+        const auto command = trayCommandsDraft_[i];
+        fields.push_back({slots[i], std::to_wstring(command == Action::Count ? 0 : static_cast<int>(command) + 1), choices});
     }
-    auto update = settings_;
-    while (EditFields(owner, settings_.appearance, L"Tray commands", fields)) {
-        for (std::size_t i = 0; i < fields.size(); ++i)
-            update.trayCommands[i] = TrayChoices[FieldNumber(fields[i].value, 0, int(std::size(TrayChoices)) - 1, 0)];
-        if (!ValidTrayCommands(update.trayCommands)) {
-            MessageBoxW(owner, Tr(L"Choose three different tray commands."), Title, MB_OK | MB_ICONINFORMATION);
+    fields.push_back({L"Tray layout", compactTrayDraft_ ? L"1" : L"0", {L"Standard", L"Pinned commands first"}});
+    while (EditFields(owner, appearanceDraft_, L"Tray commands", fields)) {
+        TrayCommands commands;
+        for (std::size_t i = 0; i < commands.size(); ++i) {
+            const int index = FieldNumber(fields[i].value, 0, static_cast<int>(Action::Count), 0);
+            commands[i] = index ? static_cast<Action>(index - 1) : Action::Count;
+        }
+        if (!ValidTrayCommands(commands)) {
+            MessageBoxW(owner, Tr(L"Choose different tray commands."), Title, MB_OK | MB_ICONINFORMATION);
             continue;
         }
-        if (writeSettings(update)) settings_.trayCommands = update.trayCommands;
-        else MessageBoxW(owner, Tr(L"Could not write settings to LocalAppData."), Title, MB_OK | MB_ICONWARNING);
+        trayCommandsDraft_ = commands;
+        compactTrayDraft_ = fields.back().value == L"1";
+        SetDlgItemTextW(owner, IDC_SETTINGS_STATUS, L"");
         return;
     }
 }
@@ -2272,8 +2312,8 @@ void App::editTrayCommands(HWND owner) {
 void App::recordShortcut(HWND owner) {
     Settings update = settings_;
     update.keys = advancedKeysDraft_;
-    for (std::size_t i = 0; i <= static_cast<std::size_t>(Action::Scroll); ++i)
-        update.keys[i] = Trim(DialogText(owner, Actions[i].control));
+    for (std::size_t i = 0; i < std::size(Actions); ++i)
+        if (GetDlgItem(owner, Actions[i].control)) update.keys[i] = Trim(DialogText(owner, Actions[i].control));
 
     std::vector<std::wstring> actions;
     for (const auto& info : Actions) actions.emplace_back(Tr(info.title));
@@ -2317,7 +2357,7 @@ void App::recordShortcut(HWND owner) {
         else if (!registered) UnregisterHotKey(hwnd_, probeId);
         if (problem.empty()) {
             advancedKeysDraft_ = std::move(update.keys);
-            if (action <= static_cast<int>(Action::Scroll))
+            if (GetDlgItem(owner, Actions[action].control))
                 SetDlgItemTextW(owner, Actions[action].control, advancedKeysDraft_[action].c_str());
             return;
         }
@@ -2408,28 +2448,32 @@ void App::menu() {
             return std::find(settings_.trayCommands.begin(), settings_.trayCommands.end(), item) != settings_.trayCommands.end();
         };
         const auto favorite = [&](Action item) {
+            if (item == Action::Count) return;
             action(root, item, item == Action::ReadText ? L"Recognize text (OCR)" : nullptr);
         };
-        favorite(settings_.trayCommands[0]);
-        const HMENU modes = submenu(root, L"Capture modes");
+        const bool compact = settings_.compactTray;
+        if (compact) {
+            for (const auto item : settings_.trayCommands) favorite(item);
+        } else favorite(settings_.trayCommands[0]);
+        const HMENU groups = compact ? submenu(root, L"All commands") : root;
+        const HMENU modes = submenu(groups, L"Capture modes");
         for (const auto item : {Action::Quick, Action::After, Action::Window, Action::PickWindow, Action::Monitor,
                                 Action::Screen, Action::Scroll, Action::Exact, Action::Repeat,
-                                Action::Area1, Action::Area2, Action::Area3}) action(modes, item);
+                                Action::Area1, Action::Area2, Action::Area3}) if (!pinned(item)) action(modes, item);
         if (!pinned(Action::Inline)) action(modes, Action::Inline);
-        favorite(settings_.trayCommands[1]);
-        favorite(settings_.trayCommands[2]);
-        separator(root);
-        action(root, Action::EditLast);
-        popup.history = submenu(root, L"Recent captures…");
+        if (!compact) for (std::size_t i = 1; i < settings_.trayCommands.size(); ++i) favorite(settings_.trayCommands[i]);
+        separator(groups);
+        if (!pinned(Action::EditLast)) action(groups, Action::EditLast);
+        popup.history = submenu(groups, L"Recent captures…");
         add(popup.history, 0, L"No recent captures", false);
-        const HMENU tools = submenu(root, L"Tools");
-        action(tools, Action::OpenImage);
+        const HMENU tools = submenu(groups, L"Tools");
+        if (!pinned(Action::OpenImage)) action(tools, Action::OpenImage);
         add(tools, projectItem, L"Open editable project…");
         add(tools, compareItem, L"Compare images…");
-        action(tools, Action::RedactText);
-        action(tools, Action::Lens);
-        action(tools, Action::OpenClipboard);
-        action(tools, Action::DropImage);
+        if (!pinned(Action::RedactText)) action(tools, Action::RedactText);
+        if (!pinned(Action::Lens)) action(tools, Action::Lens);
+        if (!pinned(Action::OpenClipboard)) action(tools, Action::OpenClipboard);
+        if (!pinned(Action::DropImage)) action(tools, Action::DropImage);
         if (!pinned(Action::Record)) action(tools, Action::Record);
         if (!pinned(Action::ReadText)) action(tools, Action::ReadText, L"Recognize text (OCR)");
         separator(tools);
@@ -2511,7 +2555,7 @@ void App::menu() {
     else if (choice == compareItem) compare();
     else if (choice == importItem || choice == exportItem) settingsTransfer(choice == exportItem);
     else if (choice == diagnosticItem) diagnostic();
-    else if (choice == exitItem) shutdown();
+    else if (choice == exitItem) { if (finishSettingsEdits(false)) shutdown(); }
     else if (choice >= RecentBase && std::size_t((choice - RecentBase) / RecentCommands) < popup.recent.size()) {
         const auto& path = popup.recent[(choice - RecentBase) / RecentCommands];
         const int command = (choice - RecentBase) % RecentCommands;
@@ -2545,7 +2589,7 @@ constexpr int CaptureFields[] = {
 constexpr int HotkeyFields[] = {
     IDC_SECTION_KEYS, IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
     IDC_LABEL_WINDOW, IDC_WINDOW, IDC_LABEL_SCREEN, IDC_SCREEN, IDC_LABEL_SCROLL, IDC_SCROLL,
-    IDC_KEY_HINT, IDC_RESET_KEYS, IDC_RECORD_SHORTCUT,
+    IDC_KEY_HINT, IDC_RESET_KEYS, IDC_RECORD_SHORTCUT, IDC_LENS_HOTKEY, IDC_LABEL_LENS_HOTKEY,
 };
 constexpr int ImageFields[] = {
     IDC_SECTION_IMAGE, IDC_LABEL_FORMAT, IDC_FORMAT, IDC_FORMAT_HINT, IDC_LABEL_QUALITY,
@@ -2563,7 +2607,7 @@ constexpr int FontFields[] = {
     IDC_LABEL_TEXT_FONT, IDC_TEXT_FACE, IDC_TEXT_FONT, IDC_TEXT_FILE, IDC_RESET_UI_FONTS,
 };
 constexpr int HighlightFields[] = {
-    IDC_HIGHLIGHT_ENABLED, IDC_HIGHLIGHT_CONTROLS, IDC_HIGHLIGHT_BORDER, IDC_HIGHLIGHT_FILL,
+    IDC_HIGHLIGHT_ENABLED, IDC_HIGHLIGHT_CONTROLS, IDC_HIGHLIGHT_BORDER, IDC_HIGHLIGHT_BORDER_ALT, IDC_HIGHLIGHT_FILL,
     IDC_HIGHLIGHT_BORDER_LABEL, IDC_HIGHLIGHT_FILL_LABEL, IDC_HIGHLIGHT_BORDER_OPACITY, IDC_HIGHLIGHT_FILL_OPACITY,
     IDC_HIGHLIGHT_PREVIEW, IDC_HIGHLIGHT_HINT,
 };
@@ -3096,7 +3140,8 @@ void ShowHighlight(HWND window, const HighlightOptions& options, bool restoreVal
         SetDlgItemInt(window, IDC_HIGHLIGHT_BORDER_OPACITY, options.borderOpacity, FALSE);
         SetDlgItemInt(window, IDC_HIGHLIGHT_FILL_OPACITY, options.fillOpacity, FALSE);
     }
-    DescribeColor(window, IDC_HIGHLIGHT_BORDER, Tr(L"Outline"), options.border);
+    DescribeColor(window, IDC_HIGHLIGHT_BORDER, Tr(L"Outline 1"), options.border);
+    DescribeColor(window, IDC_HIGHLIGHT_BORDER_ALT, Tr(L"Outline 2"), options.borderAlternate);
     DescribeColor(window, IDC_HIGHLIGHT_FILL, Tr(L"Fill"), options.fill);
     EnableWindow(GetDlgItem(window, IDC_HIGHLIGHT_CONTROLS), options.enabled);
     InvalidateRect(GetDlgItem(window, IDC_HIGHLIGHT_PREVIEW), nullptr, FALSE);
@@ -3196,8 +3241,9 @@ void App::updateLaunched(std::wstring notes, bool restored) {
 
 bool App::updateBusy() const {
     return !IsWindowEnabled(hwnd_) || welcomeNeeded_ || choosingUpdates_ || choosingRegion_ || choosingRecording_ || reviewingOcr_ ||
-        IsEditorOpen() || settingsWindow_ || trayPopup_ || scroll_ || recorder_.active() || delayed_ ||
-        saving_ || !pending_.empty() || failedSave_ || clipboard_;
+        IsEditorOpen() || (settingsWindow_ && !IsWindowEnabled(settingsWindow_)) ||
+        hotkeyRecording_ || trayPopup_ || scroll_ || recorder_.active() || delayed_ ||
+        saving_ || !pending_.empty() || failedSave_ || clipboard_ || upload_ || !pendingUploads_.empty();
 }
 
 void App::checkUpdate(bool manual) {
@@ -3221,6 +3267,7 @@ void App::checkUpdate(bool manual) {
 void App::downloadUpdate(bool automatic) {
     if (updateView_ != UpdateView::Offered || updateTask_) return;
     autoFlow_ = automatic;
+    restartDeferred_ = false;
     updateView_ = UpdateView::Downloading;
     updateTask_ = DownloadVyrizUpdate(updateOffer_);
     SetTimer(hwnd_, UpdatePollTimer, 200, nullptr);
@@ -3273,7 +3320,16 @@ void App::updateTick() {
         return;
     }
     if (updateView_ == UpdateView::Prepared) {
-        if (updateBusy()) return;
+        if (restartDeferred_ || updateBusy()) return;
+        restartDeferred_ = true;
+        const bool ready = finishSettingsEdits(true);
+        if (updateView_ != UpdateView::Prepared || exiting_) return;
+        if (!ready) {
+            KillTimer(hwnd_, UpdatePollTimer);
+            renderUpdate(true);
+            return;
+        }
+        restartDeferred_ = false;
         if (StartVyrizInstall()) {
             shutdown();
             return;
@@ -3290,7 +3346,7 @@ void App::closeUpdate() {
     if (updateTask_) updateTask_->cancelled = true;
     if (updateView_ == UpdateView::Prepared) CleanVyrizUpdate();
     updateView_ = UpdateView::Idle;
-    updateManual_ = autoFlow_ = false;
+    updateManual_ = autoFlow_ = restartDeferred_ = false;
     if (updateWindow_) DestroyWindow(updateWindow_);
     if (!updateTask_) KillTimer(hwnd_, UpdatePollTimer);
 }
@@ -3321,7 +3377,8 @@ void App::renderUpdate(bool show) {
         dismiss = L"Cancel";
         break;
     case UpdateView::Prepared:
-        status = Tr(L"Ready to restart after Vyriz finishes its current work.");
+        status = Tr(restartDeferred_ ? L"Update downloaded. Restart when ready."
+                                     : L"Ready to restart after Vyriz finishes its current work.");
         notes = updateOffer_.notes;
         dismiss = L"Later";
         break;
@@ -3339,10 +3396,11 @@ void App::renderUpdate(bool show) {
     }
     SetDlgItemTextW(updateWindow_, IDC_UPDATE_STATUS, status.c_str());
     SetDlgItemTextW(updateWindow_, IDC_UPDATE_NOTES, notes.c_str());
-    SetDlgItemTextW(updateWindow_, IDOK, Tr(L"Download and restart"));
+    SetDlgItemTextW(updateWindow_, IDOK, Tr(updateView_ == UpdateView::Prepared ? L"Restart now" : L"Download and restart"));
     SetDlgItemTextW(updateWindow_, IDCANCEL, Tr(dismiss));
     const auto install = GetDlgItem(updateWindow_, IDOK);
-    ShowWindow(install, updateView_ == UpdateView::Offered ? SW_SHOW : SW_HIDE);
+    ShowWindow(install, updateView_ == UpdateView::Offered ||
+        (updateView_ == UpdateView::Prepared && restartDeferred_) ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(updateWindow_, IDC_UPDATE_NOTES), notes.empty() ? SW_HIDE : SW_SHOW);
     ShowWindow(GetDlgItem(updateWindow_, IDC_UPDATE_PROGRESS),
                updateView_ == UpdateView::Downloading || updateView_ == UpdateView::Prepared ? SW_SHOW : SW_HIDE);
@@ -3364,6 +3422,11 @@ INT_PTR CALLBACK App::UpdateProc(HWND window, UINT message, WPARAM wparam, LPARA
     switch (message) {
     case WM_COMMAND:
         if (LOWORD(wparam) == IDOK && app->updateView_ == UpdateView::Offered) app->downloadUpdate(false);
+        else if (LOWORD(wparam) == IDOK && app->updateView_ == UpdateView::Prepared && app->restartDeferred_) {
+            app->restartDeferred_ = false;
+            SetTimer(app->hwnd_, UpdatePollTimer, 200, nullptr);
+            app->updateTick();
+        }
         if (LOWORD(wparam) == IDCANCEL) app->closeUpdate();
         return TRUE;
     case WM_CLOSE: app->closeUpdate(); return TRUE;
@@ -3424,13 +3487,131 @@ void App::refreshSettingsStyle(HWND window) {
     settingsTheme_.apply(window, appearanceDraft_, true);
 }
 
+Settings App::readSettingsDraft(HWND window, int& invalid) const {
+    Settings update = settings_;
+    update.trayCommands = trayCommandsDraft_;
+    update.compactTray = compactTrayDraft_;
+    update.autosave = IsDlgButtonChecked(window, IDC_SETTINGS_AUTOSAVE) == BST_CHECKED;
+    update.advanced = advancedDraft_;
+    const auto& outline = DialogText(window, IDC_HIGHLIGHT_BORDER_OPACITY);
+    const auto& fill = DialogText(window, IDC_HIGHLIGHT_FILL_OPACITY);
+    update.advanced.highlight.borderOpacity = ReadNumber(outline, -1, 0, 100);
+    update.advanced.highlight.fillOpacity = ReadNumber(fill, -1, 0, 100);
+    update.language = static_cast<Language>(ReadCombo(window, IDC_LANGUAGE, 3));
+    update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
+    update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
+    update.upload = IsDlgButtonChecked(window, IDC_UPLOAD) == BST_CHECKED;
+    update.uploadProvider = static_cast<UploadProvider>(ReadCombo(window, IDC_UPLOAD_PROVIDER, 2));
+    update.monitorScope = static_cast<MonitorScope>(ReadCombo(window, IDC_MONITOR_SCOPE, int(std::size(MonitorScopes))));
+    update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
+    update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
+    update.startup = IsDlgButtonChecked(window, IDC_STARTUP) == BST_CHECKED;
+    update.folder = Trim(DialogText(window, IDC_FOLDER));
+    update.keys = advancedKeysDraft_;
+    for (std::size_t i = 0; i < std::size(Actions); ++i)
+        if (GetDlgItem(window, Actions[i].control)) update.keys[i] = Trim(DialogText(window, Actions[i].control));
+    update.importMegapixels = ImportSizes[ReadCombo(window, IDC_IMPORT_SIZE, int(std::size(ImportSizes)))].megapixels;
+    update.output.format = static_cast<ImageFormat>(ReadCombo(window, IDC_FORMAT, int(ImageFormat::Count)));
+    const int quality = ReadNumber(DialogText(window, IDC_QUALITY), 0, 1, 100);
+    if (quality) update.output.jpegQuality = quality;
+    update.appearance = appearanceDraft_;
+    update.appearance.theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
+    update.appearance.penSize = ReadNumber(DialogText(window, IDC_PEN_SIZE), 0, 1, 28);
+    invalid = 0;
+    if (update.advanced.highlight.borderOpacity < 0) invalid = IDC_HIGHLIGHT_BORDER_OPACITY;
+    else if (update.advanced.highlight.fillOpacity < 0) invalid = IDC_HIGHLIGHT_FILL_OPACITY;
+    else if (update.output.format == ImageFormat::Jpeg && !quality) invalid = IDC_QUALITY;
+    else if (!update.appearance.penSize) invalid = IDC_PEN_SIZE;
+    return update;
+}
+
+bool App::settingsChanged(HWND window) const {
+    int invalid = 0;
+    const auto draft = readSettingsDraft(window, invalid);
+    return invalid || SettingsText(draft) != SettingsText(settings_);
+}
+
+bool App::saveSettingsWindow(HWND window, bool showErrors) {
+    if (IsEditorOpen()) {
+        if (showErrors) FocusEditor();
+        return false;
+    }
+    int invalid = 0;
+    const auto update = readSettingsDraft(window, invalid);
+    if (invalid) {
+        SetDlgItemTextW(window, IDC_SETTINGS_STATUS, Tr(L"Unsaved changes"));
+        if (showErrors) {
+            const bool opacity = invalid == IDC_HIGHLIGHT_BORDER_OPACITY || invalid == IDC_HIGHLIGHT_FILL_OPACITY;
+            settingsPage_ = opacity ? IDC_PAGE_HIGHLIGHT : invalid == IDC_QUALITY ? IDC_PAGE_IMAGE : IDC_PAGE_STYLE;
+            ShowSettingsPage(window, settingsPage_);
+            MessageBoxW(window, Tr(opacity ? L"Enter an opacity from 0 to 100." :
+                invalid == IDC_QUALITY ? L"Enter a JPEG quality from 1 to 100." : L"Enter a pen thickness from 1 to 28."),
+                Title, MB_OK | MB_ICONINFORMATION);
+            SetFocus(GetDlgItem(window, invalid));
+        }
+        return false;
+    }
+    std::wstring problem;
+    const auto oldLanguage = settings_.language;
+    const bool changed = SettingsText(update) != SettingsText(settings_);
+    if (changed && !applySettings(update, problem)) {
+        SetDlgItemTextW(window, IDC_SETTINGS_STATUS, Tr(L"Unsaved changes"));
+        if (showErrors) MessageBoxW(window, problem.c_str(), Tr(L"Settings · Vyriz"), MB_OK | MB_ICONWARNING);
+        return false;
+    }
+    advancedDraft_ = settings_.advanced;
+    appearanceDraft_ = settings_.appearance;
+    advancedKeysDraft_ = settings_.keys;
+    if (settings_.language != oldLanguage) {
+        TranslateDialog(window, IDD_SETTINGS);
+        SetWindowTextW(window, (std::wstring(Tr(L"Settings · Vyriz")) + L" " + VyrizVersion).c_str());
+        for (const auto& [id, label] : {std::pair{IDC_ADVANCED, L"Advanced…"}, {IDC_UPDATES_BUTTON, L"Updates…"},
+            {IDC_TRAY_COMMANDS, L"Tray commands…"}, {IDC_RECORD_SHORTCUT, L"Record shortcut…"}})
+            SetDlgItemTextW(window, id, Tr(label));
+        FillThemes(window, IDC_THEME, settings_.appearance.theme);
+        SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_RESETCONTENT, 0, 0);
+        for (const auto* item : MonitorScopes)
+            SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(item)));
+        SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_SETCURSEL, static_cast<WPARAM>(settings_.monitorScope), 0);
+        SendDlgItemMessageW(window, IDC_PALETTE_PRESET, CB_RESETCONTENT, 0, 0);
+        SendDlgItemMessageW(window, IDC_PALETTE_PRESET, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(L"Theme colors")));
+        for (const auto& preset : ColorPresets)
+            SendDlgItemMessageW(window, IDC_PALETTE_PRESET, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(preset.label)));
+        DescribeFormat(window);
+        ShowAppearance(window, appearanceDraft_, false);
+        ShowHighlight(window, advancedDraft_.highlight, false);
+        ShowSettingsPage(window, settingsPage_);
+    }
+    SetDlgItemTextW(window, IDC_SETTINGS_STATUS, Tr(L"Settings saved"));
+    if (showErrors && !problem.empty())
+        MessageBoxW(window, problem.c_str(), Tr(L"Hotkeys · Vyriz"), MB_OK | MB_ICONINFORMATION);
+    return true;
+}
+
+bool App::finishSettingsEdits(bool restarting) {
+    const HWND window = settingsWindow_;
+    if (!window || !settingsChanged(window)) return true;
+    if (IsDlgButtonChecked(window, IDC_SETTINGS_AUTOSAVE) == BST_CHECKED) return saveSettingsWindow(window);
+    const int choice = MessageBoxW(window,
+        Tr(restarting ? L"Save changes before restarting Vyriz? Choose No to restart without saving."
+                      : L"Save changes before closing settings? Choose No to discard them."),
+        Title, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+    if (choice == IDCANCEL) return false;
+    return choice == IDNO || (choice == IDYES && saveSettingsWindow(window));
+}
+
+void App::navigateSettings(HWND window, int page) {
+    if (page == settingsPage_) return;
+    if (IsDlgButtonChecked(window, IDC_SETTINGS_AUTOSAVE) == BST_CHECKED && settingsChanged(window))
+        saveSettingsWindow(window, false);
+    settingsPage_ = page;
+    ShowSettingsPage(window, page);
+}
+
 void App::showSettings(int page) {
     if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
     if (settingsWindow_) {
-        if (page != IDC_PAGE_CAPTURE) {
-            settingsPage_ = page;
-            ShowSettingsPage(settingsWindow_, page);
-        }
+        if (page != IDC_PAGE_CAPTURE) navigateSettings(settingsWindow_, page);
         SetForegroundWindow(settingsWindow_);
         return;
     }
@@ -3456,6 +3637,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         app->settingsHighContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
                                      (contrast.dwFlags & HCF_HIGHCONTRASTON);
         const auto& settings = app->settings_;
+        CheckDlgButton(window, IDC_SETTINGS_AUTOSAVE, settings.autosave ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_UPLOAD, settings.upload ? BST_CHECKED : BST_UNCHECKED);
@@ -3472,8 +3654,10 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         SendDlgItemMessageW(window, IDC_FOLDER, EM_SETLIMITTEXT, MAX_PATH - 20, 0);
         SetDlgItemTextW(window, IDC_FOLDER, settings.folder.c_str());
         for (std::size_t i = 0; i < settings.keys.size(); ++i) {
-            SendDlgItemMessageW(window, Actions[i].control, EM_SETLIMITTEXT, 200, 0);
-            SetDlgItemTextW(window, Actions[i].control, settings.keys[i].c_str());
+            if (const HWND field = GetDlgItem(window, Actions[i].control)) {
+                SendMessageW(field, EM_SETLIMITTEXT, 200, 0);
+                SetWindowTextW(field, settings.keys[i].c_str());
+            }
         }
         for (const auto& format : ImageFormats)
             SendDlgItemMessageW(window, IDC_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
@@ -3499,6 +3683,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         SendDlgItemMessageW(window, IDC_PEN_SIZE, EM_SETLIMITTEXT, 2, 0);
         SetDlgItemInt(window, IDC_QUALITY, settings.output.jpegQuality, FALSE);
         DescribeFormat(window);
+        app->trayCommandsDraft_ = settings.trayCommands;
+        app->compactTrayDraft_ = settings.compactTray;
         app->appearanceDraft_ = settings.appearance;
         app->advancedDraft_ = settings.advanced;
         app->advancedKeysDraft_ = settings.keys;
@@ -3569,6 +3755,11 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         return reinterpret_cast<INT_PTR>(rail ? app->settingsRailBrush_ : app->settingsBrush_);
     }
     case WM_COMMAND:
+        if (const auto id = LOWORD(wparam); id != IDOK && id != IDCANCEL &&
+            std::none_of(std::begin(SettingsPages), std::end(SettingsPages),
+                         [id](const auto& page) { return page.first == id; }) &&
+            (HIWORD(wparam) == BN_CLICKED || HIWORD(wparam) == EN_CHANGE || HIWORD(wparam) == CBN_SELCHANGE))
+            SetDlgItemTextW(window, IDC_SETTINGS_STATUS, L"");
         switch (LOWORD(wparam)) {
         case IDC_PAGE_CAPTURE:
         case IDC_PAGE_HOTKEYS:
@@ -3576,8 +3767,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_PAGE_STYLE:
         case IDC_PAGE_FONTS:
         case IDC_PAGE_HIGHLIGHT: case IDC_PAGE_UPLOAD: case IDC_PAGE_MONITORS:
-            app->settingsPage_ = LOWORD(wparam);
-            ShowSettingsPage(window, app->settingsPage_);
+            app->navigateSettings(window, LOWORD(wparam));
             return TRUE;
         case IDC_FORMAT:
             if (HIWORD(wparam) == CBN_SELCHANGE) DescribeFormat(window);
@@ -3683,9 +3873,11 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             return TRUE;
         }
         case IDC_HIGHLIGHT_BORDER:
+        case IDC_HIGHLIGHT_BORDER_ALT:
         case IDC_HIGHLIGHT_FILL: {
             auto& options = app->advancedDraft_.highlight;
-            auto& color = LOWORD(wparam) == IDC_HIGHLIGHT_BORDER ? options.border : options.fill;
+            auto& color = LOWORD(wparam) == IDC_HIGHLIGHT_BORDER ? options.border
+                         : LOWORD(wparam) == IDC_HIGHLIGHT_BORDER_ALT ? options.borderAlternate : options.fill;
             if (PickColor(window, color, app->settingsColors_)) ShowHighlight(window, options, false);
             return TRUE;
         }
@@ -3701,7 +3893,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_RECORD_SHORTCUT: app->recordShortcut(window); return TRUE;
         case IDC_RESET_KEYS:
             for (std::size_t i = 0; i < std::size(Actions); ++i) {
-                SetDlgItemTextW(window, Actions[i].control, Actions[i].defaultKey);
+                if (const HWND field = GetDlgItem(window, Actions[i].control))
+                    SetWindowTextW(field, Actions[i].defaultKey);
                 app->advancedKeysDraft_[i] = Actions[i].defaultKey;
             }
             return TRUE;
@@ -3710,69 +3903,16 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             if (!result.empty()) SetDlgItemTextW(window, IDC_FOLDER, result.c_str());
             return TRUE;
         }
-        case IDOK: {
-            if (IsEditorOpen()) { FocusEditor(); return TRUE; }
-            const int outline = ReadNumber(DialogText(window, IDC_HIGHLIGHT_BORDER_OPACITY), -1, 0, 100);
-            const int fill = ReadNumber(DialogText(window, IDC_HIGHLIGHT_FILL_OPACITY), -1, 0, 100);
-            if (app->advancedDraft_.highlight.enabled && (outline < 0 || fill < 0)) {
-                app->settingsPage_ = IDC_PAGE_HIGHLIGHT;
-                ShowSettingsPage(window, app->settingsPage_);
-                MessageBoxW(window, Tr(L"Enter an opacity from 0 to 100."), Title, MB_OK | MB_ICONINFORMATION);
-                SetFocus(GetDlgItem(window, outline < 0 ? IDC_HIGHLIGHT_BORDER_OPACITY : IDC_HIGHLIGHT_FILL_OPACITY));
-                return TRUE;
-            }
-            Settings update;
-            update.updates = app->settings_.updates;
-            update.trayCommands = app->settings_.trayCommands;
-            update.video = app->settings_.video;
-            update.ocrLanguage = app->settings_.ocrLanguage;
-            update.regions = app->settings_.regions;
-            update.advanced = app->advancedDraft_;
-            update.language=static_cast<Language>(ReadCombo(window,IDC_LANGUAGE,3));
-            update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
-            update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
-            update.upload = IsDlgButtonChecked(window, IDC_UPLOAD) == BST_CHECKED;
-            update.uploadProvider = static_cast<UploadProvider>(ReadCombo(window, IDC_UPLOAD_PROVIDER, 2));
-            update.monitorScope = static_cast<MonitorScope>(ReadCombo(window, IDC_MONITOR_SCOPE, int(std::size(MonitorScopes))));
-            update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
-            update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
-            update.startup = IsDlgButtonChecked(window, IDC_STARTUP) == BST_CHECKED;
-            update.folder = Trim(DialogText(window, IDC_FOLDER));
-            update.keys = app->advancedKeysDraft_;
-            for (int i = 0; i <= static_cast<int>(Action::Scroll); ++i)
-                update.keys[i] = Trim(DialogText(window, Actions[i].control));
-            update.importMegapixels = ImportSizes[ReadCombo(window, IDC_IMPORT_SIZE, int(std::size(ImportSizes)))].megapixels;
-            update.output = app->settings_.output;
-            update.output.format = static_cast<ImageFormat>(ReadCombo(window, IDC_FORMAT, int(ImageFormat::Count)));
-            const int quality = ReadNumber(DialogText(window, IDC_QUALITY), 0, 1, 100);
-            if (quality) update.output.jpegQuality = quality;
-            update.appearance = app->appearanceDraft_;
-            update.appearance.theme = static_cast<Theme>(ReadCombo(window, IDC_THEME, int(Theme::Count)));
-            update.appearance.penSize = ReadNumber(DialogText(window, IDC_PEN_SIZE), 0, 1, 28);
-            if ((update.output.format == ImageFormat::Jpeg && !quality) || !update.appearance.penSize) {
-                const bool jpegInvalid = update.output.format == ImageFormat::Jpeg && !quality;
-                app->settingsPage_ = jpegInvalid ? IDC_PAGE_IMAGE : IDC_PAGE_STYLE;
-                ShowSettingsPage(window, app->settingsPage_);
-                MessageBoxW(window, jpegInvalid ? Tr(L"Enter a JPEG quality from 1 to 100.")
-                                                : Tr(L"Enter a pen thickness from 1 to 28."),
-                            Tr(L"Settings · Vyriz"), MB_OK | MB_ICONINFORMATION);
-                SetFocus(GetDlgItem(window, jpegInvalid ? IDC_QUALITY : IDC_PEN_SIZE));
-                return TRUE;
-            }
-            std::wstring problem;
-            if (!app->applySettings(update, problem)) {
-                MessageBoxW(window, problem.c_str(), Tr(L"Settings · Vyriz"), MB_OK | MB_ICONWARNING);
-            } else {
-                if (!problem.empty()) MessageBoxW(window, problem.c_str(), Tr(L"Hotkeys · Vyriz"), MB_OK | MB_ICONINFORMATION);
-                DestroyWindow(window);
-            }
+        case IDOK: app->saveSettingsWindow(window); return TRUE;
+        case IDCANCEL:
+            if (app->finishSettingsEdits(false)) DestroyWindow(window);
             return TRUE;
-        }
-        case IDCANCEL: DestroyWindow(window); return TRUE;
         default: break;
         }
         break;
-    case WM_CLOSE: DestroyWindow(window); return TRUE;
+    case WM_CLOSE:
+        if (app->finishSettingsEdits(false)) DestroyWindow(window);
+        return TRUE;
     case WM_NCDESTROY:
         if (app->settingsBrush_) DeleteObject(app->settingsBrush_);
         if (app->settingsRailBrush_) DeleteObject(app->settingsRailBrush_);

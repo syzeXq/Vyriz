@@ -1,4 +1,4 @@
-# Vyriz 4.9.1 user guide
+# Vyriz 4.9.2 user guide
 
 ## Install and set up
 
@@ -13,6 +13,8 @@ If you are updating from Kadr, exit it before launching Vyriz. Your preferences,
 Use **Tray → Tools → Search region with Google Lens** to search a selected region. Vyriz first sends it to your selected image host and opens the results in your browser. You can also choose **Search with Google Lens** for a picture under **Recent uploads**.
 
 Open **Settings → Displays** to limit interactive capture to the display under the pointer, the primary display, or the display with the active window. **All displays** lets you drag across monitors. **Entire desktop** and **Exact region** still use the complete desktop.
+
+The selection outline alternates two configurable colors. Use **Settings → Highlight** to adjust them. **Save** applies settings and leaves the window open. With **Autosave settings** enabled, Vyriz saves when you switch sections, close settings or restart for an update. With it off, Vyriz asks what to do with unsaved changes. **Ctrl + Alt + G** starts Google Lens region search and is editable in **Hotkeys**. Under **Appearance → Tray commands**, pin up to six actions and choose **Pinned commands first** for a shorter top-level menu.
 
 ## Upload screenshots
 
@@ -68,7 +70,7 @@ Keep the content still between scroll steps. Vyriz exports the assembled part if
 - Open **Recent captures → Capture history** from the tray. Search by name, folder or date (for example **2026-12**). Select a result for a preview, press **Enter** to edit it, or use **Copy image** and **Show in Explorer**. **Add to favorites** saves the selected path, and **Favorites only** filters the list. History scans your capture folders and includes up to 256 paths used for **Save image as**. It shows up to 1,500 recent entries plus favorites.
 - Use **Tools → Open clipboard image** to edit the clipboard as its own canvas. Assign a hotkey in **Settings → Capture → Record shortcut**. The **Import size** setting applies. **Ctrl + V** in an open editor adds an image as a layer.
 - Use **Tools → Drop an image** to open an empty drop window. Drop a PNG, JPEG, BMP, TIFF or GIF onto it to open a canvas. Drop a file on an existing canvas to insert it as a movable image layer at the pointer. **Ctrl + Z** undoes the drop.
-- Open **Settings → Appearance → Tray commands** to choose the three actions on the main tray menu. Capture modes and Tools still contain the other commands.
+- Open **Settings → Appearance → Tray commands** to choose up to six actions on the main tray menu. Capture modes and Tools still contain the other commands.
 
 ## Annotate images
 
