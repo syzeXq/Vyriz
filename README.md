@@ -2,7 +2,7 @@
 
 Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG such as `2026-12/chrome_K4w7FmS2.png`. The folder groups captures by month and the filename starts with the active app.
 
-[Download Vyriz 4.9.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.9.0)
+[Download Vyriz 4.9.1](https://github.com/syzeXq/Vyriz/releases/tag/v4.9.1)
 
 ## User guides
 
@@ -12,7 +12,7 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11.
 
 ## Getting started
 
-1. Extract `Vyriz-4.9.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
+1. Extract `Vyriz-4.9.1.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
 
@@ -42,9 +42,9 @@ In the tray, open **Recent captures → Capture history** to search, preview and
 
 ## Share screenshots by link
 
-Enable **Settings → Upload → Automatically upload screenshots to kappalol.com**. The option starts off. When enabled, completed screenshots are sent in the background, even if you turn off local saving. Anyone with the resulting link can open the image. Vyriz copies the newest link when the clipboard is unchanged. Find the eight most recent links and their deletion links for this session in **Tray → Tools → Recent uploads**.
+Enable **Settings → Upload → Automatically upload screenshots** and choose **BasePic** or **Kappa**. BasePic is the default. Both hosts are free and require no account or API key. Vyriz checks that each link serves a browser-viewable PNG or JPEG before copying it. Uploads run in the background and are off by default. Anyone with the resulting link can open the image. Use **Tray → Tools → Recent uploads** to open, copy or delete recent uploads.
 
-Choose **Tray → Tools → Search region with Google Lens** to select and search an image. Vyriz uploads the selected region to kappalol.com, then opens Google Lens in your browser. You can also search an existing image from **Recent uploads**.
+Choose **Tray → Tools → Search region with Google Lens** to select and search an image. Vyriz uploads the selected region to the selected image host, then opens Google Lens in your browser. You can also search an existing image from **Recent uploads**.
 
 ## Updates
 

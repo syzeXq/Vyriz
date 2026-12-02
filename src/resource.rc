@@ -79,9 +79,11 @@ BEGIN
     AUTOCHECKBOX "Show notifications", IDC_NOTIFY, 147, 239, 305, 17, WS_TABSTOP
     AUTOCHECKBOX "Start with Windows", IDC_STARTUP, 147, 260, 305, 17, WS_TABSTOP
 
-    AUTOCHECKBOX "Automatically upload screenshots to kappalol.com", IDC_UPLOAD, 147, 64, 305, 17, WS_GROUP | WS_TABSTOP
-    LTEXT "Anyone with the link can view uploaded screenshots.", IDC_UPLOAD_PUBLIC, 147, 94, 305, 36
-    LTEXT "Links are copied when the clipboard is unchanged. View links and deletion links under Tools > Recent uploads in the tray.", IDC_UPLOAD_CLIPBOARD, 147, 137, 305, 62
+    AUTOCHECKBOX "Automatically upload screenshots", IDC_UPLOAD, 147, 64, 305, 17, WS_GROUP | WS_TABSTOP
+    LTEXT "Image host", IDC_UPLOAD_PROVIDER_LABEL, 147, 98, 100, 13
+    COMBOBOX IDC_UPLOAD_PROVIDER, 254, 93, 198, 75, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP
+    LTEXT "Anyone with the link can view uploaded screenshots.", IDC_UPLOAD_PUBLIC, 147, 127, 305, 33
+    LTEXT "Links and deletion options are in Tools > Recent uploads in the tray.", IDC_UPLOAD_CLIPBOARD, 147, 165, 305, 57
 
     LTEXT "Region capture area", IDC_MONITOR_SCOPE_LABEL, 147, 65, 305, 17
     COMBOBOX IDC_MONITOR_SCOPE, 147, 91, 255, 92, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP
@@ -166,8 +168,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 4,9,0,0
-PRODUCTVERSION 4,9,0,0
+FILEVERSION 4,9,1,0
+PRODUCTVERSION 4,9,1,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -178,8 +180,8 @@ BEGIN
             VALUE "FileDescription", "Vyriz screenshot editor\0"
             VALUE "InternalName", "Vyriz\0"
             VALUE "ProductName", "Vyriz\0"
-            VALUE "ProductVersion", "4.9.0\0"
-            VALUE "FileVersion", "4.9.0\0"
+            VALUE "ProductVersion", "4.9.1\0"
+            VALUE "FileVersion", "4.9.1\0"
         END
     END
     BLOCK "VarFileInfo"

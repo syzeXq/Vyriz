@@ -1,4 +1,4 @@
-# Vyriz 4.9.0 user guide
+# Vyriz 4.9.1 user guide
 
 ## Install and set up
 
@@ -10,15 +10,15 @@ The main tray menu follows the app’s Dark, Light or System appearance. Open **
 
 If you are updating from Kadr, exit it before launching Vyriz. Your preferences, shortcuts and save location carry over. Vyriz opens existing **.kadr** projects and uses **.vyriz** for new projects.
 
-Use **Tray → Tools → Search region with Google Lens** to search a selected region. Vyriz first sends it to kappalol.com and opens the results in your browser. You can also choose **Search with Google Lens** for a picture under **Recent uploads**.
+Use **Tray → Tools → Search region with Google Lens** to search a selected region. Vyriz first sends it to your selected image host and opens the results in your browser. You can also choose **Search with Google Lens** for a picture under **Recent uploads**.
 
 Open **Settings → Displays** to limit interactive capture to the display under the pointer, the primary display, or the display with the active window. **All displays** lets you drag across monitors. **Entire desktop** and **Exact region** still use the complete desktop.
 
 ## Upload screenshots
 
-Open **Settings → Upload** and enable **Automatically upload screenshots to kappalol.com**, then save. The option starts off. Once enabled, Vyriz uploads completed captures in the background. You can set local saving and image clipboard output separately. Captures use the selected output format and size. Vyriz copies the newest link if the clipboard has stayed unchanged, so a slow upload won't overwrite a newer copy.
+Open **Settings → Upload**, select **BasePic** or **Kappa**, and enable **Automatically upload screenshots**. The option starts off. Both services are free without an account. BasePic accepts up to 50 MB and Kappa up to 100 MiB per image. Vyriz copies the newest verified direct link when the clipboard stays unchanged. PNG and JPEG upload as saved. A separate PNG is prepared for BMP or TIFF, while your local file keeps the selected format.
 
-Open **Tray → Tools → Recent uploads** to copy a link or its deletion link from the last eight uploads this session. Anyone with the image link can open the file. Open the deletion link yourself to remove the file from the service. The service accepts files up to 100 MiB. When the queue is full, Vyriz reports the upload was skipped. Local output follows your capture settings.
+Open **Tray → Tools → Recent uploads** to open an image in the browser or copy its link. For BasePic, choose **Delete uploaded image**. For Kappa, copy and open the deletion link. The menu holds the last eight successful uploads in the current session. Anyone with the direct link can view the image.
 
 ## Update Vyriz
 

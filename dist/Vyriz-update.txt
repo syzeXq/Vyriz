@@ -1,15 +1,13 @@
 VYRIZ-UPDATE-1
-4.9.0
-x86 @app Vyriz-x86.exe 868352 d0eb072c499850f348f6a2a6881279d1e85f3d4dac4e4ec59144d311a9cb5e8a
+4.9.1
+x86 @app Vyriz-x86.exe 881152 cf9945993356266b33436724078d22bfd4ffec93c01652e9c58ded62ba900b21
 x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 779264 a4d87f380bc631da0781af7997df9d43d318039e23dd0fb5b33f3d536139174d
+x64 @app Vyriz-x64.exe 792576 28c0fa46332d1d27ad0c1d4dbc06bb019d4dae74c9b0e9c46abbab927df8def5
 x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
 
-Screenshot uploads, Google Lens and multi-display capture
+Screenshot links now open as images
 
-• The Upload button is now in Settings, and the settings title shows the running version. Tray → Tools → Upload settings opens the upload page directly. Auto-upload starts off and runs in the background when enabled.
-• Search a selected region with Google Lens, or search a picture from Recent uploads.
-• Limit interactive capture to the display under the pointer, primary display, or display with the active window to reduce memory use.
-• One customizable dashed outline and fill for windows and manual selection.
-• Faster settings redraw while moving and a clear message when another executable is already running.
-• New default PNG names such as 2026-12/chrome_K4w7FmS2.png.
+• BasePic is the default free image host. Select BasePic or Kappa in Settings → Upload. No account or key is required.
+• Vyriz checks that a link serves an inline PNG or JPEG before copying it. Kappa uploads now carry the correct extension and media type.
+• Recent uploads can open images in the browser and delete BasePic uploads. Kappa still provides a deletion link.
+• Google Lens uses the selected host. BMP and TIFF export to a separate PNG for sharing while keeping the local format.

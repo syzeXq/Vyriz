@@ -174,6 +174,7 @@ struct Settings {
     bool copy = true;
     bool save = true;
     bool upload = false;
+    UploadProvider uploadProvider = UploadProvider::BasePic;
     MonitorScope monitorScope = MonitorScope::Desktop;
     bool right = true;
     bool notify = false;
@@ -198,7 +199,7 @@ enum class ClipboardState { Idle, Pending, Copied, Failed };
 
 struct SaveJob {
     Image image;
-    std::wstring folder, name, path, savedPath;
+    std::wstring folder, name, path, savedPath, uploadPath;
     ExportOptions options;
     std::shared_ptr<Image> shared;
     HWND notify = nullptr;
@@ -207,9 +208,13 @@ struct SaveJob {
     DWORD clipboardSequence = 0;
     bool saved = false, uploadOnly = false, lens = false;
     UINT_PTR uploadEpoch = 0;
+    UploadProvider uploadProvider = UploadProvider::BasePic;
     DWORD error = 0;
     const Image& source() const { return shared ? *shared : image; }
-    ~SaveJob() { if (uploadOnly && !savedPath.empty()) DeleteFileW(savedPath.c_str()); }
+    ~SaveJob() {
+        if (uploadOnly && !savedPath.empty()) DeleteFileW(savedPath.c_str());
+        if (!uploadPath.empty()) DeleteFileW(uploadPath.c_str());
+    }
 };
 
 struct UploadJob {
@@ -217,8 +222,10 @@ struct UploadJob {
     HANDLE file = INVALID_HANDLE_VALUE;
     std::uint64_t captureNumber = 0;
     DWORD clipboardSequence = 0;
-    bool lens = false;
-    UploadedScreenshot result;
+    bool lens = false, jpeg = false;
+    UploadProvider provider = UploadProvider::BasePic;
+    UploadedScreenshot result, removal;
+    bool removed = false;
     std::atomic<bool> finished{false};
     ~UploadJob() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
 };
@@ -227,9 +234,12 @@ unsigned __stdcall UploadWorker(void* data) {
     const std::unique_ptr<std::shared_ptr<UploadJob>> owner(
         static_cast<std::shared_ptr<UploadJob>*>(data));
     auto& task = **owner;
-    task.result = UploadScreenshot(task.file);
-    CloseHandle(task.file);
-    task.file = INVALID_HANDLE_VALUE;
+    if (!task.removal.link.empty()) task.removed = DeleteBasePicImage(task.removal);
+    else {
+        task.result = UploadScreenshot(task.file, task.provider, task.jpeg);
+        CloseHandle(task.file);
+        task.file = INVALID_HANDLE_VALUE;
+    }
     task.finished.store(true, std::memory_order_release);
     PostMessageW(task.notify, UploadMessage, 0, 0);
     return 0;
@@ -450,17 +460,35 @@ std::wstring NewFilename(std::wstring name, const std::wstring& title, const std
     return name;
 }
 
-bool SaveJobImage(SaveJob& job) {
-    if (job.uploadOnly) {
-        wchar_t folder[MAX_PATH]{}, file[MAX_PATH]{};
-        const DWORD length = GetTempPathW(MAX_PATH, folder);
-        if (!length || length >= MAX_PATH || !GetTempFileNameW(folder, L"Vyr", 0, file)) return false;
-        job.savedPath = file;
-        return SaveImageAs(job.source(), file, job.options);
+bool SaveTemporaryImage(const Image& image, ExportOptions options, std::wstring& path) {
+    wchar_t folder[MAX_PATH]{}, file[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, folder);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(folder, L"Vyr", 0, file)) return false;
+    if (!SaveImageAs(image, file, options)) {
+        DeleteFileW(file);
+        return false;
     }
-    if (job.path.empty()) return SaveImage(job.source(), job.folder, job.name, job.options, &job.savedPath);
-    if (!SaveImageAs(job.source(), job.path, job.options)) return false;
-    job.savedPath = job.path;
+    path = file;
+    return true;
+}
+
+bool BrowserImage(ImageFormat format) {
+    return format == ImageFormat::Png || format == ImageFormat::Jpeg;
+}
+
+bool SaveJobImage(SaveJob& job, bool prepareUpload = true) {
+    if (job.uploadOnly) {
+        const auto options = BrowserImage(job.options.format) ? job.options : ExportOptions{};
+        return SaveTemporaryImage(job.source(), options, job.savedPath);
+    }
+    if (job.path.empty()) {
+        if (!SaveImage(job.source(), job.folder, job.name, job.options, &job.savedPath)) return false;
+    } else {
+        if (!SaveImageAs(job.source(), job.path, job.options)) return false;
+        job.savedPath = job.path;
+    }
+    if (prepareUpload && job.uploadEpoch && !BrowserImage(job.options.format))
+        SaveTemporaryImage(job.source(), {}, job.uploadPath);
     return true;
 }
 
@@ -523,6 +551,7 @@ private:
     std::deque<std::shared_ptr<UploadJob>> pendingUploads_;
     std::deque<UploadedScreenshot> uploadHistory_;
     void queueUpload(const SaveJob& job);
+    void queueUploadDeletion(const UploadedScreenshot& image);
     void startUpload();
     void completeUpload();
     bool saveFailed_ = false;
@@ -676,6 +705,8 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.copy = setting(L"Copy", L"1") == L"1";
     candidate.save = setting(L"Save", L"1") == L"1";
     candidate.upload = setting(L"UploadScreenshots", L"0") == L"1";
+    candidate.uploadProvider = setting(L"UploadProvider", L"BasePic") == L"Kappa"
+        ? UploadProvider::Kappa : UploadProvider::BasePic;
     candidate.monitorScope = static_cast<MonitorScope>(ReadNumber(setting(L"MonitorScope", L""), 0, 0, 3));
     candidate.right = setting(L"RightButton", L"1") == L"1";
     candidate.notify = setting(L"Notifications", L"0") == L"1";
@@ -813,6 +844,7 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"Copy", settings.copy ? L"1" : L"0");
     add(L"Save", settings.save ? L"1" : L"0");
     add(L"UploadScreenshots", settings.upload ? L"1" : L"0");
+    add(L"UploadProvider", settings.uploadProvider == UploadProvider::Kappa ? L"Kappa" : L"BasePic");
     add(L"MonitorScope", std::to_wstring(static_cast<int>(settings.monitorScope)));
     add(L"RightButton", settings.right ? L"1" : L"0");
     add(L"Notifications", settings.notify ? L"1" : L"0");
@@ -967,10 +999,10 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
     if (!candidate.advanced.keepUnsaved || (lastCapturePixels_ &&
         lastCapturePixels_->bytes() > std::size_t(candidate.advanced.memoryMiB) * 1024 * 1024))
         lastCapturePixels_.reset();
-    if (settings_.upload != candidate.upload) {
+    if (settings_.upload != candidate.upload || settings_.uploadProvider != candidate.uploadProvider) {
         ++uploadEpoch_;
         pendingUploads_.erase(std::remove_if(pendingUploads_.begin(), pendingUploads_.end(),
-            [](const auto& job) { return !job->lens; }), pendingUploads_.end());
+            [](const auto& job) { return !job->lens && job->removal.link.empty(); }), pendingUploads_.end());
     }
     settings_ = candidate;
     UiLanguage = settings_.language;
@@ -1198,8 +1230,9 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
     case Action::Lens: {
-        const auto accepted = MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_,
-            Tr(L"Search sends the selected region to kappalol.com and opens Google Lens. Anyone with the link can view it."),
+        const auto message = std::wstring(Tr(L"Search uploads the selected region and opens Google Lens. Anyone with the link can view it.")) +
+            L"\n\n" + Tr(L"Image host") + L": " + UploadProviderName(settings_.uploadProvider);
+        const auto accepted = MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_, message.c_str(),
             L"Google Lens", MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
         if (accepted && !exiting_) open(Mode::Lens);
         break;
@@ -1420,6 +1453,7 @@ void App::output(Image image, EditorResult result) {
         job->lens = lens;
         if (upload) {
             job->uploadEpoch = uploadEpoch_;
+            job->uploadProvider = settings_.uploadProvider;
             job->clipboardSequence = GetClipboardSequenceNumber();
         }
         job->options = outputOptions;
@@ -1523,9 +1557,15 @@ void App::queueUpload(const SaveJob& job) {
         report(Tr(L"The upload queue is full. This screenshot was not uploaded."), true);
         return;
     }
+    const bool temporary = job.uploadOnly || !BrowserImage(job.options.format);
+    const auto& path = temporary && !job.uploadOnly ? job.uploadPath : job.savedPath;
+    if (path.empty()) {
+        report(Tr(L"Could not prepare the screenshot for upload."), true);
+        return;
+    }
     auto task = std::make_shared<UploadJob>();
-    const DWORD flags = FILE_FLAG_SEQUENTIAL_SCAN | (job.uploadOnly ? FILE_FLAG_DELETE_ON_CLOSE : 0);
-    task->file = CreateFileW(job.savedPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+    const DWORD flags = FILE_FLAG_SEQUENTIAL_SCAN | (temporary ? FILE_FLAG_DELETE_ON_CLOSE : 0);
+    task->file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                              nullptr, OPEN_EXISTING, flags, nullptr);
     if (task->file == INVALID_HANDLE_VALUE) {
         report(Tr(L"Could not open the screenshot for upload."), true);
@@ -1535,7 +1575,26 @@ void App::queueUpload(const SaveJob& job) {
     task->captureNumber = job.captureNumber;
     task->clipboardSequence = job.clipboardSequence;
     task->lens = job.lens;
+    task->provider = job.uploadProvider;
+    task->jpeg = job.options.format == ImageFormat::Jpeg;
     pendingUploads_.push_back(std::move(task));
+    startUpload();
+}
+
+void App::queueUploadDeletion(const UploadedScreenshot& image) {
+    if (MessageBoxW(hwnd_, Tr(L"Delete this uploaded image from BasePic?"), Title,
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES || exiting_) return;
+    if (pendingUploads_.size() >= 8) {
+        report(Tr(L"The upload queue is full. Try the deletion again shortly."), true);
+        return;
+    }
+    if ((upload_ && upload_->removal.link == image.link) ||
+        std::any_of(pendingUploads_.begin(), pendingUploads_.end(),
+            [&](const auto& job) { return job->removal.link == image.link; })) return;
+    auto task = std::make_shared<UploadJob>();
+    task->notify = hwnd_;
+    task->removal = image;
+    pendingUploads_.push_front(std::move(task));
     startUpload();
 }
 
@@ -1558,8 +1617,15 @@ void App::startUpload() {
 void App::completeUpload() {
     if (!upload_ || !upload_->finished.load(std::memory_order_acquire)) return;
     auto task = std::move(upload_);
-    if (task->result.link.empty()) {
-        auto error = std::wstring(Tr(L"Screenshot upload failed."));
+    if (!task->removal.link.empty()) {
+        if (task->removed) {
+            uploadHistory_.erase(std::remove_if(uploadHistory_.begin(), uploadHistory_.end(),
+                [&](const auto& image) { return image.link == task->removal.link; }), uploadHistory_.end());
+            report(Tr(L"Uploaded image deleted."));
+        } else report(Tr(L"Could not delete the uploaded image."), true);
+    } else if (task->result.link.empty()) {
+        auto error = std::wstring(Tr(task->result.inlineFailed ? L"The host did not return an image that opens in the browser."
+                                                               : L"Screenshot upload failed."));
         if (task->result.status) error += L" (HTTP " + std::to_wstring(task->result.status) + L")";
         report(error.c_str(), true);
     } else {
@@ -1571,7 +1637,7 @@ void App::completeUpload() {
             startUpload();
             return;
         }
-        const bool copied = settings_.upload && task->captureNumber == captureNumber_ && !clipboard_ &&
+        const bool copied = settings_.upload && settings_.uploadProvider == task->provider && task->captureNumber == captureNumber_ && !clipboard_ &&
             task->clipboardSequence == GetClipboardSequenceNumber() && CopyText(hwnd_, uploadHistory_.front().link);
         if (!copied || settings_.notify)
             report(Tr(copied ? L"Screenshot uploaded. Link copied to the clipboard."
@@ -1995,6 +2061,7 @@ void App::settingsTransfer(bool save) {
     }
     auto selected = loadSettings(path);
     selected.upload = settings_.upload;
+    selected.uploadProvider = settings_.uploadProvider;
     std::wstring problem;
     if (!applySettings(selected, problem) || !problem.empty())
         MessageBoxW(hwnd_, problem.c_str(), Tr(L"Settings · Vyriz"), MB_ICONINFORMATION);
@@ -2294,7 +2361,7 @@ void App::menu() {
     constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
     constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
     constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
-    constexpr int uploadBase = 80, uploadCommands = 3, uploadSettingsItem = 53;
+    constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
     const auto uploads = uploadHistory_;
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
@@ -2373,7 +2440,9 @@ void App::menu() {
             for (std::size_t i = 0; i < uploads.size(); ++i) {
                 const auto file = popup.menu.submenu(uploaded, uploads[i].link.c_str());
                 add(file, uploadBase + int(i) * uploadCommands, L"Copy link");
-                add(file, uploadBase + int(i) * uploadCommands + 1, L"Copy deletion link");
+                add(file, uploadBase + int(i) * uploadCommands + 1,
+                    uploads[i].deleteLink.empty() ? L"Delete uploaded image…" : L"Copy deletion link");
+                add(file, uploadBase + int(i) * uploadCommands + 3, L"Open image in browser");
                 add(file, uploadBase + int(i) * uploadCommands + 2, L"Search with Google Lens");
             }
         }
@@ -2411,6 +2480,10 @@ void App::menu() {
         const auto& uploaded = uploads[index / uploadCommands];
         if (index % uploadCommands == 2) {
             if (!OpenLens(hwnd_, uploaded.link)) report(Tr(L"Could not open Google Lens. The link is in Recent uploads."), true);
+        } else if (index % uploadCommands == 3) {
+            ShellExecuteW(hwnd_, L"open", uploaded.link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else if (index % uploadCommands == 1 && uploaded.deleteLink.empty()) {
+            queueUploadDeletion(uploaded);
         } else if (!CopyText(hwnd_, index % uploadCommands ? uploaded.deleteLink : uploaded.link))
             report(Tr(L"Could not copy the link. Another app may be using the clipboard."), true);
         else {
@@ -2495,7 +2568,9 @@ constexpr int HighlightFields[] = {
     IDC_HIGHLIGHT_PREVIEW, IDC_HIGHLIGHT_HINT,
 };
 
-constexpr int UploadFields[] = {IDC_UPLOAD, IDC_UPLOAD_PUBLIC, IDC_UPLOAD_CLIPBOARD};
+constexpr int UploadFields[] = {
+    IDC_UPLOAD, IDC_UPLOAD_PUBLIC, IDC_UPLOAD_CLIPBOARD, IDC_UPLOAD_PROVIDER, IDC_UPLOAD_PROVIDER_LABEL
+};
 constexpr int MonitorFields[] = {IDC_MONITOR_SCOPE, IDC_MONITOR_SCOPE_LABEL, IDC_MONITOR_SCOPE_HINT};
 void ShowSettingsPage(HWND window, int page);
 
@@ -3332,7 +3407,7 @@ void App::refreshSettingsFonts(HWND window) {
     settingsTitle_ = title;
     RECT row{0, 0, 0, 16};
     MapDialogRect(window, &row);
-    for (const auto id : {IDC_LANGUAGE, IDC_FORMAT, IDC_THEME, IDC_IMPORT_SIZE, IDC_PALETTE_PRESET, IDC_MONITOR_SCOPE}) {
+    for (const auto id : {IDC_LANGUAGE, IDC_FORMAT, IDC_THEME, IDC_IMPORT_SIZE, IDC_PALETTE_PRESET, IDC_MONITOR_SCOPE, IDC_UPLOAD_PROVIDER}) {
         SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), row.bottom);
         SendDlgItemMessageW(window, id, CB_SETITEMHEIGHT, 0, row.bottom);
     }
@@ -3384,6 +3459,10 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_UPLOAD, settings.upload ? BST_CHECKED : BST_UNCHECKED);
+        for (const auto provider : {UploadProvider::BasePic, UploadProvider::Kappa})
+            SendDlgItemMessageW(window, IDC_UPLOAD_PROVIDER, CB_ADDSTRING, 0,
+                                reinterpret_cast<LPARAM>(UploadProviderName(provider)));
+        SendDlgItemMessageW(window, IDC_UPLOAD_PROVIDER, CB_SETCURSEL, static_cast<WPARAM>(settings.uploadProvider), 0);
         for (const auto* item : MonitorScopes)
             SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(item)));
         SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_SETCURSEL, static_cast<WPARAM>(settings.monitorScope), 0);
@@ -3653,6 +3732,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
             update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
             update.upload = IsDlgButtonChecked(window, IDC_UPLOAD) == BST_CHECKED;
+            update.uploadProvider = static_cast<UploadProvider>(ReadCombo(window, IDC_UPLOAD_PROVIDER, 2));
             update.monitorScope = static_cast<MonitorScope>(ReadCombo(window, IDC_MONITOR_SCOPE, int(std::size(MonitorScopes))));
             update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
             update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
@@ -3721,7 +3801,7 @@ void App::shutdown() {
     completeSave(false);
     for (const auto& item : pending_) {
         if (item->uploadOnly) continue;
-        if (!SaveJobImage(*item))
+        if (!SaveJobImage(*item, false))
             report(Tr(L"Could not save one of the last screenshots."), true);
         else if (!item->path.empty()) history_.remember(item->savedPath);
     }

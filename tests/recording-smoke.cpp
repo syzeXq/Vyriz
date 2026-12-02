@@ -830,6 +830,10 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
     SendMessageW(upload, BM_CLICK, 0, 0);
     Check(IsWindowVisible(GetDlgItem(settings, IDC_UPLOAD)) &&
           IsDlgButtonChecked(settings, IDC_UPLOAD) == BST_UNCHECKED, "Upload opens by mouse and starts disabled");
+    Check(IsWindowVisible(GetDlgItem(settings, IDC_UPLOAD_PROVIDER)) &&
+          SendDlgItemMessageW(settings, IDC_UPLOAD_PROVIDER, CB_GETCOUNT, 0, 0) == 2 &&
+          SendDlgItemMessageW(settings, IDC_UPLOAD_PROVIDER, CB_GETCURSEL, 0, 0) == 0,
+          "Upload shows two hosts with BasePic selected by default");
     SendMessageW(settings, WM_COMMAND, IDC_PAGE_CAPTURE, 0);
     RECT bounds{};
     GetWindowRect(settings, &bounds);
@@ -863,11 +867,15 @@ void Test47(HWND tray, const std::wstring& folder, const std::wstring& config) {
         Pump(70);
     Check(ControlText(settings, IDC_SETTINGS_FONT_FACE) != firstFont,
           "settings font applies live after choosing a file");
+    const auto firstTrayFont = ControlText(settings, IDC_TRAY_FONT_FACE);
     PostMessageW(settings, WM_COMMAND, IDC_TRAY_FONT_FILE, 0);
     EnterFilePath(settings, font);
-    Pump(200);
+    for (int i = 0; i < 90 && ControlText(settings, IDC_TRAY_FONT_FACE) == firstTrayFont; ++i)
+        Pump(70);
+    Check(ControlText(settings, IDC_TRAY_FONT_FACE) != firstTrayFont, "tray font picker completes before saving");
     SendMessageW(settings, WM_COMMAND, IDOK, 0);
-    Pump(200);
+    for (int i = 0; i < 50 && IsWindow(settings); ++i) Pump(50);
+    Check(!IsWindow(settings), "settings save closes the dialog");
     wchar_t value[MAX_PATH]{};
     GetPrivateProfileStringW(L"Kadr", L"SettingsFontFile", L"", value, std::size(value), config.c_str());
     Check(std::wstring(value) == font, "settings font choice is saved");
