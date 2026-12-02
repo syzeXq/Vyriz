@@ -8,6 +8,7 @@
 #include "stitch.h"
 #include "tray_menu.h"
 #include "updater.h"
+#include "history.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -36,7 +37,7 @@ constexpr UINT TrayMessage = WM_APP + 1;
 constexpr UINT SaveMessage = WM_APP + 2;
 constexpr UINT WelcomeMessage = WM_APP + 6;
 constexpr UINT UpdateMessage = WM_APP + 7;
-constexpr UINT UpdateStartupTimer = 6, UpdatePollTimer = 7;
+constexpr UINT UpdateStartupTimer = 6, UpdatePollTimer = 7, HistoryTimer = 8;
 constexpr int TrayId = 1;
 constexpr UINT ScrollTimer = 1;
 constexpr UINT TrayClickTimer = 2;
@@ -52,7 +53,7 @@ constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 constexpr std::size_t UnsavedLimit = 64u * 1024 * 1024;
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -79,8 +80,22 @@ constexpr ActionInfo Actions[]{
     {L"Read text from region (OCR)", L"ReadText", L"Ctrl+Alt+T", 0},
     {L"Review sensitive data from region…", L"RedactText", L"", 0},
     {L"Edit last capture", L"EditLast", L"", 0},
+    {L"Open clipboard image", L"OpenClipboard", L"", 0},
+    {L"Drop an image…", L"DropImage", L"", 0},
+    {L"Capture history…", L"History", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
+
+constexpr std::array<Action, 3> DefaultTrayCommands{Action::Inline, Action::Record, Action::ReadText};
+constexpr Action TrayChoices[]{
+    Action::Inline, Action::Quick, Action::After, Action::Window, Action::PickWindow, Action::Monitor,
+    Action::Screen, Action::Scroll, Action::Exact, Action::Repeat, Action::Record, Action::ReadText,
+    Action::OpenImage, Action::OpenClipboard, Action::DropImage, Action::RedactText,
+};
+
+bool ValidTrayCommands(const std::array<Action, 3>& commands) {
+    return commands[0] != commands[1] && commands[0] != commands[2] && commands[1] != commands[2];
+}
 
 struct SavedRegion {
     RECT area{};
@@ -95,6 +110,7 @@ enum class UpdateView { Idle, Checking, Offered, Downloading, Prepared, Current,
 
 struct Settings {
     UpdateOptions updates;
+    std::array<Action, 3> trayCommands = DefaultTrayCommands;
     bool copy = true;
     bool save = true;
     bool right = true;
@@ -419,6 +435,7 @@ private:
     RECT lastRegion_{};
     std::wstring windowTitle_;
     std::deque<std::wstring> recent_;
+    HistoryIndex history_;
     unsigned fileCounter_ = 0;
     std::uint64_t captureNumber_ = 0;
     std::wstring lastCapturePath_;
@@ -455,7 +472,15 @@ private:
     void tickDelay();
     void undoScroll();
     void resumeScroll();
+    std::vector<std::wstring> captureFolders() const;
     std::vector<std::wstring> recentFiles() const;
+    void openHistory();
+    void editTrayCommands(HWND owner);
+    void openClipboardImage();
+    void openDropWindow();
+    void openDocument(const std::wstring& path);
+    void copyRecentImage(const std::wstring& path);
+    void revealCapture(const std::wstring& path);
     void compare();
     void diagnostic();
     void openProject();
@@ -513,6 +538,7 @@ void App::readSettings() {
     welcomeNeeded_ = !GetPrivateProfileIntW(LegacyProfile, L"Onboarded", 0, settingsFile_.c_str()) &&
         GetPrivateProfileIntW(LegacyProfile, L"Language", 99, settingsFile_.c_str()) == 99;
     settings_ = loadSettings(settingsFile_);
+    if (!settingsFile_.empty()) history_.setPath(settingsFile_ + L".history");
     UiLanguage = settings_.language;
 }
 
@@ -534,6 +560,15 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.updates.check = setting(L"UpdateCheck", L"1") == L"1";
     candidate.updates.automatic = candidate.updates.check && setting(L"UpdateAutomatic", L"0") == L"1";
     candidate.updates.news = setting(L"UpdateNews", L"1") == L"1";
+    for (std::size_t i = 0; i < candidate.trayCommands.size(); ++i) {
+        const auto key = L"TrayCommand" + std::to_wstring(i + 1);
+        const auto token = setting(key.c_str(), L"");
+        const auto choice = std::find_if(std::begin(TrayChoices), std::end(TrayChoices), [&](Action action) {
+            return token == Actions[static_cast<int>(action)].setting;
+        });
+        if (choice != std::end(TrayChoices)) candidate.trayCommands[i] = *choice;
+    }
+    if (!ValidTrayCommands(candidate.trayCommands)) candidate.trayCommands = DefaultTrayCommands;
     candidate.folder = setting(L"Folder", DefaultFolder().c_str());
     const auto format = setting(L"ImageFormat", L"PNG");
     for (std::size_t i = 0; i < std::size(ImageFormats); ++i) {
@@ -648,6 +683,8 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     add(L"UpdateCheck", settings.updates.check ? L"1" : L"0");
     add(L"UpdateAutomatic", settings.updates.automatic ? L"1" : L"0");
     add(L"UpdateNews", settings.updates.news ? L"1" : L"0");
+    for (std::size_t i = 0; i < settings.trayCommands.size(); ++i)
+        add((L"TrayCommand" + std::to_wstring(i + 1)).c_str(), Actions[static_cast<int>(settings.trayCommands[i])].setting);
     add(L"Folder", settings.folder);
     add(L"ImageFormat", ImageFormats[static_cast<int>(settings.output.format)].name);
     add(L"JpegQuality", std::to_wstring(settings.output.jpegQuality));
@@ -936,7 +973,8 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (!foreground) foreground = GetForegroundWindow();
     cancelDelay();
     if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::OpenImage &&
-        action != Action::ReadText && action != Action::RedactText && action != Action::EditLast) {
+        action != Action::ReadText && action != Action::RedactText && action != Action::EditLast &&
+        action != Action::OpenClipboard && action != Action::DropImage && action != Action::History) {
         if (!SetTimer(hwnd_, DelayTimer, 100, nullptr)) {
             report(Tr(L"Could not start the capture timer."), true);
             return;
@@ -978,6 +1016,9 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     switch (action) {
     case Action::Exact: exactCapture(-1); break;
     case Action::OpenImage: openImage(); break;
+    case Action::OpenClipboard: openClipboardImage(); break;
+    case Action::DropImage: openDropWindow(); break;
+    case Action::History: openHistory(); break;
     case Action::EditLast: editLastCapture(); break;
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
@@ -1264,6 +1305,10 @@ void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
         recent_.erase(std::remove(recent_.begin(), recent_.end(), lastSaved_), recent_.end());
         recent_.push_front(lastSaved_);
         if (recent_.size() > 8) recent_.pop_back();
+        if (!result->path.empty()) {
+            history_.remember(lastSaved_);
+            SetTimer(hwnd_, HistoryTimer, 1200, nullptr);
+        }
     }
     if (notify && settings_.notify) {
         auto message = std::wstring(Tr(L"Screenshot saved.")) + L" " + lastSaved_;
@@ -1541,58 +1586,48 @@ bool CopyFileToClipboard(HWND owner, const std::wstring& path) {
     return copied;
 }
 
-std::vector<std::wstring> App::recentFiles() const {
-    std::vector<std::pair<FILETIME, std::wstring>> files;
-    const auto add = [&](std::wstring path, FILETIME time) {
-        if (std::any_of(files.begin(), files.end(), [&path](const auto& item) {
-            return _wcsicmp(item.second.c_str(), path.c_str()) == 0;
-        })) return;
-        const auto at = std::find_if(files.begin(), files.end(), [&](const auto& item) {
-            return CompareFileTime(&time, &item.first) > 0;
-        });
-        files.insert(at, {time, std::move(path)});
-        if (files.size() > 8) files.pop_back();
-    };
-    for (const auto& path : recent_) {
-        WIN32_FILE_ATTRIBUTE_DATA info{};
-        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
-            add(path, info.ftLastWriteTime);
-    }
+std::vector<std::wstring> App::captureFolders() const {
     std::vector<std::wstring> folders{settings_.folder};
     for (const auto& profile : settings_.advanced.profiles)
         if (!profile.folder.empty() && std::find(folders.begin(), folders.end(), profile.folder) == folders.end())
             folders.push_back(profile.folder);
-    const auto scan = [&](const auto& walk, const std::wstring& folder, int depth) -> void {
-        WIN32_FIND_DATAW data{};
-        HANDLE search = FindFirstFileW(JoinPath(folder, L"*").c_str(), &data);
-        if (search == INVALID_HANDLE_VALUE) return;
-        do {
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
-            if (depth == 1 && !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-            const std::wstring name = data.cFileName;
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                if (depth >= 2 || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-                const bool numeric = name.size() == (depth ? 2u : 4u) &&
-                    std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
-                if (numeric && (!depth || (name >= L"01" && name <= L"12")))
-                    walk(walk, JoinPath(folder, name), depth + 1);
-                continue;
-            }
-            const auto dot = name.find_last_of(L'.');
-            if (dot == std::wstring::npos) continue;
-            const auto extension = Lower(name.substr(dot));
-            if (extension == L".jpeg" || extension == L".tif" ||
-                std::any_of(std::begin(ImageFormats), std::end(ImageFormats),
-                            [&extension](const auto& item) { return extension == item.extension; }))
-                add(JoinPath(folder, name), data.ftLastWriteTime);
-        } while (FindNextFileW(search, &data));
-        FindClose(search);
-    };
-    for (const auto& folder : folders)
-        if (!folder.empty()) scan(scan, folder, 0);
+    return folders;
+}
+
+std::vector<std::wstring> App::recentFiles() const {
     std::vector<std::wstring> result;
-    for (auto& item : files) result.push_back(std::move(item.second));
+    for (auto& entry : CollectCaptureFiles(captureFolders(), {recent_.begin(), recent_.end()}, 8))
+        result.push_back(std::move(entry.path));
     return result;
+}
+
+void App::copyRecentImage(const std::wstring& path) {
+    auto image = LoadPicture(path.c_str(), 0);
+    if (!image.image || image.scaled || !CopyImage(hwnd_, image.image)) {
+        report(Tr(L"Could not copy the recent capture."), true);
+        return;
+    }
+    KillTimer(hwnd_, ClipboardTimer);
+    clipboard_.reset();
+    clipboardState_ = ClipboardState::Copied;
+}
+
+void App::revealCapture(const std::wstring& path) {
+    PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str());
+    if (item) { SHOpenFolderAndSelectItems(item, 0, nullptr, 0); ILFree(item); }
+}
+
+void App::openHistory() {
+    choosingRegion_ = true;
+    const auto choice = ShowCaptureHistory(hwnd_, settings_.appearance, history_, captureFolders(),
+                                           {recent_.begin(), recent_.end()});
+    choosingRegion_ = false;
+    switch (choice.action) {
+    case HistoryAction::Open: openDocument(choice.path); break;
+    case HistoryAction::Copy: copyRecentImage(choice.path); break;
+    case HistoryAction::Reveal: revealCapture(choice.path); break;
+    default: break;
+    }
 }
 
 void App::compare() {
@@ -1649,7 +1684,7 @@ void App::diagnostic() {
     const auto path = PickPath(hwnd_, true, filter, L"txt");
     if (path.empty()) return;
     const auto active = static_cast<unsigned>(bindings_.size());
-    std::wstring data = L"\ufeffVyriz 4.5.0\r\n";
+    std::wstring data = L"\ufeffVyriz 4.6.0\r\n";
     data += sizeof(void*) == 8 ? L"Architecture: x64\r\n" : L"Architecture: x86\r\n";
     data += L"Registered hotkeys: " + std::to_wstring(active) + L"\r\n";
     data += L"Output format: " + std::wstring(ImageFormats[int(settings_.output.format)].name) + L"\r\n";
@@ -1795,20 +1830,103 @@ void App::finishExact(RECT area) {
     else report(Tr(L"Could not write settings to LocalAppData."), true);
 }
 
-void App::openImage() {
-    if (settingsWindow_ || choosingRegion_ || choosingRecording_) return;
-    if (IsEditorOpen()) { FocusEditor(); return; }
-    choosingRegion_ = true;
-    const auto path = PickPath(hwnd_, false,
-        Tr(L"Images (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All files\0*.*\0"),
-        nullptr);
-    choosingRegion_ = false;
+constexpr wchar_t ImageFilter[] =
+    L"Images (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All files\0*.*\0";
+
+void App::openDocument(const std::wstring& path) {
     if (path.empty() || exiting_ || recorder_.active() || scroll_) return;
     activeProfile_ = 0;
     lastAction_ = Action::Inline;
     windowTitle_.clear();
     OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
                settings_.advanced, EditorComplete, {path, true, {}, captureLabel()});
+}
+
+void App::openImage() {
+    choosingRegion_ = true;
+    const auto path = PickPath(hwnd_, false, Tr(ImageFilter), nullptr);
+    choosingRegion_ = false;
+    openDocument(path);
+}
+
+void App::openClipboardImage() {
+    auto image = ClipboardImage(hwnd_, settings_.importMegapixels);
+    if (!image) {
+        MessageBoxW(hwnd_, Tr(L"The clipboard does not contain a supported image."), Title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
+               settings_.advanced, EditorComplete, {{}, true, {}, captureLabel()}, std::move(image));
+}
+
+struct PictureDrop {
+    const Appearance& appearance;
+    DialogTheme theme;
+    std::wstring path;
+};
+
+INT_PTR CALLBACK PictureDropProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& draft = *reinterpret_cast<PictureDrop*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Open image"));
+        SetDlgItemTextW(window, IDC_DROP_LABEL, Tr(L"Drop an image here"));
+        SetDlgItemTextW(window, IDOK, Tr(L"Open image…"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Close"));
+        DragAcceptFiles(window, TRUE);
+        draft.theme.apply(window, draft.appearance);
+        return TRUE;
+    }
+    auto* draft = reinterpret_cast<PictureDrop*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!draft) return FALSE;
+    if (message == WM_DROPFILES) {
+        draft->path = DroppedPicture(reinterpret_cast<HDROP>(wparam));
+        if (!draft->path.empty()) EndDialog(window, IDOK);
+        else MessageBoxW(window, Tr(L"Could not open the dropped image."), Title, MB_OK | MB_ICONINFORMATION);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDOK) {
+        draft->path = PickPath(window, false, Tr(ImageFilter), nullptr);
+        if (!draft->path.empty()) EndDialog(window, IDOK);
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    return draft->theme.handle(window, message, wparam, lparam);
+}
+
+void App::openDropWindow() {
+    PictureDrop draft{settings_.appearance, {}, {}};
+    choosingRegion_ = true;
+    auto result = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_PICTURE_DROP), hwnd_, PictureDropProc,
+                                  reinterpret_cast<LPARAM>(&draft));
+    choosingRegion_ = false;
+    if (result == IDOK) openDocument(draft.path);
+}
+
+void App::editTrayCommands(HWND owner) {
+    std::vector<std::wstring> choices;
+    for (const auto action : TrayChoices) choices.emplace_back(Actions[static_cast<int>(action)].title);
+    std::vector<InputField> fields;
+    const wchar_t* slots[]{L"First command", L"Second command", L"Third command"};
+    for (std::size_t i = 0; i < std::size(slots); ++i) {
+        const auto item = std::find(std::begin(TrayChoices), std::end(TrayChoices), settings_.trayCommands[i]);
+        fields.push_back({slots[i], std::to_wstring(item - std::begin(TrayChoices)), choices});
+    }
+    auto update = settings_;
+    while (EditFields(owner, settings_.appearance, L"Tray commands", fields)) {
+        for (std::size_t i = 0; i < fields.size(); ++i)
+            update.trayCommands[i] = TrayChoices[FieldNumber(fields[i].value, 0, int(std::size(TrayChoices)) - 1, 0)];
+        if (!ValidTrayCommands(update.trayCommands)) {
+            MessageBoxW(owner, Tr(L"Choose three different tray commands."), Title, MB_OK | MB_ICONINFORMATION);
+            continue;
+        }
+        if (writeSettings(update)) settings_.trayCommands = update.trayCommands;
+        else MessageBoxW(owner, Tr(L"Could not write settings to LocalAppData."), Title, MB_OK | MB_ICONWARNING);
+        return;
+    }
 }
 
 void App::recordShortcut(HWND owner) {
@@ -1887,6 +2005,7 @@ void App::fillRecentMenu(TrayPopup& popup) {
         popup.menu.add(file, id + 5, Tr(L"Copy file"));
     }
     popup.menu.separator(popup.history);
+    popup.menu.add(popup.history, static_cast<int>(Action::History) + 1, Tr(Actions[static_cast<int>(Action::History)].title));
     popup.menu.add(popup.history, OpenCapturesFolder, Tr(L"Open screenshots folder"));
     if (!lastSaved_.empty()) popup.menu.add(popup.history, ShowLastScreenshot, Tr(L"Show last screenshot in Explorer"));
     if (!lastVideo_.empty()) popup.menu.add(popup.history, ShowLastVideo, Tr(L"Show last video in Explorer"));
@@ -1943,13 +2062,20 @@ void App::menu() {
         if (delayed_) add(root, delayItem, L"Cancel delayed capture");
         if (failedSave_) add(root, retryItem, L"Retry last save…");
         if (delayed_ || failedSave_) separator(root);
-        action(root, Action::Inline);
+        const auto pinned = [&](Action item) {
+            return std::find(settings_.trayCommands.begin(), settings_.trayCommands.end(), item) != settings_.trayCommands.end();
+        };
+        const auto favorite = [&](Action item) {
+            action(root, item, item == Action::ReadText ? L"Recognize text (OCR)" : nullptr);
+        };
+        favorite(settings_.trayCommands[0]);
         const HMENU modes = submenu(root, L"Capture modes");
         for (const auto item : {Action::Quick, Action::After, Action::Window, Action::PickWindow, Action::Monitor,
                                 Action::Screen, Action::Scroll, Action::Exact, Action::Repeat,
                                 Action::Area1, Action::Area2, Action::Area3}) action(modes, item);
-        action(root, Action::Record);
-        action(root, Action::ReadText, L"Recognize text (OCR)");
+        if (!pinned(Action::Inline)) action(modes, Action::Inline);
+        favorite(settings_.trayCommands[1]);
+        favorite(settings_.trayCommands[2]);
         separator(root);
         action(root, Action::EditLast);
         popup.history = submenu(root, L"Recent captures…");
@@ -1959,6 +2085,10 @@ void App::menu() {
         add(tools, projectItem, L"Open editable project…");
         add(tools, compareItem, L"Compare images…");
         action(tools, Action::RedactText);
+        action(tools, Action::OpenClipboard);
+        action(tools, Action::DropImage);
+        if (!pinned(Action::Record)) action(tools, Action::Record);
+        if (!pinned(Action::ReadText)) action(tools, Action::ReadText, L"Recognize text (OCR)");
         separator(tools);
         add(tools, statusItem, L"Capture status");
         add(tools, videoSettingsItem, L"Recording settings");
@@ -1993,8 +2123,7 @@ void App::menu() {
     else if (choice == retryItem) retrySave();
     else if (choice == ShowLastVideo || choice == ShowLastScreenshot) {
         const auto& path = choice == ShowLastVideo ? lastVideo_ : lastSaved_;
-        PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str());
-        if (item) { SHOpenFolderAndSelectItems(item, 0, nullptr, 0); ILFree(item); }
+        revealCapture(path);
     } else if (choice == settingsItem) showSettings();
     else if (choice == OpenCapturesFolder) {
         if (EnsureFolder(settings_.folder)) ShellExecuteW(hwnd_, L"open", settings_.folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -2024,16 +2153,8 @@ void App::menu() {
         };
         switch (command) {
         case 0: ShellExecuteW(hwnd_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-        case 1: {
-            auto image = LoadPicture(path.c_str(), 0);
-            finishCopy(image.image && !image.scaled && CopyImage(hwnd_, image.image));
-            break;
-        }
-        case 2: {
-            PIDLIST_ABSOLUTE item = ILCreateFromPathW(path.c_str());
-            if (item) { SHOpenFolderAndSelectItems(item, 0, nullptr, 0); ILFree(item); }
-            break;
-        }
+        case 1: copyRecentImage(path); break;
+        case 2: revealCapture(path); break;
         case 3: case 4: case 5: {
             const bool copied = command == 5 ? CopyFileToClipboard(hwnd_, path)
                 : CopyText(hwnd_, command == 3 ? path : path.substr(path.find_last_of(L"\\/") + 1));
@@ -2059,7 +2180,7 @@ constexpr int StyleFields[] = {
     IDC_SECTION_THEME, IDC_LABEL_THEME, IDC_THEME, IDC_ACCENT, IDC_PANEL_COLOR, IDC_THEME_PREVIEW,
     IDC_SECTION_STYLE, IDC_LABEL_TOOLBAR_FONT, IDC_TOOLBAR_FACE, IDC_TOOLBAR_FONT, IDC_TOOLBAR_FILE,
     IDC_LABEL_TEXT_FONT, IDC_TEXT_FACE, IDC_TEXT_FONT, IDC_TEXT_FILE, IDC_PEN_COLOR,
-    IDC_LABEL_PEN_SIZE, IDC_PEN_SIZE, IDC_RESET_STYLE,
+    IDC_LABEL_PEN_SIZE, IDC_PEN_SIZE, IDC_RESET_STYLE, IDC_TRAY_COMMANDS,
 };
 
 void ShowSettingsPage(HWND window, int page) {
@@ -2810,6 +2931,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         FillThemes(window,IDC_THEME,settings.appearance.theme);
         SetDlgItemTextW(window,IDC_ADVANCED,Tr(L"Advanced…"));
         SetDlgItemTextW(window,IDC_UPDATES_BUTTON,Tr(L"Updates…"));
+        SetDlgItemTextW(window,IDC_TRAY_COMMANDS,Tr(L"Tray commands…"));
         SetDlgItemTextW(window,IDC_RECORD_SHORTCUT,Tr(L"Record shortcut…"));
         app->settingsPalette_=UsePalette(settings.appearance);
         app->settingsBrush_=CreateSolidBrush(app->settingsPalette_.panel);
@@ -2879,6 +3001,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             }
             return TRUE;
         case IDC_UPDATES_BUTTON: app->configureUpdates(window); return TRUE;
+        case IDC_TRAY_COMMANDS: app->editTrayCommands(window); return TRUE;
         case IDC_ADVANCED: {
             AdvancedDraft draft{app->settings_, app->appearanceDraft_, {}};
             draft.settings.advanced = app->advancedDraft_;
@@ -2934,6 +3057,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDOK: {
             Settings update;
             update.updates = app->settings_.updates;
+            update.trayCommands = app->settings_.trayCommands;
             update.video = app->settings_.video;
             update.ocrLanguage = app->settings_.ocrLanguage;
             update.regions = app->settings_.regions;
@@ -3006,7 +3130,9 @@ void App::shutdown() {
     for (const auto& item : pending_) {
         if (!SaveJobImage(*item))
             report(Tr(L"Could not save one of the last screenshots."), true);
+        else if (!item->path.empty()) history_.remember(item->savedPath);
     }
+    history_.flush();
     pending_.clear();
     if (clipboard_) tryClipboard();
     clipboard_.reset();
@@ -3084,6 +3210,10 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
             if (settings_.updates.check && updateView_ == UpdateView::Idle && !updateRestored_) checkUpdate(false);
         }
         if (wparam == UpdatePollTimer) updateTick();
+        if (wparam == HistoryTimer) {
+            KillTimer(hwnd_, HistoryTimer);
+            history_.flush();
+        }
         if (wparam == RecordingTimer) checkRecording();
         if (wparam == DelayTimer) tickDelay();
         if (wparam == ScrollTimer) sampleScroll();

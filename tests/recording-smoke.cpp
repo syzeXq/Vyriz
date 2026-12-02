@@ -16,13 +16,17 @@
 
 namespace {
 HANDLE appProcess = nullptr, limitsJob = nullptr;
-std::wstring configFile, previousConfig;
+std::wstring configFile, previousConfig, historyFile, previousHistory;
+
+bool RestoreFile(const std::wstring& path, const std::wstring& backup) {
+    if (path.empty()) return true;
+    if (!backup.empty()) return MoveFileExW(backup.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    return DeleteFileW(path.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
 
 bool RestoreSettings() {
-    if (configFile.empty()) return true;
-    if (!previousConfig.empty())
-        return MoveFileExW(previousConfig.c_str(), configFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    return DeleteFileW(configFile.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
+    const bool index = RestoreFile(historyFile, previousHistory);
+    return RestoreFile(configFile, previousConfig) && index;
 }
 
 void Check(bool condition, const char* message) {
@@ -610,6 +614,192 @@ void Test43(HWND tray, const std::wstring& folder, const std::wstring& config, H
 }
 
 
+void PutClipboardImage(int width, int height, DWORD color) {
+    const SIZE_T pixels = std::size_t(width) * height;
+    HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(BITMAPINFOHEADER) + pixels * sizeof(DWORD));
+    auto* header = static_cast<BITMAPINFOHEADER*>(GlobalLock(memory));
+    Check(header != nullptr, "clipboard pixel buffer allocated");
+    header->biSize = sizeof(*header);
+    header->biWidth = width;
+    header->biHeight = height;
+    header->biPlanes = 1;
+    header->biBitCount = 32;
+    std::fill_n(reinterpret_cast<DWORD*>(header + 1), pixels, color);
+    GlobalUnlock(memory);
+    const auto owner = FindWindowW(L"Kadr.SmokeBackdrop", nullptr);
+    Check(owner && OpenClipboard(owner), "test clipboard opened");
+    const bool placed = EmptyClipboard() && SetClipboardData(CF_DIB, memory);
+    CloseClipboard();
+    if (!placed) GlobalFree(memory);
+    Check(placed, "test image on clipboard");
+}
+
+void CreateSolidPicture(const std::wstring& path, int width, int height, DWORD color) {
+    FILE* file = _wfopen(path.c_str(), L"wb");
+    Check(file != nullptr, "history fixture image opens for writing");
+    BITMAPINFOHEADER info{};
+    info.biSize = sizeof(info);
+    info.biWidth = width;
+    info.biHeight = height;
+    info.biPlanes = 1;
+    info.biBitCount = 32;
+    BITMAPFILEHEADER bmp{};
+    bmp.bfType = 0x4d42;
+    bmp.bfOffBits = sizeof(bmp) + sizeof(info);
+    std::vector<DWORD> pixels(std::size_t(width) * height, color);
+    bmp.bfSize = bmp.bfOffBits + DWORD(pixels.size() * sizeof(DWORD));
+    const bool written = std::fwrite(&bmp, sizeof(bmp), 1, file) == 1 &&
+        std::fwrite(&info, sizeof(info), 1, file) == 1 &&
+        std::fwrite(pixels.data(), sizeof(DWORD), pixels.size(), file) == pixels.size();
+    Check(std::fclose(file) == 0 && written, "history fixture image written");
+}
+
+class PictureDragSource : public IDropSource {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** value) override {
+        if (iid != IID_IUnknown && iid != IID_IDropSource) { *value = nullptr; return E_NOINTERFACE; }
+        *value = static_cast<IDropSource*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&references_); }
+    ULONG STDMETHODCALLTYPE Release() override { return InterlockedDecrement(&references_); }
+    HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL esc, DWORD keys) override {
+        if (esc) return DRAGDROP_S_CANCEL;
+        return keys & MK_LBUTTON ? S_OK : DRAGDROP_S_DROP;
+    }
+    HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
+private:
+    LONG references_ = 1;
+};
+
+DWORD WINAPI MoveDropPointer(void* data) {
+    const auto target = *static_cast<POINT*>(data);
+    Sleep(180);
+    SetCursorPos(target.x, target.y);
+    Sleep(300);
+    INPUT release{};
+    release.type = INPUT_MOUSE;
+    release.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &release, sizeof(release));
+    return 0;
+}
+
+void DropPicture(HWND window, const std::wstring& file, POINT point) {
+    const auto ole = OleInitialize(nullptr);
+    Check(SUCCEEDED(ole), "OLE drag source initialized");
+    const auto absolute = ILCreateFromPathW(file.c_str());
+    IShellFolder* folder = nullptr;
+    PCUITEMID_CHILD child = nullptr;
+    Check(absolute && SUCCEEDED(SHBindToParent(absolute, IID_IShellFolder,
+          reinterpret_cast<void**>(&folder), &child)), "shell file identifier resolved");
+    IDataObject* files = nullptr;
+    Check(SUCCEEDED(folder->GetUIObjectOf(nullptr, 1, &child, IID_IDataObject, nullptr,
+          reinterpret_cast<void**>(&files))), "shell file drag data created");
+    folder->Release();
+    ILFree(absolute);
+
+    const auto origin = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"Static", nullptr,
+        WS_POPUP | WS_VISIBLE, 1, 1, 24, 24, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    Check(origin != nullptr && ClientToScreen(window, &point), "drag source and canvas positions ready");
+    SetCursorPos(10, 10);
+    INPUT press{};
+    press.type = INPUT_MOUSE;
+    press.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    Check(SendInput(1, &press, sizeof(press)) == 1, "drag started by mouse input");
+    Pump(60);
+    const auto move = CreateThread(nullptr, 0, MoveDropPointer, &point, 0, nullptr);
+    Check(move != nullptr, "pointer movement scheduled");
+    PictureDragSource source;
+    DWORD effect = DROPEFFECT_NONE;
+    const auto result = DoDragDrop(files, &source, DROPEFFECT_COPY, &effect);
+    WaitForSingleObject(move, 3000);
+    CloseHandle(move);
+    DestroyWindow(origin);
+    files->Release();
+    OleUninitialize();
+    Check(result == DRAGDROP_S_DROP && effect == DROPEFFECT_COPY, "shell dropped the image");
+}
+
+void Test46(HWND tray, const std::wstring& folder, const std::wstring& config) {
+    const auto picture = folder + L"\\Searchable-Archive.bmp";
+    const auto other = folder + L"\\Other-Archive.bmp";
+    constexpr DWORD green = 0x0033ab55, blue = 0x0029549a;
+    CreateSolidPicture(picture, 48, 48, green);
+    CreateSolidPicture(other, 48, 48, blue);
+
+    PutClipboardImage(620, 420, blue);
+    PostMessageW(tray, WM_HOTKEY, 316, 0);
+    auto editor = Await(L"Kadr.Editor", L"Vyriz — clipboard image");
+    Check(editor != nullptr, "clipboard shortcut opens a new image document");
+    Shortcut(editor, '0');
+    SendMessageW(editor, WM_HSCROLL, SB_TOP, 0);
+    SendMessageW(editor, WM_VSCROLL, SB_TOP, 0);
+    Check((GetWindowLongPtrW(editor, GWL_EXSTYLE) & WS_EX_ACCEPTFILES) != 0, "editor accepts Explorer file drops");
+    DropPicture(editor, picture, {410, 302});
+    Pump(280);
+    Shortcut(editor, 'C');
+    Check(ClipboardRegion(620, 420, 410, 302, green), "dropped image became a layer at the canvas position");
+    Shortcut(editor, 'Z');
+    Shortcut(editor, 'C');
+    Check(ClipboardRegion(620, 420, 410, 302, blue), "dropped layer can be undone without changing the canvas");
+    PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump(200);
+
+    PostMessageW(tray, WM_HOTKEY, 328, 0);
+    const auto drop = Await(nullptr, L"Open image", 4500);
+    Check(drop && (GetWindowLongPtrW(drop, GWL_EXSTYLE) & WS_EX_ACCEPTFILES), "empty image drop window opens");
+    DropPicture(drop, picture, {80, 70});
+    editor = Await(L"Kadr.Editor", L"Vyriz — Searchable-Archive.bmp", 4500);
+    Check(editor != nullptr, "dropping into the empty window opens the image as a canvas");
+    PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump(220);
+
+    PostMessageW(tray, WM_HOTKEY, 340, 0);
+    auto history = Await(nullptr, L"Capture history", 4500);
+    Check(history != nullptr, "capture history opens");
+    const auto count = [history] { return SendDlgItemMessageW(history, IDC_HISTORY_LIST, LB_GETCOUNT, 0, 0); };
+    for (int i = 0; i < 25 && count() < 2; ++i) Pump(60);
+    Check(count() >= 2, "history reads captures and image files in the configured folder");
+    SendDlgItemMessageW(history, IDC_HISTORY_SEARCH, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"SEARCHABLE"));
+    Check(count() == 1 && ControlText(history, IDC_HISTORY_PATH) == picture, "case-insensitive history search selects the correct file");
+    SendMessageW(history, WM_COMMAND, IDC_HISTORY_PIN, 0);
+    Check(ControlText(history, IDC_HISTORY_PIN) == L"Remove from favorites", "history item can be added to favorites");
+    Check(GetFileAttributesW((config + L".history").c_str()) != INVALID_FILE_ATTRIBUTES, "favorite index was saved");
+    SendDlgItemMessageW(history, IDC_HISTORY_SEARCH, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L""));
+    SendDlgItemMessageW(history, IDC_HISTORY_ONLY, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(history, WM_COMMAND, IDC_HISTORY_ONLY, 0);
+    Check(count() == 1 && ControlText(history, IDC_HISTORY_PATH) == picture, "favorites-only filter selects the pinned capture");
+    PostMessageW(history, WM_COMMAND, IDOK, 0);
+    editor = Await(L"Kadr.Editor", L"Vyriz — Searchable-Archive.bmp", 4500);
+    Check(editor != nullptr, "history opens the selected capture for editing");
+    PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+    Pump(200);
+
+    PostMessageW(tray, WM_APP + 3, 0, 0);
+    auto settings = Await(nullptr, L"Settings · Vyriz");
+    Check(settings != nullptr, "settings open for tray customization");
+    Pump(140);
+    SendMessageW(settings, WM_COMMAND, IDC_PAGE_STYLE, 0);
+    PostMessageW(settings, WM_COMMAND, IDC_TRAY_COMMANDS, 0);
+    const auto commands = Await(nullptr, L"Tray commands", 4500);
+    Check(commands != nullptr, "tray commands dialog opens");
+    Pump(160);
+    Check(SendDlgItemMessageW(commands, 100, CB_SETCURSEL, 13, 0) == 13, "clipboard image selected for the first tray slot");
+    SendMessageW(commands, WM_COMMAND, IDOK, 0);
+    SendMessageW(settings, WM_COMMAND, IDOK, 0);
+    Pump(200);
+    wchar_t chosen[48]{};
+    GetPrivateProfileStringW(L"Kadr", L"TrayCommand1", L"", chosen, 48, config.c_str());
+    Check(std::wstring(chosen) == L"OpenClipboard", "custom tray command persists when settings are saved");
+    PutClipboardImage(620, 420, blue);
+    OpenTrayMenu(tray);
+    ChoosePopupItem(L"Open clipboard image", VK_HOME, VK_DOWN, 0);
+    editor = Await(L"Kadr.Editor", L"Vyriz — clipboard image", 4500);
+    Check(editor != nullptr, "custom first tray action starts the assigned command");
+    PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE, 0);
+}
+
 LRESULT CALLBACK OcrBackdrop(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
     PAINTSTRUCT paint{};
@@ -811,11 +1001,21 @@ int wmain(int argc, wchar_t** argv) {
         Check(MoveFileW(config.c_str(), previousConfig.c_str()) != 0, "existing preferences backed up");
     }
     configFile = config;
+    if (codec == -3 || codec == -4) {
+        const auto history = config + L".history";
+        if (GetFileAttributesW(history.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const auto backup = history + L".smoke-backup";
+            Check(MoveFileW(history.c_str(), backup.c_str()) != 0, "existing history backed up");
+            previousHistory = backup;
+        }
+        historyFile = history;
+    }
     auto contents = L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nUpdateCheck=0\r\nInline=Ctrl+Alt+F11\r\n"
                           L"OpenImage=Ctrl+Alt+I\r\nExactRegion=Ctrl+Alt+F9\r\nSavedRegion1=Ctrl+Alt+F8\r\n"
                           L"Copy=1\r\nSave=1\r\nFolder=" + folder + L"\r\nVideoWidth=320\r\nVideoHeight=180\r\n"
                           L"VideoFPS=10\r\nVideoBitrate=600\r\nVideoEncoder=" + std::to_wstring(codec) + L"\r\n";
-    if (codec == -3) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\nFilename=Kadr_{date}_{time}\r\n";
+    if (codec == -3 || codec == -4) contents += L"DateFolders=1\r\nEditLast=Ctrl+Alt+F7\r\nFilename=Kadr_{date}_{time}\r\n"
+                                L"OpenClipboard=Ctrl+Alt+V\r\nDropImage=Ctrl+Alt+D\r\nHistory=Ctrl+Alt+H\r\n";
     HANDLE file = CreateFileW(config.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     DWORD written = 0;
     Check(file != INVALID_HANDLE_VALUE &&
@@ -873,12 +1073,13 @@ int wmain(int argc, wchar_t** argv) {
     PostMessageW(editor, WM_KEYDOWN, VK_RETURN, 0);
     Pump(500);
     Check(!IsWindow(editor) && ImageCopied(), "copy after display change includes original annotation");
-    Check(!FirstVideo(codec == -3 ? MonthFolder(folder) : folder, L".png").empty(),
+    Check(!FirstVideo(codec == -3 || codec == -4 ? MonthFolder(folder) : folder, L".png").empty(),
           "save after display change produces a PNG");
 
-    if (codec == -3) {
+    if (codec == -3 || codec == -4) {
         const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        Test43(tray, folder, config, backdrop);
+        if (codec == -3) Test43(tray, folder, config, backdrop);
+        else Test46(tray, folder, config);
         if (SUCCEEDED(com)) CoUninitialize();
     }
     else if (codec == -2) TestOcr(tray, folder, config, {width, height});

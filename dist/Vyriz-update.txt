@@ -1,14 +1,13 @@
 VYRIZ-UPDATE-1
-4.5.0
-x86 @app Vyriz-x86.exe 781824 6ca5f6de23f08ad274e4654e31d9e372cac820a324c038f94895023a1b33a96d
+4.6.0
+x86 @app Vyriz-x86.exe 812032 6cfcee53d1c9cccb97d54ee1e9d857c2fa2504955b7939770e79784d3fa8d549
 x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 694784 8b6848c1345f6e71084fde8ebdb8f238760fc4e0af68a9f8c3b9b7653222b0c4
+x64 @app Vyriz-x64.exe 723456 db53cc50aff3f8115f5e25ec5b622c178e4e4da457cb38bcdbfc70bb1b7e3b05
 x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
 
-Updates inside Vyriz
+Capture history and quick access
 
-Check for updates from the tray or Settings. Read the release notes, then choose Download and restart.
-
-Vyriz downloads only changed files and displays progress. It can update the app, the recorder and additional modules. It waits for active work before restarting and keeps a rollback copy until the new version starts.
-
-Settings → Updates lets you control startup checks, automatic installation and the What’s new window. Automatic installation is off by default.
+• Open Recent captures → Capture history to search saved images by name, path or date. Select an image to preview it or mark it as a favorite.
+• Tools → Open clipboard image opens the clipboard as its own canvas. A shortcut can be assigned in Capture settings.
+• Tools → Drop an image opens a drop window. A file dropped directly on an open editor is added as a movable layer.
+• Settings → Appearance → Tray commands lets you choose the three quick actions on the main menu.

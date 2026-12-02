@@ -2,7 +2,7 @@
 
 Vyriz is a portable screenshot tool and annotation editor for Windows 10. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG.
 
-[Download Vyriz 4.5.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.5.0)
+[Download Vyriz 4.6.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.6.0)
 
 ## User guides
 
@@ -12,7 +12,7 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10. Press 
 
 ## Getting started
 
-1. Extract `Vyriz-4.5.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or `Vyriz-x86.exe` on 32-bit Windows 10.
+1. Extract `Vyriz-4.6.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
 
@@ -27,6 +27,10 @@ Press **Ctrl + Alt + R** or choose **Record screen** in the tray. Record a regio
 Vyriz uses native Win32 and GDI. It runs without installation, administrator privileges or a dedicated graphics card. Capture, editing, file export and Windows OCR run locally. OCR uses the language packs installed in Windows.
 
 In **4.3**, reopen the last capture from the tray, copy a recent capture's filename, path or file, and optionally sort screenshots into year/month folders. The editor now shows the capture profile and has a color eyedropper, HEX input, recent colors, a pixel grid and an original preview. Delayed captures show an on-screen countdown.
+
+## History and quick access
+
+In the tray, open **Recent captures → Capture history** to search, preview and favorite saved images. **Tools** can open the clipboard as a canvas or open a drop window. An image dropped on an open canvas becomes a movable layer. In **Settings → Appearance → Tray commands**, choose three actions for the compact tray menu.
 
 ## Updates
 

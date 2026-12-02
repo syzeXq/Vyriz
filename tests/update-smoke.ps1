@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$PackageDir,
     [Parameter(Mandatory)][ValidateSet("x86", "x64")][string]$Arch,
     [Parameter(Mandatory)][string]$OutputDir,
-    [switch]$Live
+    [switch]$Live,
+    [string]$PreviousExe
 )
 $ErrorActionPreference = 'Stop'
 $probePath = (Resolve-Path $Probe).Path
@@ -52,7 +53,7 @@ function Write-Fixture([string]$Dir, [bool]$Broken) {
     else { Copy-Item -LiteralPath (Join-Path $PackageDir "Vyriz-$Arch.exe") -Destination $app }
     $rows = @(
         'VYRIZ-UPDATE-1',
-        '4.5.0',
+        '4.6.0',
         (File-Row 'Vyriz-files/levels.txt' 'levels.txt' (Join-Path $stage '0.bin')),
         (File-Row 'Vyriz-files/addons/new.txt' 'new.txt' (Join-Path $stage '1.bin')),
         (File-Row "recorder-$Arch.exe" "recorder-$Arch.exe" (Join-Path $Dir "recorder-$Arch.exe")),
@@ -67,7 +68,9 @@ New-Item -ItemType Directory -Force $profileDir, $OutputDir | Out-Null
 $hadSettings = Test-Path -LiteralPath $settings
 if ($hadSettings) { Move-Item -LiteralPath $settings -Destination $backup }
 try {
+    if ($PreviousExe -and !$Live) { throw 'PreviousExe requires a live release test' }
     $config = @('[Kadr]', 'Onboarded=1', 'Language=0', 'UpdateCheck=0', 'UpdateNews=1', '')
+    if ($PreviousExe) { $config = @('[Kadr]', 'Onboarded=1', 'Language=0', 'UpdateCheck=1', 'UpdateAutomatic=1', 'UpdateNews=1', '') }
     [IO.File]::WriteAllText($settings, ($config -join [Environment]::NewLine), [Text.Encoding]::Unicode)
     $cases = if ($Live) { @('live') } else { @('success', 'rollback', 'recovery') }
     foreach ($case in $cases) {
@@ -75,10 +78,16 @@ try {
         New-Item -ItemType Directory $dir | Out-Null
         $exe = Join-Path $dir 'Vyriz.exe'
         $stage = Join-Path $dir '.vyriz-update'
-        Copy-Item -LiteralPath $probePath -Destination $exe
+        $oldExe = if ($PreviousExe) { (Resolve-Path $PreviousExe).Path } else { $probePath }
+        Copy-Item -LiteralPath $oldExe -Destination $exe
         Copy-Item -LiteralPath (Join-Path $PackageDir "recorder-$Arch.exe") -Destination $dir
+        $recorder = Join-Path $dir "recorder-$Arch.exe"
+        $recorderTime = (Get-Item -LiteralPath $recorder).LastWriteTimeUtc
         if ($case -eq 'live') {
-            Run-Probe $exe 'live-update' 165
+            if ($PreviousExe) {
+                Start-Process -FilePath $exe -WorkingDirectory $dir
+                Write-Host 'PASS previous public Vyriz started with automatic updates enabled'
+            } else { Run-Probe $exe 'live-update' 165 }
         } else {
             Write-Fixture $dir ($case -eq 'rollback')
             if ($case -eq 'recovery') {
@@ -111,7 +120,8 @@ try {
             }
             Run-Probe $probePath 'close-vyriz' 12
         }
-        if (!(Same-File (Join-Path $dir "recorder-$Arch.exe") (Join-Path $PackageDir "recorder-$Arch.exe"))) {
+        if (!(Same-File $recorder (Join-Path $PackageDir "recorder-$Arch.exe")) -or
+            (Get-Item -LiteralPath $recorder).LastWriteTimeUtc -ne $recorderTime) {
             throw 'Unchanged recorder was unexpectedly modified'
         }
     }

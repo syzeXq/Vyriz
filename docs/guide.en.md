@@ -1,4 +1,4 @@
-# Vyriz 4.5.0 user guide
+# Vyriz 4.6.0 user guide
 
 ## Install and set up
 
@@ -46,6 +46,13 @@ The main settings are profile 1. In **Advanced → Capture profiles**, choose pr
 3. Press **F8** to finish or **Esc** to cancel. **F7** removes the last stitched frame and pauses capture. Scroll back to the previous position, then press **F6** to resume. These commands are also available in the tray.
 
 Keep the content still between scroll steps. Vyriz exports the assembled part if it hits the scrolling memory cap. After a display resolution or layout change, start a fresh capture using the new desktop bounds.
+
+## History and quick access
+
+- Open **Recent captures → Capture history** from the tray. Search by name, folder or date (for example **2026-12**). Select a result for a preview, press **Enter** to edit it, or use **Copy image** and **Show in Explorer**. **Add to favorites** saves the selected path, and **Favorites only** filters the list. History scans your capture folders and includes up to 256 paths used for **Save image as**. It shows up to 1,500 recent entries plus favorites.
+- Use **Tools → Open clipboard image** to edit the clipboard as its own canvas. Assign a hotkey in **Settings → Capture → Record shortcut**. The **Import size** setting applies. **Ctrl + V** in an open editor adds an image as a layer.
+- Use **Tools → Drop an image** to open an empty drop window. Drop a PNG, JPEG, BMP, TIFF or GIF onto it to open a canvas. Drop a file on an existing canvas to insert it as a movable image layer at the pointer. **Ctrl + Z** undoes the drop.
+- Open **Settings → Appearance → Tray commands** to choose the three actions on the main tray menu. Capture modes and Tools still contain the other commands.
 
 ## Annotate images
 

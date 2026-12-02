@@ -124,7 +124,7 @@ bool IsMemoryError(HRESULT error) {
            error == HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT);
 }
 
-ImportedImage DecodePicture(const wchar_t* filename, int megapixels) {
+ImportedImage DecodePicture(const wchar_t* filename, std::uint64_t budget) {
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -137,8 +137,6 @@ ImportedImage DecodePicture(const wchar_t* filename, int megapixels) {
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
     if (FAILED(hr) || !width || !height) return {};
 
-    std::uint64_t budget = megapixels > 0 ? std::min(MaxImagePixels, std::uint64_t(megapixels) * 1000000u)
-                                         : MaxImagePixels;
     for (int attempt = 0; attempt < 4; ++attempt) {
         const Dimensions target = FitPixels(width, height, budget);
         const bool scaled = target.width != width || target.height != height;
@@ -317,11 +315,46 @@ std::wstring JoinPath(const std::wstring& folder, const std::wstring& name) {
     return folder + L'\\' + name;
 }
 
-ImportedImage LoadPicture(const wchar_t* filename, int megapixels) {
+static ImportedImage ReadPicture(const wchar_t* filename, std::uint64_t pixels) {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     auto result = (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE)
-        ? DecodePicture(filename, megapixels) : ImportedImage{};
+        ? DecodePicture(filename, pixels) : ImportedImage{};
     if (SUCCEEDED(initialized)) CoUninitialize();
+    return result;
+}
+
+ImportedImage LoadPicture(const wchar_t* filename, int megapixels) {
+    const auto pixels = megapixels > 0 ? std::min(MaxImagePixels, std::uint64_t(megapixels) * 1000000u)
+                                      : MaxImagePixels;
+    return ReadPicture(filename, pixels);
+}
+
+Image LoadThumbnail(const wchar_t* filename) {
+    return ReadPicture(filename, 48000).image;
+}
+
+std::wstring DroppedPicture(HDROP drop, POINT* point) {
+    std::wstring result;
+    if (point && !DragQueryPoint(drop, point)) *point = {-1, -1};
+    const auto count = std::min(DragQueryFileW(drop, 0xffffffff, nullptr, 0), 256u);
+    for (UINT i = 0; i < count; ++i) {
+        const UINT length = DragQueryFileW(drop, i, nullptr, 0);
+        if (!length || length >= 32768) continue;
+        std::wstring path(length + 1, L'\0');
+        if (!DragQueryFileW(drop, i, path.data(), length + 1)) continue;
+        path.resize(length);
+        const auto ext = path.find_last_of(L'.');
+        if (ext == path.npos) continue;
+        const auto tail = path.c_str() + ext;
+        if (_wcsicmp(tail, L".png") && _wcsicmp(tail, L".jpg") && _wcsicmp(tail, L".jpeg") &&
+            _wcsicmp(tail, L".bmp") && _wcsicmp(tail, L".tif") && _wcsicmp(tail, L".tiff") &&
+            _wcsicmp(tail, L".gif")) continue;
+        const auto attrs = GetFileAttributesW(path.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        result = std::move(path);
+        break;
+    }
+    DragFinish(drop);
     return result;
 }
 

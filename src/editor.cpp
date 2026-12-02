@@ -1700,22 +1700,41 @@ struct Editor {
         callback(result, std::move(snapshot), {});
     }
 
-    void paste() {
-        auto image = ClipboardImage(hwnd, importMegapixels);
-        if (!image) {
-            MessageBoxW(hwnd, Tr(L"The clipboard does not contain a supported image."), L"Vyriz", MB_ICONINFORMATION);
-            return;
-        }
+    void insertImage(Image image, const POINT* position = nullptr) {
         const auto area = outputArea();
         const auto factor = std::min({1.0, Width(area) * 0.65 / image.width, Height(area) * 0.65 / image.height});
         const int width = std::max(1, int(image.width * factor)), height = std::max(1, int(image.height * factor));
         active = Mark{};
         active.tool = Tool::Insert;
         active.start = {area.left + (Width(area) - width) / 2, area.top + (Height(area) - height) / 2};
+        if (position) {
+            active.start.x = std::clamp<LONG>(position->x - width / 2, area.left, area.right - width);
+            active.start.y = std::clamp<LONG>(position->y - height / 2, area.top, area.bottom - height);
+        }
         active.end = {active.start.x + width - 1, active.start.y + height - 1};
         active.image = std::make_shared<Image>(std::move(image));
         commit();
+        active = Mark{};
         InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void paste() {
+        auto image = ClipboardImage(hwnd, importMegapixels);
+        if (image) insertImage(std::move(image));
+        else MessageBoxW(hwnd, Tr(L"The clipboard does not contain a supported image."), L"Vyriz", MB_ICONINFORMATION);
+    }
+
+    void dropFile(HDROP drop) {
+        if (!canNavigate() || panning || originalPreview()) { DragFinish(drop); return; }
+        POINT point{};
+        const auto path = DroppedPicture(drop, &point);
+        auto imported = path.empty() ? ImportedImage{} : LoadPicture(path.c_str(), importMegapixels);
+        if (!imported.image) {
+            MessageBoxW(hwnd, Tr(L"Could not open the dropped image."), L"Vyriz", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        const auto target = canvasPoint(point);
+        insertImage(std::move(imported.image), point.x >= 0 && point.y >= 0 ? &target : nullptr);
     }
 
     void duplicate() {
@@ -2312,6 +2331,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_MOUSEHWHEEL: state->scrollViewport(SB_HORZ, -1, -GET_WHEEL_DELTA_WPARAM(wparam)); return 0;
     case WM_MBUTTONDOWN: state->beginPan(point); return 0;
     case WM_MBUTTONUP: if (state->panning) { state->move(point); state->finishPan(); } return 0;
+    case WM_DROPFILES: state->dropFile(reinterpret_cast<HDROP>(wparam)); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: state->paint(); return 0;
     case WM_MOUSELEAVE: state->setHover(-1); return 0;
@@ -2457,7 +2477,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->outputLabel = input.outputLabel;
     if (document) {
         state->original = std::move(document);
-        state->documentTitle = Tr(L"Vyriz — last capture");
+        state->documentTitle = Tr(input.picture ? L"Vyriz — clipboard image" : L"Vyriz — last capture");
     } else if (input.picture) {
         auto picture = LoadPicture(input.file.c_str(), 0);
         state->original = std::move(picture.image);
@@ -2537,6 +2557,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
                                 nullptr, nullptr, instance, state.get());
     if (!hwnd) { callback(EditorResult::Failed, {}, {}); return; }
     editor = state;
+    if (mode == Mode::Inline || mode == Mode::After) DragAcceptFiles(hwnd, TRUE);
     const RECT desktop = DesktopBounds();
     if (!EqualRect(&desktop, &state->screen)) {
         state->finish(EditorResult::Cancelled);

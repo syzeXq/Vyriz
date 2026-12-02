@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <shellapi.h>
 #include <cstdint>
 #include <string>
 
@@ -51,6 +52,8 @@ struct ImportedImage {
 };
 
 ImportedImage LoadPicture(const wchar_t* filename, int megapixels);
+Image LoadThumbnail(const wchar_t* filename);
+std::wstring DroppedPicture(HDROP drop, POINT* point = nullptr);
 
 enum class ImageFormat { Png, Jpeg, Bmp, Tiff, Count };
 
