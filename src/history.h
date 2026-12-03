@@ -30,11 +30,12 @@ private:
     bool loaded_ = false, dirty_ = false;
 };
 
-enum class HistoryAction { None, Open, Reveal, Share };
+enum class HistoryAction { None, Open, Reveal, Share, Batch, Report };
 struct HistorySelection {
     HistoryAction action = HistoryAction::None;
     std::wstring path;
     Image combined;
+    std::vector<std::wstring> selected;
 };
 
 using HistoryLink = std::function<std::wstring(const std::wstring&)>;

@@ -771,7 +771,7 @@ struct Editor {
     bool panning = false;
     RECT exactRegion{};
     std::wstring documentTitle, outputLabel;
-    bool previewShare = false, localOnly = false;
+    bool previewShare = false, localOnly = false, pinResult = false;
     bool pixelGrid = false, showingOriginal = false, holdingOriginal = false, pickingColor = false;
     Mode mode = Mode::Inline;
     Tool tool = Tool::Pen;
@@ -806,6 +806,7 @@ struct Editor {
     SIZE measured{};
     bool measurePending = false;
     Mark active{};
+    std::optional<Mark> templateStyle;
     bool adjustingSelection = false, refineDrag = false;
     bool draftDirty = false, ownsDraft = false;
     HANDLE draftThread = nullptr;
@@ -1498,7 +1499,7 @@ struct Editor {
         Image output;
         RECT screenBox = box;
         if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive || result == EditorResult::Lens || result == EditorResult::SharePreview ||
-            result == EditorResult::Share || result == EditorResult::LocalCapture) {
+            result == EditorResult::Share || result == EditorResult::LocalCapture || result == EditorResult::Pin) {
             const RECT full = original.bounds();
             if (EqualRect(&box, &full)) {
                 output = rendered ? std::move(rendered) : std::move(original);
@@ -2031,13 +2032,95 @@ struct Editor {
         }
     }
 
+    Mark currentAnnotationStyle() const {
+        if (selected != NoLayer) {
+            const auto& source = *layers[selected];
+            Mark mark;
+            mark.tool = source.tool;
+            mark.color = source.color;
+            mark.size = source.size;
+            mark.textSize = source.textSize;
+            mark.textAlign = source.textAlign;
+            mark.textBold = source.textBold;
+            mark.textColor = source.textColor;
+            mark.textBackground = source.textBackground;
+            mark.textOutline = source.textOutline;
+            return mark;
+        }
+        Mark mark;
+        mark.tool = tool;
+        mark.color = color;
+        mark.size = size;
+        applyTextStyle(mark);
+        return mark;
+    }
+
+    void applyTextStyle(Mark& mark) const {
+        if (!IsLettering(mark.tool)) return;
+        if (templateStyle) {
+            mark.textSize = templateStyle->textSize;
+            mark.textAlign = templateStyle->textAlign;
+            mark.textBold = templateStyle->textBold;
+            mark.textColor = templateStyle->textColor;
+            mark.textBackground = templateStyle->textBackground;
+            mark.textOutline = templateStyle->textOutline;
+        } else if (style == 1) {
+            mark.textColor = RGB(255, 255, 255);
+            mark.textBackground = RGB(29, 36, 51);
+        } else if (style == 2) {
+            mark.textColor = RGB(10, 12, 18);
+            mark.textOutline = RGB(255, 255, 255);
+        }
+    }
+
+    void editAnnotationTemplate(bool save) {
+        if (editorDraftPath.empty()) return;
+        const auto directory = editorDraftPath.substr(0, editorDraftPath.find_last_of(L"\\/") + 1);
+        const auto file = directory + L"annotation-templates.ini";
+        std::vector<InputField> fields{{L"Template", L"0", {L"Template 1", L"Template 2", L"Template 3"}}};
+        if (!EditFields(hwnd, appearance, save ? L"Save annotation template…" : L"Apply annotation template…", fields) || !hwnd)
+            return;
+        const auto key = L"Slot" + std::to_wstring(FieldNumber(fields.front().value, 0, 2, 0) + 1);
+        if (save) {
+            const auto mark = currentAnnotationStyle();
+            wchar_t data[160]{};
+            std::swprintf(data, std::size(data), L"%d,%lu,%d,%d,%d,%d,%lu,%lu,%lu",
+                int(mark.tool), mark.color, mark.size, mark.textSize, mark.textAlign, int(mark.textBold),
+                mark.textColor, mark.textBackground, mark.textOutline);
+            if (!WritePrivateProfileStringW(L"Annotation", key.c_str(), data, file.c_str()))
+                MessageBoxW(hwnd, Tr(L"Could not save the annotation template."), L"Vyriz", MB_OK | MB_ICONWARNING);
+            return;
+        }
+        wchar_t data[160]{};
+        Mark mark;
+        int presetTool = 0, bold = 0;
+        GetPrivateProfileStringW(L"Annotation", key.c_str(), L"", data, std::size(data), file.c_str());
+        if (std::swscanf(data, L"%d,%lu,%d,%d,%d,%d,%lu,%lu,%lu", &presetTool, &mark.color, &mark.size,
+            &mark.textSize, &mark.textAlign, &bold, &mark.textColor, &mark.textBackground, &mark.textOutline) != 9 ||
+            mark.size < 1 || mark.size > 28 || mark.textSize < 0 || mark.textSize > 144 ||
+            mark.textAlign < 0 || mark.textAlign > 2 || mark.color > 0xffffffu) {
+            MessageBoxW(hwnd, Tr(L"No annotation template in this slot."), L"Vyriz", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        mark.textBold = bold != 0;
+        templateStyle = mark;
+        color = mark.color;
+        size = mark.size;
+        style = 0;
+        constexpr Tool drawingTools[]{Tool::Pen, Tool::Line, Tool::Arrow, Tool::Rectangle, Tool::Ellipse, Tool::Text,
+                                      Tool::Callout, Tool::Step, Tool::Highlight};
+        for (const auto drawingTool : drawingTools)
+            if (int(drawingTool) == presetTool) { tool = drawingTool; selectLayer(NoLayer); break; }
+        InvalidateRect(hwnd, &panel, FALSE);
+    }
+
     void more() {
         HMENU menu = CreatePopupMenu();
         if (!menu) return;
         enum Item {
             Copy = 1, Save, As, SaveWork, Paste, Pin, Ocr, ReviewData, Redact, Layers, Duplicate,
             Above, Below, Steps, MirrorX, MirrorY, Right, Left, Angle, Default, Guide, Contrast,
-            ZoomIn, ZoomOut, ActualSize, Fit, Grid, Original, Eyedropper, Hex, FirstRecentColor
+            ZoomIn, ZoomOut, ActualSize, Fit, Grid, Original, Eyedropper, Hex, ApplyTemplate, SaveTemplate, FirstRecentColor
         };
         const auto add = [](HMENU menu, unsigned command, const wchar_t* name, bool enabled = true) {
             AppendMenuW(menu, MF_STRING | (enabled ? 0 : MF_GRAYED), command, Tr(name));
@@ -2092,6 +2175,8 @@ struct Editor {
         add(styles, Default, L"Default");
         add(styles, Guide, L"Instructions");
         add(styles, Contrast, L"High contrast");
+        add(styles, ApplyTemplate, L"Apply annotation template…", !editorDraftPath.empty());
+        add(styles, SaveTemplate, L"Save annotation template…", !editorDraftPath.empty());
         POINT mouse{};
         GetCursorPos(&mouse);
         const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, mouse.x, mouse.y, 0, hwnd, nullptr);
@@ -2121,7 +2206,9 @@ struct Editor {
         case Below: reorder(-1); break;
         case Steps: renumber(); break;
         case MirrorX: case MirrorY: case Right: case Left: case Angle: mirrorOrTurn(choice - MirrorX + 1); break;
+        case ApplyTemplate: case SaveTemplate: editAnnotationTemplate(choice == SaveTemplate); break;
         case Default: case Guide: case Contrast:
+            templateStyle.reset();
             style = choice - Default;
             color = style == 1 ? RGB(0, 113, 240) : style == 2 ? RGB(8, 10, 15) : defaultColor;
             size = style == 1 ? 4 : style == 2 ? 6 : defaultSize;
@@ -2273,13 +2360,7 @@ struct Editor {
             active.tool = tool;
             active.color = color;
             active.size = size;
-            if (IsLettering(active.tool) && style == 1) {
-                active.textColor = RGB(255, 255, 255);
-                active.textBackground = RGB(29, 36, 51);
-            } else if (IsLettering(active.tool) && style == 2) {
-                active.textColor = RGB(10, 12, 18);
-                active.textOutline = RGB(255, 255, 255);
-            }
+            applyTextStyle(active);
             if (tool == Tool::Pen) active.points.push_back(point);
             if (tool == Tool::Step) {
                 active.number = 1;
@@ -2434,7 +2515,7 @@ struct Editor {
         finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
                : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
                : mode == Mode::Lens ? EditorResult::Lens : previewShare ? EditorResult::SharePreview
-               : localOnly ? EditorResult::LocalCapture : EditorResult::Captured, chosen);
+               : pinResult ? EditorResult::Pin : localOnly ? EditorResult::LocalCapture : EditorResult::Captured, chosen);
     }
 
     void up(POINT point, bool right, bool shift) {
@@ -2726,6 +2807,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->outputLabel = input.outputLabel;
     state->previewShare = input.previewShare;
     state->localOnly = input.localOnly;
+    state->pinResult = input.pinResult;
     if (document) {
         state->original = std::move(document);
         state->documentTitle = Tr(input.previewShare ? L"Vyriz — share preview" : input.localOnly ? L"Vyriz — combined capture"

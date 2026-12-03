@@ -1,10 +1,13 @@
 VYRIZ-UPDATE-1
-4.11.0
-x86 @app Vyriz-x86.exe 936960 222683a26f4c063e1aaf8315537ba5cc85ef4f8c01b1eee0043a2e1322d6ee14
-x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 847872 c6d2ca12b0f9e18b550545096899679aa55998ca491f711c9a3a529a07547c6e
-x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
+4.12.0
+x86 @app Vyriz-x86.exe 987136 d969055a56cae9d6a9665c57b679cf1b11fc8eb64d67a5881363201d9741d9c3
+x86 recorder-x86.exe recorder-x86.exe 3722254 a8944075acc6afa87e1fbe4d8f39f04d82be66c1f3fbf636605268c6a8c2f77c
+x64 @app Vyriz-x64.exe 894976 bfd79c133ba3db59cf2315034c337b694efb59e598068e2ddad1082888508f5e
+x64 recorder-x64.exe recorder-x64.exe 3794944 94fadc64794f3f4f614a84f65fd4d9dccfbc8de7940104107a467ed3b3517262
 
-Preview and redact a selected region before uploading. Use Ctrl+Enter or Send to confirm.
-Copy an image or reuse its upload link directly in capture history.
-Combine up to 16 captures in a vertical strip, horizontal strip or grid. Reorder them before opening the combined image in the editor.
+Assign local capture profiles to applications.
+Pin a region with adjustable zoom, opacity and click-through.
+Compare images with a slider and reuse annotation templates.
+Export multiple captures or create a Markdown bug report with attachments.
+Inspect the upload queue and retry individual failed uploads.
+Add recording markers and trim MP4/MOV recordings.

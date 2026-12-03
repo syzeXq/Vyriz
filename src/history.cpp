@@ -431,8 +431,10 @@ struct HistoryDialog {
         EnableWindow(GetDlgItem(window, IDC_HISTORY_LINK), linked);
         const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0);
         EnableWindow(GetDlgItem(window, IDC_HISTORY_COMBINE), count >= 2 && count <= CombineLimit);
+        for (const int button : {IDC_HISTORY_BATCH, IDC_HISTORY_REPORT})
+            EnableWindow(GetDlgItem(window, button), count >= 1 && count <= CombineLimit);
         SetDlgItemTextW(window, IDC_HISTORY_SELECT_HINT, Tr(count > CombineLimit
-            ? L"Select up to 16 captures to combine." : L"Ctrl or Shift selects multiple captures"));
+            ? L"Select up to 16 captures." : L"Ctrl or Shift selects multiple captures"));
         SetDlgItemTextW(window, IDC_HISTORY_PATH, entry ? entry->path.c_str() : L"");
         SetDlgItemTextW(window, IDC_HISTORY_PIN,
                         Tr(entry && index.isFavorite(entry->path) ? L"Remove from favorites" : L"Add to favorites"));
@@ -498,7 +500,8 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
              {IDC_HISTORY_ONLY, L"Favorites only"}, {IDOK, L"Open in editor"}, {IDCANCEL, L"Close"},
              {IDC_HISTORY_COPY, L"Copy image"}, {IDC_HISTORY_REVEAL, L"Show in Explorer"},
              {IDC_HISTORY_SHARE, L"Share…"}, {IDC_HISTORY_LINK, L"Copy link"},
-             {IDC_HISTORY_COMBINE, L"Combine captures…"}})
+             {IDC_HISTORY_COMBINE, L"Combine captures…"}, {IDC_HISTORY_BATCH, L"Batch export…"},
+             {IDC_HISTORY_REPORT, L"Build bug report…"}})
             SetDlgItemTextW(window, id, Tr(label));
         SendDlgItemMessageW(window, IDC_HISTORY_SEARCH, EM_SETLIMITTEXT, 255, 0);
         state.theme.apply(window, state.appearance);
@@ -545,10 +548,10 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         }
         if (id == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
-        if (id == IDC_HISTORY_COMBINE) {
+        if (id == IDC_HISTORY_COMBINE || id == IDC_HISTORY_BATCH || id == IDC_HISTORY_REPORT) {
             int selected[CombineLimit]{};
             const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0);
-            if (count < 2 || count > CombineLimit ||
+            if (count < (id == IDC_HISTORY_COMBINE ? 2 : 1) || count > CombineLimit ||
                 SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELITEMS, count,
                                     reinterpret_cast<LPARAM>(selected)) != count) return TRUE;
             std::vector<std::wstring> paths;
@@ -556,6 +559,12 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 const auto index = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETITEMDATA, selected[i], 0);
                 if (index < 0 || static_cast<std::size_t>(index) >= state->scan->entries.size()) return TRUE;
                 paths.push_back(state->scan->entries[index].path);
+            }
+            if (id != IDC_HISTORY_COMBINE) {
+                state->result.action = id == IDC_HISTORY_BATCH ? HistoryAction::Batch : HistoryAction::Report;
+                state->result.selected = std::move(paths);
+                EndDialog(window, IDOK);
+                return TRUE;
             }
             state->result.combined = CombineCaptures(window, state->appearance, std::move(paths), state->memoryMiB);
             if (state->result.combined) EndDialog(window, IDOK);

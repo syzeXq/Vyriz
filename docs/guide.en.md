@@ -1,4 +1,4 @@
-# Vyriz 4.11.0 user guide
+# Vyriz 4.12.0 user guide
 
 ## Install and set up
 
@@ -214,3 +214,25 @@ The ZIP includes the recorder for each architecture. Keep the matching recorder 
 **Tools → Capture status** in the tray reports clipboard and file results separately. It shows the latest saved screenshot and any files still in the queue. If a file cannot be saved, **Retry last save** keeps one failed screenshot in memory and lets you choose a new folder. **Recent captures → Show last screenshot in Explorer** selects the newest file saved in the current session.
 
 During a display change, an editor with annotations or an already selected editing region moves into a normal window. The original canvas, layers and history remain available. Use the scrollbars to reach edges outside the window. An unfinished capture selection can be restarted on the new display layout.
+
+## Profiles, pinning and annotation templates
+
+Open **Settings → Advanced → Capture profiles** and enter executable names such as `chrome.exe, firefox.exe` under **Applications**. Vyriz selects the first matching profile in @2–@4 order for ordinary captures. A shortcut with an explicit profile takes priority. Application matching uses local output or OCR. Use a sharing command to publish deliberately.
+
+**Tools → Capture and pin** keeps a selected region on top. Drag it to move, roll the wheel to zoom, and hold **Shift** while rolling to change opacity. The right-click menu lets the window pass clicks through. Use **Tools → Restore interaction with pinned images** to recover mouse control.
+
+**Tools → Compare with slider** opens the first image on the left and the second on the right. Drag the divider or use the arrow keys. **Compare images** still highlights changed pixels for export. In the editor, use **More actions → Annotation style** to save or apply one of three template slots. Save from a selected annotation to reuse its tool, color, thickness and any text formatting. Step numbers still count automatically on each canvas.
+
+## Batch export and bug reports
+
+In **Capture history**, select up to 16 captures. **Batch export** writes separate copies to a chosen folder. Set the format and maximum width, or use 0 for original size. Vyriz processes files one at a time within the memory limit and reports how many it exported.
+
+**Build bug report** asks for a title, steps to reproduce, expected and actual results, and captions. Vyriz creates a local folder with `report.md` and copies of the selected screenshots. Preview the Markdown locally. To post on GitHub, paste the report and attach the images in the issue so they are accessible there.
+
+## Upload queue and video tools
+
+**Tools → Upload queue** lists queued, active, failed and recent successful uploads. Pick a failed item to retry with BasePic or Kappa, or pick a successful upload to copy its link. Up to eight failures can be retried during the current session.
+
+While recording, press **Ctrl + Alt + M** or choose **Add recording marker** from the tray. If the shortcut is occupied, use the tray or assign your own under **Record shortcut**. Vyriz writes the times next to the video in a `.markers.txt` file. **Tools → Open last recording markers** opens the latest list.
+
+**Tools → Trim recording** accepts MP4 and MOV. Enter start and end in seconds, with up to three decimal digits. Leave the end blank to keep the rest. Fast trimming copies streams and may start at an earlier keyframe. Precise trimming decodes the codecs used by Vyriz recordings and re-encodes the video and audio. Both create a new file, and neither modifies the source.

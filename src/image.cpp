@@ -1,3 +1,5 @@
+#include "i18n.h"
+#include <windowsx.h>
 #include "options.h"
 #include <commdlg.h>
 #include <memory>
@@ -499,31 +501,128 @@ bool SaveImageAs(const Image& image, const std::wstring& path, ExportOptions opt
 }
 
 namespace {
+constexpr wchar_t PinClass[] = L"Kadr.Pin";
+struct PinnedImage {
+    Image before, after;
+    int zoom, opacity = 100, divider = 50;
+    bool through = false;
+};
+
+void ApplyPinStyle(HWND window, PinnedImage& pin) {
+    auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    style = pin.through ? style | WS_EX_TRANSPARENT : style & ~WS_EX_TRANSPARENT;
+    SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+    SetLayeredWindowAttributes(window, 0, static_cast<BYTE>(MulDiv(pin.opacity, 255, 100)), LWA_ALPHA);
+}
+
 LRESULT CALLBACK PinProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    auto* image = reinterpret_cast<Image*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-    switch (message) {
-    case WM_NCCREATE:
+    auto* pin = reinterpret_cast<PinnedImage*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (message == WM_NCCREATE) {
         SetWindowLongPtrW(window, GWLP_USERDATA,
-            reinterpret_cast<LPARAM>(static_cast<CREATESTRUCTW*>(reinterpret_cast<void*>(lparam))->lpCreateParams));
+            reinterpret_cast<LPARAM>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams));
         return TRUE;
+    }
+    if (!pin) return DefWindowProcW(window, message, wparam, lparam);
+    switch (message) {
     case WM_PAINT: {
         PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        if (image) {
-            const RECT dirty = paint.rcPaint;
-            BitBlt(dc, dirty.left, dirty.top, Width(dirty), Height(dirty), image->dc, dirty.left, dirty.top, SRCCOPY);
-        }
+        const auto dc = BeginPaint(window, &paint);
+        RECT client{};
+        GetClientRect(window, &client);
+        const int width = std::max(pin->before.width, pin->after.width);
+        const int height = std::max(pin->before.height, pin->after.height);
+        const double scale = std::min(Width(client) / double(width), Height(client) / double(height));
+        FillRect(dc, &paint.rcPaint, GetSysColorBrush(COLOR_WINDOW));
+        SetStretchBltMode(dc, COLORONCOLOR);
+        const auto draw = [&](const Image& image) {
+            StretchBlt(dc, 0, 0, std::max(1, int(image.width * scale)), std::max(1, int(image.height * scale)),
+                       image.dc, 0, 0, image.width, image.height, SRCCOPY);
+        };
+        if (pin->after) {
+            const LONG divider = MulDiv(Width(client), pin->divider, 100);
+            const int saved = SaveDC(dc);
+            IntersectClipRect(dc, 0, 0, divider, client.bottom);
+            draw(pin->before);
+            RestoreDC(dc, saved);
+            const int right = SaveDC(dc);
+            IntersectClipRect(dc, divider, 0, client.right, client.bottom);
+            draw(pin->after);
+            RestoreDC(dc, right);
+            const RECT bar{divider - 1, 0, divider + 1, client.bottom};
+            FillRect(dc, &bar, GetSysColorBrush(COLOR_HIGHLIGHT));
+        } else draw(pin->before);
         EndPaint(window, &paint);
         return 0;
     }
-    case WM_LBUTTONDOWN: ReleaseCapture(); SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, 0); return 0;
-    case WM_RBUTTONUP: DestroyWindow(window); return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT && pin->after) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
+    case WM_MOUSEWHEEL:
+        if (!pin->after) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 1 : -1;
+            if (GET_KEYSTATE_WPARAM(wparam) & MK_SHIFT) {
+                pin->opacity = std::clamp(pin->opacity + delta * 10, 20, 100);
+                ApplyPinStyle(window, *pin);
+            } else {
+                pin->zoom = std::clamp(pin->zoom + delta * 10, 5, 400);
+                MONITORINFO display{sizeof(display), {}, {}, 0};
+                if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &display)) return 0;
+                SetWindowPos(window, nullptr, 0, 0,
+                    std::clamp(MulDiv(pin->before.width, pin->zoom, 100) + 2, 14, std::max(14, Width(display.rcWork))),
+                    std::clamp(MulDiv(pin->before.height, pin->zoom, 100) + 2, 14, std::max(14, Height(display.rcWork))),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (!pin->after) {
+            POINT mouse{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            ClientToScreen(window, &mouse);
+            SendMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(mouse.x, mouse.y));
+            return 0;
+        }
+        SetCapture(window);
+        [[fallthrough]];
+    case WM_MOUSEMOVE:
+        if (pin->after && GetCapture() == window) {
+            RECT client{};
+            GetClientRect(window, &client);
+            pin->divider = std::clamp(MulDiv(GET_X_LPARAM(lparam), 100, std::max(1, Width(client))), 0, 100);
+            InvalidateRect(window, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture() == window) ReleaseCapture();
+        return 0;
+    case WM_RBUTTONUP:
+        if (HMENU menu = CreatePopupMenu()) {
+            if (!pin->after) AppendMenuW(menu, MF_STRING, 1, Tr(L"Pass clicks through"));
+            AppendMenuW(menu, MF_STRING, 2, Tr(L"Close"));
+            POINT point{};
+            GetCursorPos(&point);
+            const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+            DestroyMenu(menu);
+            if (choice == 1 && IsWindow(window)) {
+                pin->through = true;
+                ApplyPinStyle(window, *pin);
+            } else if (choice == 2) DestroyWindow(window);
+        }
+        return 0;
+    case WM_SIZE: InvalidateRect(window, nullptr, FALSE); return 0;
     case WM_KEYDOWN:
         if (wparam == VK_ESCAPE) { DestroyWindow(window); return 0; }
+        if (pin->after && (wparam == VK_LEFT || wparam == VK_RIGHT)) {
+            pin->divider = std::clamp(pin->divider + (wparam == VK_LEFT ? -2 : 2), 0, 100);
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
         break;
     case WM_NCDESTROY:
-        // Ownership transfers only after CreateWindowExW succeeds.
-        if (image && GetPropW(window, L"Kadr.PinOwned")) delete image;
+        if (GetPropW(window, L"Kadr.PinOwned")) delete pin;
         RemovePropW(window, L"Kadr.PinOwned");
         break;
     }
@@ -531,32 +630,44 @@ LRESULT CALLBACK PinProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam
 }
 }
 
-void PinImage(HINSTANCE instance, Image image) {
+void PinImage(HINSTANCE instance, Image image, Image comparison) {
     if (!image) return;
     POINT cursor{};
     GetCursorPos(&cursor);
     MONITORINFO monitor{sizeof(monitor), {}, {}, 0};
     if (!GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor)) return;
     const auto& work = monitor.rcWork;
-    const double factor = std::min({1.0, double(Width(work) - 20) / image.width,
-                                   double(Height(work) - 40) / image.height});
-    if (factor < 1) image = ResizeImage(image, std::max(1, int(image.width * factor)),
-                                       std::max(1, int(image.height * factor)));
-    if (!image) return;
+    const int width = std::max(image.width, comparison.width), height = std::max(image.height, comparison.height);
+    const double factor = std::min({1.0, double(Width(work) - 20) / width, double(Height(work) - 65) / height});
     WNDCLASSW type{};
     type.hInstance = instance;
     type.lpfnWndProc = PinProc;
-    type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    type.lpszClassName = L"Kadr.Pin";
+    type.hCursor = LoadCursorW(nullptr, comparison ? IDC_SIZEWE : IDC_ARROW);
+    type.lpszClassName = PinClass;
     RegisterClassW(&type);
-    auto item = std::make_unique<Image>(std::move(image));
-    RECT client = item->bounds();
-    AdjustWindowRectEx(&client, WS_POPUP | WS_BORDER, FALSE, WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
-    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, type.lpszClassName, L"Vyriz",
-        WS_POPUP | WS_BORDER, work.left + 10, work.top + 10, Width(client), Height(client),
-        nullptr, nullptr, instance, item.get());
+    const DWORD style = comparison ? WS_OVERLAPPEDWINDOW : WS_POPUP | WS_BORDER;
+    const DWORD extended = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | (comparison ? 0 : WS_EX_LAYERED);
+    auto item = std::make_unique<PinnedImage>(PinnedImage{std::move(image), std::move(comparison), std::max(5, int(factor * 100))});
+    RECT client{0, 0, std::max(1, int(width * factor)), std::max(1, int(height * factor))};
+    AdjustWindowRectEx(&client, style, FALSE, extended);
+    HWND window = CreateWindowExW(extended, PinClass, Tr(item->after ? L"Before / after" : L"Vyriz"),
+        style, work.left + 10, work.top + 10, Width(client), Height(client), nullptr, nullptr, instance, item.get());
     if (!window) return;
     if (!SetPropW(window, L"Kadr.PinOwned", reinterpret_cast<HANDLE>(1))) { DestroyWindow(window); return; }
+    SetWindowTextW(window, Tr(item->after ? L"Before / after" : L"Vyriz"));
+    if (!item->after) ApplyPinStyle(window, *item);
     item.release();
     ShowWindow(window, SW_SHOWNORMAL);
 }
+
+namespace {
+BOOL CALLBACK RestorePinnedWindow(HWND window, LPARAM) {
+    if (GetPropW(window, L"Kadr.PinOwned")) {
+        auto* pin = reinterpret_cast<PinnedImage*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        if (pin && pin->through) { pin->through = false; ApplyPinStyle(window, *pin); }
+    }
+    return TRUE;
+}
+}
+
+void RestorePinnedClicks() { EnumThreadWindows(GetCurrentThreadId(), RestorePinnedWindow, 0); }

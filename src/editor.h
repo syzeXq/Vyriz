@@ -12,7 +12,7 @@ struct EditorInput {
     RECT screenRegion{};
     std::wstring outputLabel;
     RECT captureBounds{};
-    bool previewShare = false, localOnly = false;
+    bool previewShare = false, localOnly = false, pinResult = false;
 };
 using EditorCallback = void (*)(EditorResult, Image, RECT);
 

@@ -13,6 +13,7 @@ struct CaptureProfile {
     std::wstring name{};
     ProfileSharing sharing = ProfileSharing::Inherit;
     bool ocr = false;
+    std::wstring applications{};
 };
 
 struct AdvancedOptions {
@@ -34,4 +35,5 @@ Image ResizeImage(const Image& image, int width, int height);
 Image ClipboardImage(HWND owner, int megapixels);
 bool CopyText(HWND owner, const std::wstring& text);
 bool SaveImageAs(const Image& image, const std::wstring& path, ExportOptions options);
-void PinImage(HINSTANCE instance, Image image);
+void PinImage(HINSTANCE instance, Image image, Image comparison = {});
+void RestorePinnedClicks();

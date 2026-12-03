@@ -2,12 +2,22 @@
 #include "i18n.h"
 #include <algorithm>
 #include <cwchar>
+#include <cstdio>
 #include <memory>
 #include <objbase.h>
 #include <dshow.h>
 #include <shlwapi.h>
 
 namespace {
+std::wstring RecorderExecutable() {
+    wchar_t module[MAX_PATH]{};
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    if (!moduleLength || moduleLength >= MAX_PATH) return {};
+    const std::wstring location(module, moduleLength);
+    return JoinPath(location.substr(0, location.find_last_of(L"\\/")),
+                                          sizeof(void*) == 8 ? L"recorder-x64.exe" : L"recorder-x86.exe");
+}
+
 std::wstring Quote(const std::wstring& text) {
     std::wstring quoted=L"\"";
     unsigned slashes=0;
@@ -135,12 +145,7 @@ bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& se
 bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& folder,std::wstring& error) {
     if(active()) return false;
     error=Tr(L"Could not start recording.");
-    wchar_t module[MAX_PATH]{};
-    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, MAX_PATH);
-    if (!moduleLength || moduleLength >= MAX_PATH) return false;
-    const std::wstring location(module, moduleLength);
-    const std::wstring encoder = JoinPath(location.substr(0, location.find_last_of(L"\\/")),
-                                          sizeof(void*) == 8 ? L"recorder-x64.exe" : L"recorder-x86.exe");
+    const auto encoder = RecorderExecutable();
     if(GetFileAttributesW(encoder.c_str())==INVALID_FILE_ATTRIBUTES) {
         error=Tr(L"Extract the recorder executable beside Vyriz.");
         return false;
@@ -216,6 +221,7 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
         CloseHandle(pi.hThread);
     }
     if (process_) {
+        markers_.clear();
         startedAt_ = GetTickCount64();
         stoppedAt_ = 0;
         return true;
@@ -235,6 +241,12 @@ void Recorder::requestStop() {
     CloseHandle(input_);
     input_=nullptr;
 }
+bool Recorder::mark() {
+    if (!active() || stopping() || finished() || markers_.size() >= 1024) return false;
+    markers_.push_back(GetTickCount64() - startedAt_);
+    return true;
+}
+
 RecordingResult Recorder::complete(bool shuttingDown) {
     if (!active()) return {};
     if (shuttingDown) {
@@ -258,7 +270,27 @@ RecordingResult Recorder::complete(bool shuttingDown) {
                          (data.nFileSizeHigh || data.nFileSizeLow > 256);
     if (!status && hasData && MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(log_.c_str());
-        return {destination_, {}, true};
+        bool markerError = false;
+        if (!markers_.empty()) {
+            const auto markerFile = destination_ + L".markers.txt";
+            auto file = CreateFileW(markerFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) markerError = true;
+            else {
+                std::string text;
+                for (std::size_t i = 0; i < markers_.size(); ++i) {
+                    const auto ms = markers_[i];
+                    char row[80]{};
+                    std::snprintf(row, sizeof(row), "%02llu:%02llu:%02llu.%03llu  #%zu\r\n",
+                        ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, i + 1);
+                    text += row;
+                }
+                DWORD written = 0;
+                markerError = !WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) || written != text.size();
+                CloseHandle(file);
+                if (markerError) DeleteFileW(markerFile.c_str());
+            }
+        }
+        return {destination_, {}, true, markerError};
     }
 
     std::wstring partial;
@@ -276,4 +308,67 @@ Recorder::~Recorder() {
     if (input_) CloseHandle(input_);
     if (job_) CloseHandle(job_);
     if (process_) CloseHandle(process_);
+}
+
+bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, int startMs, int endMs,
+                   bool streamCopy, const std::atomic<bool>& cancelled) {
+    const auto encoder = RecorderExecutable();
+    if (encoder.empty() || GetFileAttributesW(encoder.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES || cancelled) return false;
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) return false;
+    wchar_t id[40]{};
+    StringFromGUID2(guid, id, 40);
+    const auto temporary = destination + L"." + std::wstring(id + 1, 8) + L".trimming";
+    const auto seconds = [](int milliseconds) {
+        auto fraction = std::to_wstring(1000 + milliseconds % 1000);
+        return std::to_wstring(milliseconds / 1000) + L"." + fraction.substr(1);
+    };
+    std::vector<std::wstring> args{encoder, L"-hide_banner", L"-loglevel", L"error", L"-nostdin",
+        L"-n", L"-abort_on", L"empty_output", L"-protocol_whitelist", L"file", L"-threads", L"1"};
+    if (streamCopy && startMs) args.insert(args.end(), {L"-ss", seconds(startMs)});
+    args.insert(args.end(), {L"-f", L"mov", L"-i", source});
+    if (!streamCopy && startMs) args.insert(args.end(), {L"-ss", seconds(startMs)});
+    if (endMs > startMs) args.insert(args.end(), {L"-t", seconds(endMs - startMs)});
+    args.insert(args.end(), {L"-map", L"0:v:0", L"-map", L"0:a?", L"-map_metadata", L"-1"});
+    if (streamCopy) args.insert(args.end(), {L"-c", L"copy", L"-avoid_negative_ts", L"make_zero"});
+    else args.insert(args.end(), {L"-c:v", L"mpeg4", L"-q:v", L"3", L"-pix_fmt", L"yuv420p",
+                                 L"-threads", L"1", L"-c:a", L"aac", L"-b:a", L"96k"});
+    const auto dot = destination.find_last_of(L'.');
+    const bool mov = dot != destination.npos && !_wcsicmp(destination.c_str() + dot, L".mov");
+    args.insert(args.end(), {L"-f", mov ? L"mov" : L"mp4", temporary});
+    std::wstring command;
+    for (const auto& arg : args) {
+        if (!command.empty()) command += L' ';
+        command += Quote(arg);
+    }
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    const bool ready = job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    bool saved = false;
+    if (ready && CreateProcessW(encoder.c_str(), command.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &process)) {
+        if (AssignProcessToJobObject(job, process.hProcess) && ResumeThread(process.hThread) != DWORD(-1)) {
+            DWORD status;
+            do { status = WaitForSingleObject(process.hProcess, 100); } while (status == WAIT_TIMEOUT && !cancelled);
+            if (status == WAIT_OBJECT_0) {
+                DWORD code = 1;
+                GetExitCodeProcess(process.hProcess, &code);
+                if (!code && !cancelled) saved = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH);
+            }
+        }
+        if (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0) {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 1500);
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+    }
+    if (job) CloseHandle(job);
+    if (!saved) DeleteFileW(temporary.c_str());
+    return saved;
 }

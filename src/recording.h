@@ -1,6 +1,7 @@
 #pragma once
 #include "form.h"
 #include "image.h"
+#include <atomic>
 
 struct VideoSettings {
     int codec = 0, width = 854, height = 480, fps = 10, bitrate = 1600;
@@ -14,6 +15,7 @@ bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& se
 struct RecordingResult {
     std::wstring file, details;
     bool saved = false;
+    bool markerError = false;
 };
 class Recorder {
 public:
@@ -21,6 +23,7 @@ public:
     bool active() const { return process_!=nullptr; }
     bool finished() const;
     void requestStop();
+    bool mark();
     RecordingResult complete(bool shuttingDown = false);
     bool stopping() const { return stoppedAt_ != 0; }
     ULONGLONG elapsed() const { return active() ? (GetTickCount64() - startedAt_) / 1000 : 0; }
@@ -29,4 +32,8 @@ private:
     HANDLE process_ = nullptr, input_ = nullptr, job_ = nullptr;
     ULONGLONG startedAt_ = 0, stoppedAt_ = 0;
     std::wstring temporary_, destination_, log_;
+    std::vector<ULONGLONG> markers_;
 };
+
+bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, int startMs, int endMs,
+                   bool streamCopy, const std::atomic<bool>& cancelled);
