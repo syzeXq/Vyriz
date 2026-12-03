@@ -2,6 +2,7 @@
 #include "image.h"
 #include "i18n.h"
 #include "resource.h"
+#include "ocr.h"
 
 #include <algorithm>
 #include <memory>
@@ -31,16 +32,8 @@ bool IsImageFile(const std::wstring& name) {
            !_wcsicmp(tail, L".bmp") || !_wcsicmp(tail, L".tif") || !_wcsicmp(tail, L".tiff");
 }
 
-bool CaptureAttributes(const std::wstring& path, FILETIME& time) {
-    WIN32_FILE_ATTRIBUTE_DATA info{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
-    time = info.ftLastWriteTime;
-    return true;
-}
-
 bool Newer(const CaptureEntry& a, const CaptureEntry& b) {
-    const auto date = CompareFileTime(&a.time, &b.time);
+    const auto date = CompareFileTime(&a.stamp.modified, &b.stamp.modified);
     return date ? date > 0 : ComparePath(a.path, b.path) == CSTR_LESS_THAN;
 }
 
@@ -52,11 +45,6 @@ std::wstring DateLabel(FILETIME time) {
         swprintf(text, std::size(text), L"%04u-%02u-%02u %02u:%02u", value.wYear, value.wMonth, value.wDay,
                  value.wHour, value.wMinute);
     return text;
-}
-
-std::wstring Fold(std::wstring value) {
-    if (!value.empty()) CharLowerBuffW(value.data(), static_cast<DWORD>(value.size()));
-    return value;
 }
 
 void LimitPathList(std::vector<std::wstring>& paths, const std::wstring& path, std::size_t limit) {
@@ -72,14 +60,14 @@ std::vector<CaptureEntry> CollectCaptureFiles(const std::vector<std::wstring>& f
     const std::vector<std::wstring>& known, std::size_t limit, const std::atomic<bool>* cancelled) {
     std::set<CaptureEntry, decltype(&Newer)> newest(&Newer);
     const auto stopped = [&] { return cancelled && cancelled->load(); };
-    const auto add = [&](std::wstring path, FILETIME time) {
-        newest.insert({std::move(path), time});
+    const auto add = [&](std::wstring path, CaptureStamp stamp) {
+        newest.insert({std::move(path), stamp});
         if (newest.size() > limit) newest.erase(std::prev(newest.end()));
     };
     for (const auto& path : known) {
         if (stopped()) return {};
-        FILETIME time{};
-        if (CaptureAttributes(path, time)) add(path, time);
+        CaptureStamp stamp;
+        if (ReadCapture(path, stamp)) add(path, stamp);
     }
     const auto scan = [&](const auto& walk, const std::wstring& folder, unsigned depth) -> void {
         if (stopped()) return;
@@ -95,7 +83,8 @@ std::vector<CaptureEntry> CollectCaptureFiles(const std::vector<std::wstring>& f
                 if (name.size() == (depth ? 2u : 4u) &&
                     std::all_of(name.begin(), name.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; }) &&
                     (!depth || (name >= L"01" && name <= L"12"))) walk(walk, JoinPath(folder, name), depth + 1);
-            } else if (depth != 1 && IsImageFile(name)) add(JoinPath(folder, name), data.ftLastWriteTime);
+            } else if (depth != 1 && IsImageFile(name)) add(JoinPath(folder, name), {data.ftLastWriteTime, data.ftCreationTime,
+                (std::uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow});
         } while (FindNextFileW(found, &data));
         FindClose(found);
     };
@@ -193,6 +182,8 @@ struct Scan {
     std::atomic<bool> done{false}, cancelled{false};
     std::vector<std::wstring> folders, known, pins;
     std::vector<CaptureEntry> entries;
+    std::wstring textPath;
+    CaptureTextIndex text;
 };
 
 unsigned __stdcall ScanThread(void* data) {
@@ -204,10 +195,11 @@ unsigned __stdcall ScanThread(void* data) {
         if (std::any_of(scan.entries.begin(), scan.entries.end(), [&](const auto& item) {
             return ComparePath(item.path, path) == CSTR_EQUAL;
         })) continue;
-        FILETIME time{};
-        if (CaptureAttributes(path, time)) scan.entries.push_back({path, time});
+        CaptureStamp stamp;
+        if (ReadCapture(path, stamp)) scan.entries.push_back({path, stamp});
     }
     std::sort(scan.entries.begin(), scan.entries.end(), Newer);
+    if (!scan.cancelled) scan.text.load(std::move(scan.textPath));
     scan.done = true;
     return 0;
 }
@@ -399,6 +391,98 @@ Image CombineCaptures(HWND owner, const Appearance& appearance, std::vector<std:
     return std::move(dialog.result);
 }
 
+constexpr UINT_PTR TextTimer = 3;
+constexpr int TextBatchLimit = 16;
+
+struct TextBatch {
+    std::vector<CaptureEntry> targets;
+    std::vector<std::pair<CaptureEntry, std::wstring>> recognized;
+    std::wstring language;
+    std::size_t budget = 0;
+    HANDLE cancel = nullptr;
+    std::atomic<unsigned> processed{0};
+    std::atomic<bool> done{false};
+    DWORD error = ERROR_SUCCESS;
+    ~TextBatch() { if (cancel) CloseHandle(cancel); }
+};
+
+unsigned __stdcall RunTextBatch(void* data) {
+    const std::unique_ptr<std::shared_ptr<TextBatch>> payload(static_cast<std::shared_ptr<TextBatch>*>(data));
+    auto& batch = **payload;
+    for (const auto& entry : batch.targets) {
+        if (WaitForSingleObject(batch.cancel, 0) == WAIT_OBJECT_0) break;
+        CaptureStamp before, after;
+        if (ReadCapture(entry.path, before) && before == entry.stamp) {
+            auto image = LoadPictureWithin(entry.path.c_str(), batch.budget);
+            if (image.image) {
+                const auto result = RecognizeImage(image.image, batch.cancel, batch.language);
+                if (result.status == ERROR_CANCELLED) break;
+                if (result.status == ERROR_RESOURCE_LANG_NOT_FOUND) {
+                    batch.error = result.status;
+                    break;
+                }
+                if (result.status == ERROR_SUCCESS && ReadCapture(entry.path, after) && after == before)
+                    batch.recognized.emplace_back(entry, result.text.substr(0, 2048));
+                else if (result.status != ERROR_SUCCESS) batch.error = result.status;
+            }
+        }
+        ++batch.processed;
+    }
+    batch.done.store(true, std::memory_order_release);
+    return 0;
+}
+
+struct RecyclePreview {
+    const Appearance& appearance;
+    const std::vector<CaptureEntry>& entries;
+    std::size_t skipped;
+    DialogTheme theme;
+};
+
+INT_PTR CALLBACK RecyclePreviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& state = *reinterpret_cast<RecyclePreview*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Review files for the Recycle Bin"));
+        SetDlgItemTextW(window, IDC_RECYCLE_HINT, Tr(L"Only the files listed below will be sent to the Recycle Bin."));
+        SetDlgItemTextW(window, IDOK, Tr(L"Move to Recycle Bin"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Cancel"));
+        std::uint64_t bytes = 0;
+        const auto list = GetDlgItem(window, IDC_RECYCLE_LIST);
+        const auto dc = GetDC(list);
+        const auto font = reinterpret_cast<HFONT>(SendMessageW(list, WM_GETFONT, 0, 0));
+        const auto old = dc && font ? SelectObject(dc, font) : nullptr;
+        int width = 0;
+        for (const auto& entry : state.entries) {
+            bytes += entry.stamp.bytes;
+            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(entry.path.c_str()));
+            SIZE extent{};
+            if (dc && GetTextExtentPoint32W(dc, entry.path.c_str(), static_cast<int>(entry.path.size()), &extent))
+                width = std::max(width, static_cast<int>(extent.cx));
+        }
+        if (dc) {
+            if (old) SelectObject(dc, old);
+            ReleaseDC(list, dc);
+        }
+        SendMessageW(list, LB_SETHORIZONTALEXTENT, width + 20, 0);
+        auto total = std::to_wstring(state.entries.size()) + L" " + Tr(L"files") + L" · " +
+            std::to_wstring(bytes / 1024 + (bytes % 1024 != 0)) + L" KiB";
+        if (state.skipped)
+            total += L" · " + std::to_wstring(state.skipped) + L" " + Tr(L"skipped");
+        SetDlgItemTextW(window, IDC_RECYCLE_TOTAL, total.c_str());
+        state.theme.apply(window, state.appearance);
+        SetFocus(GetDlgItem(window, IDCANCEL));
+        return FALSE;
+    }
+    auto* state = reinterpret_cast<RecyclePreview*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!state) return FALSE;
+    if (message == WM_CLOSE || (message == WM_COMMAND && (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL))) {
+        EndDialog(window, message == WM_COMMAND ? LOWORD(wparam) : IDCANCEL);
+        return TRUE;
+    }
+    return state->theme.handle(window, message, wparam, lparam);
+}
+
 struct HistoryDialog {
     const Appearance& appearance;
     HistoryIndex& index;
@@ -412,14 +496,30 @@ struct HistoryDialog {
     const HistoryCopy& copy;
     const HistoryCopy& copyLink;
     int memoryMiB;
+    std::wstring language;
+    std::shared_ptr<TextBatch> batch;
+    bool closeAfterOcr = false;
+
+    std::vector<int> selectedRows(HWND window) const {
+        const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0);
+        if (count <= 0 || static_cast<std::size_t>(count) > HistoryLimit + FavoriteLimit) return {};
+        std::vector<int> selected(count);
+        if (SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELITEMS, count,
+                                reinterpret_cast<LPARAM>(selected.data())) != count) return {};
+        return selected;
+    }
+
+    const CaptureEntry* entryAt(HWND window, int row) const {
+        const auto index = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETITEMDATA, row, 0);
+        return index >= 0 && static_cast<std::size_t>(index) < scan->entries.size() ? &scan->entries[index] : nullptr;
+    }
 
     const CaptureEntry* current(HWND window) const {
         int row = 0;
         if (SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0) != 1 ||
             SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELITEMS, 1, reinterpret_cast<LPARAM>(&row)) != 1)
             return nullptr;
-        const auto entry = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETITEMDATA, row, 0);
-        return entry >= 0 && static_cast<std::size_t>(entry) < scan->entries.size() ? &scan->entries[entry] : nullptr;
+        return entryAt(window, row);
     }
 
     void selection(HWND window) {
@@ -442,21 +542,31 @@ struct HistoryDialog {
         auto panel = GetDlgItem(window, IDC_HISTORY_PREVIEW);
         InvalidateRect(panel, nullptr, FALSE);
         KillTimer(window, PreviewTimer);
-        if (entry) SetTimer(window, PreviewTimer, 140, nullptr);
+        if (entry && !batch) SetTimer(window, PreviewTimer, 140, nullptr);
+        const bool ready = scan->done && !scanFailed && !batch;
+        const bool canSelect = ready && count > 0;
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_OCR),
+                     batch || (canSelect && count <= TextBatchLimit && scan->text.canSave()));
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_TRASH), canSelect);
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_CLEAN), ready &&
+                     SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETCOUNT, 0, 0) > 0);
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_CLEAR_OCR), ready && !scan->text.empty());
     }
 
     void fill(HWND window, const std::wstring& preserve = {}) {
         const auto list = GetDlgItem(window, IDC_HISTORY_LIST);
         wchar_t query[256]{};
         GetDlgItemTextW(window, IDC_HISTORY_SEARCH, query, std::size(query));
-        const auto needle = Fold(query);
+        const auto needle = SearchText(query);
         const bool pinsOnly = IsDlgButtonChecked(window, IDC_HISTORY_ONLY) == BST_CHECKED;
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
         int selected = 0;
         for (std::size_t i = 0; i < rows.size(); ++i) {
-            if (!needle.empty() && search[i].find(needle) == search[i].npos) continue;
-            const auto& path = scan->entries[i].path;
+            const auto& entry = scan->entries[i];
+            if (!needle.empty() && search[i].find(needle) == search[i].npos &&
+                !scan->text.contains(entry, needle)) continue;
+            const auto& path = entry.path;
             const bool pin = index.isFavorite(path);
             if (pinsOnly && !pin) continue;
             const auto title = pin ? L"★  " + rows[i] : rows[i];
@@ -481,14 +591,127 @@ struct HistoryDialog {
     }
 
     void indexRows(HWND window) {
+        rows.clear();
+        search.clear();
         for (const auto& entry : scan->entries) {
             const auto name = entry.path.substr(entry.path.find_last_of(L"\\/") + 1);
-            const auto date = DateLabel(entry.time);
+            const auto date = DateLabel(entry.stamp.modified);
             rows.push_back(date + L"  ·  " + name);
-            search.push_back(Fold(entry.path + L" " + date));
+            search.push_back(SearchText(entry.path + L" " + date));
         }
         fill(window);
     }
+    void startOcr(HWND window) {
+        if (batch) {
+            SetEvent(batch->cancel);
+            EnableWindow(GetDlgItem(window, IDC_HISTORY_OCR), FALSE);
+            SetDlgItemTextW(window, IDC_HISTORY_STATUS, Tr(L"Cancelling…"));
+            return;
+        }
+        if (!scan->done || !scan->text.canSave()) return;
+        const auto selected = selectedRows(window);
+        if (selected.empty() || selected.size() > TextBatchLimit) return;
+        auto task = std::make_shared<TextBatch>();
+        for (const auto row : selected)
+            if (auto entry = entryAt(window, row)) task->targets.push_back(*entry);
+        if (task->targets.empty()) return;
+        task->language = language;
+        task->budget = std::min<std::size_t>(32, memoryMiB) * 1024 * 1024;
+        task->cancel = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!task->cancel || !SetTimer(window, TextTimer, 100, nullptr)) {
+            SetDlgItemTextW(window, IDC_HISTORY_STATUS, Tr(L"Could not start text recognition."));
+            return;
+        }
+        auto* payload = new std::shared_ptr<TextBatch>(task);
+        const auto thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, RunTextBatch, payload, 0, nullptr));
+        if (!thread) {
+            delete payload;
+            KillTimer(window, TextTimer);
+            SetDlgItemTextW(window, IDC_HISTORY_STATUS, Tr(L"Could not start text recognition."));
+            return;
+        }
+        CloseHandle(thread);
+        batch = std::move(task);
+        for (const int id : {IDC_HISTORY_SEARCH, IDC_HISTORY_ONLY, IDC_HISTORY_LIST, IDOK, IDC_HISTORY_COPY,
+             IDC_HISTORY_SHARE, IDC_HISTORY_LINK, IDC_HISTORY_REVEAL, IDC_HISTORY_PIN, IDC_HISTORY_BATCH,
+             IDC_HISTORY_REPORT, IDC_HISTORY_COMBINE, IDC_HISTORY_TRASH, IDC_HISTORY_CLEAN, IDC_HISTORY_CLEAR_OCR})
+            EnableWindow(GetDlgItem(window, id), FALSE);
+        KillTimer(window, PreviewTimer);
+        preview = {};
+        InvalidateRect(GetDlgItem(window, IDC_HISTORY_PREVIEW), nullptr, FALSE);
+        SetDlgItemTextW(window, IDC_HISTORY_OCR, Tr(L"Cancel OCR"));
+        SetDlgItemTextW(window, IDC_HISTORY_STATUS, Tr(L"Indexing screenshot text…"));
+    }
+
+    void pollOcr(HWND window) {
+        if (!batch->done.load(std::memory_order_acquire)) {
+            if (WaitForSingleObject(batch->cancel, 0) == WAIT_OBJECT_0) return;
+            const auto status = std::wstring(Tr(L"Indexing screenshot text…")) + L" " +
+                std::to_wstring(batch->processed.load()) + L" / " + std::to_wstring(batch->targets.size());
+            SetDlgItemTextW(window, IDC_HISTORY_STATUS, status.c_str());
+            return;
+        }
+        KillTimer(window, TextTimer);
+        auto result = std::move(batch);
+        for (const auto& [entry, text] : result->recognized) scan->text.remember(entry, text);
+        const bool saved = scan->text.flush();
+        auto status = std::wstring(Tr(L"Indexed captures")) + L" " + std::to_wstring(result->recognized.size()) +
+            L" / " + std::to_wstring(result->targets.size());
+        if (!saved) status = Tr(L"Could not save the screenshot text index.");
+        else if (result->error == ERROR_RESOURCE_LANG_NOT_FOUND)
+            status = Tr(L"Install the Windows OCR language pack for this language.");
+        else if (result->error != ERROR_SUCCESS && result->recognized.empty())
+            status = Tr(L"Windows OCR failed. Check that an OCR language pack is installed.");
+        if (closeAfterOcr && saved) { EndDialog(window, IDCANCEL); return; }
+        closeAfterOcr = false;
+        for (const int id : {IDC_HISTORY_SEARCH, IDC_HISTORY_ONLY, IDC_HISTORY_LIST})
+            EnableWindow(GetDlgItem(window, id), TRUE);
+        SetDlgItemTextW(window, IDC_HISTORY_OCR, Tr(L"Index text"));
+        fill(window);
+        SetDlgItemTextW(window, IDC_HISTORY_STATUS, status.c_str());
+    }
+
+    void recycle(HWND window, bool visible) {
+        if (!scan->done || batch) return;
+        auto selected = selectedRows(window);
+        if (visible) {
+            selected.clear();
+            const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETCOUNT, 0, 0);
+            for (int row = 0; row < count; ++row) selected.push_back(row);
+        }
+        std::vector<CaptureEntry> candidates;
+        for (const auto row : selected) {
+            const auto* entry = entryAt(window, row);
+            CaptureStamp now;
+            if (!entry || index.isFavorite(entry->path) || !CanRecycleCapture(entry->path) ||
+                !ReadCapture(entry->path, now) || !(now == entry->stamp)) continue;
+            if (std::none_of(candidates.begin(), candidates.end(), [&](const auto& item) {
+                return ComparePath(item.path, entry->path) == CSTR_EQUAL;
+            })) candidates.push_back(*entry);
+        }
+        if (candidates.empty()) {
+            SetDlgItemTextW(window, IDC_HISTORY_STATUS, Tr(L"No eligible captures. Favorites are protected."));
+            return;
+        }
+        RecyclePreview preview{appearance, candidates, selected.size() - candidates.size(), {}};
+        if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_RECYCLE_PREVIEW), window,
+            RecyclePreviewProc, reinterpret_cast<LPARAM>(&preview)) != IDOK) return;
+        const auto removed = RecycleCaptures(window, candidates);
+        for (const auto& path : removed) scan->text.forget(path);
+        const bool saved = scan->text.flush();
+        auto& entries = scan->entries;
+        entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const auto& entry) {
+            return std::any_of(removed.begin(), removed.end(), [&](const auto& path) {
+                return ComparePath(path, entry.path) == CSTR_EQUAL;
+            });
+        }), entries.end());
+        indexRows(window);
+        auto status = std::wstring(Tr(L"Moved to Recycle Bin")) + L" " + std::to_wstring(removed.size()) +
+            L" / " + std::to_wstring(candidates.size());
+        if (!saved) status += L" · " + std::wstring(Tr(L"Could not save the screenshot text index."));
+        SetDlgItemTextW(window, IDC_HISTORY_STATUS, status.c_str());
+    }
+
 };
 
 INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -496,12 +719,14 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         auto& state = *reinterpret_cast<HistoryDialog*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
         SetWindowTextW(window, Tr(L"Capture history"));
-        for (const auto& [id, label] : {std::pair{IDC_HISTORY_LABEL, L"Search by name, path or date"},
+        for (const auto& [id, label] : {std::pair{IDC_HISTORY_LABEL, L"Search by name, path, date or text"},
              {IDC_HISTORY_ONLY, L"Favorites only"}, {IDOK, L"Open in editor"}, {IDCANCEL, L"Close"},
              {IDC_HISTORY_COPY, L"Copy image"}, {IDC_HISTORY_REVEAL, L"Show in Explorer"},
              {IDC_HISTORY_SHARE, L"Share…"}, {IDC_HISTORY_LINK, L"Copy link"},
              {IDC_HISTORY_COMBINE, L"Combine captures…"}, {IDC_HISTORY_BATCH, L"Batch export…"},
-             {IDC_HISTORY_REPORT, L"Build bug report…"}})
+             {IDC_HISTORY_REPORT, L"Build bug report…"}, {IDC_HISTORY_OCR, L"Index text"},
+             {IDC_HISTORY_TRASH, L"Recycle selected…"}, {IDC_HISTORY_CLEAN, L"Clean visible captures…"},
+             {IDC_HISTORY_BIN, L"Open Recycle Bin"}, {IDC_HISTORY_CLEAR_OCR, L"Clear text index…"}})
             SetDlgItemTextW(window, id, Tr(label));
         SendDlgItemMessageW(window, IDC_HISTORY_SEARCH, EM_SETLIMITTEXT, 255, 0);
         state.theme.apply(window, state.appearance);
@@ -515,6 +740,8 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         if (wparam == ScanTimer && state->scan->done) {
             KillTimer(window, ScanTimer);
             state->indexRows(window);
+        } else if (wparam == TextTimer && state->batch) {
+            state->pollOcr(window);
         } else if (wparam == PreviewTimer) {
             KillTimer(window, PreviewTimer);
             const auto* entry = state->current(window);
@@ -537,8 +764,35 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         return TRUE;
     }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        if (state->batch) {
+            state->closeAfterOcr = true;
+            state->startOcr(window);
+        } else EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
     if (message == WM_COMMAND) {
         const auto id = LOWORD(wparam);
+        if (id == IDC_HISTORY_OCR) { state->startOcr(window); return TRUE; }
+        if (state->batch) return TRUE;
+        if (id == IDC_HISTORY_TRASH || id == IDC_HISTORY_CLEAN) {
+            state->recycle(window, id == IDC_HISTORY_CLEAN);
+            return TRUE;
+        }
+        if (id == IDC_HISTORY_BIN) {
+            ShellExecuteW(window, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+            return TRUE;
+        }
+        if (id == IDC_HISTORY_CLEAR_OCR && state->scan->done && !state->scan->text.empty()) {
+            if (MessageBoxW(window, Tr(L"Clear recognized text for all indexed captures?"), Tr(L"Capture history"),
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) {
+                const bool cleared = state->scan->text.clear();
+                state->fill(window);
+                SetDlgItemTextW(window, IDC_HISTORY_STATUS, Tr(cleared ? L"Screenshot text index cleared."
+                    : L"Could not save the screenshot text index."));
+            }
+            return TRUE;
+        }
         if ((id == IDC_HISTORY_SEARCH && HIWORD(wparam) == EN_CHANGE) || id == IDC_HISTORY_ONLY) {
             state->fill(window);
             return TRUE;
@@ -547,7 +801,6 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             state->selection(window);
             return TRUE;
         }
-        if (id == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
         if (id == IDC_HISTORY_COMBINE || id == IDC_HISTORY_BATCH || id == IDC_HISTORY_REPORT) {
             int selected[CombineLimit]{};
             const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0);
@@ -596,27 +849,28 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         }
     }
-    if (message == WM_CLOSE) { EndDialog(window, IDCANCEL); return TRUE; }
     return state->theme.handle(window, message, wparam, lparam);
 }
 } // namespace
 
 HistorySelection ShowCaptureHistory(HWND owner, const Appearance& appearance, HistoryIndex& index,
     std::vector<std::wstring> folders, std::vector<std::wstring> recent, const HistoryLink& link,
-    const HistoryCopy& copy, const HistoryCopy& copyLink, int memoryMiB) {
+    const HistoryCopy& copy, const HistoryCopy& copyLink, int memoryMiB, const std::wstring& language) {
     auto scan = std::make_shared<Scan>();
     scan->folders = std::move(folders);
     scan->known = std::move(recent);
     const auto& saved = index.saved();
     scan->known.insert(scan->known.end(), saved.begin(), saved.end());
     scan->pins = index.favorites();
+    scan->textPath = index.textPath();
     auto* payload = new std::shared_ptr<Scan>(scan);
     const HANDLE thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ScanThread, payload, 0, nullptr));
-    HistoryDialog state{appearance, index, {}, scan, {}, {}, {}, {}, !thread, link, copy, copyLink, memoryMiB};
+    HistoryDialog state{appearance, index, {}, scan, {}, {}, {}, {}, !thread, link, copy, copyLink, memoryMiB, language, {}, false};
     if (thread) CloseHandle(thread);
     else { delete payload; scan->done = true; }
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_HISTORY), owner, HistoryProc,
                     reinterpret_cast<LPARAM>(&state));
     scan->cancelled = true;
+    if (state.batch) SetEvent(state.batch->cancel);
     return std::move(state.result);
 }

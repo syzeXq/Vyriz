@@ -195,14 +195,15 @@ try {
     return wait == WAIT_OBJECT_0 + 1 ? ERROR_CANCELLED : ERROR_TIMEOUT;
 }
 
-unsigned __stdcall Run(void* data) {
-    std::unique_ptr<Job> job(static_cast<Job*>(data));
-    auto result = std::make_unique<OcrResult>();
+}
+
+OcrResult RecognizeImage(const Image& source, HANDLE cancel, const std::wstring& language) {
+    OcrResult result;
+    if (!source || !cancel) return result;
     wchar_t local[MAX_PATH]{}, input[MAX_PATH]{}, output[MAX_PATH]{};
     const DWORD size = GetTempPathW(MAX_PATH, local);
     if (size && size < MAX_PATH && GetTempFileNameW(local, L"Koi", 0, input)) {
         if (GetTempFileNameW(local, L"Kor", 0, output)) {
-            const Image& source = *job->image;
             const Image* image = &source;
             Image scaled;
             constexpr int edge = 2400;
@@ -212,19 +213,26 @@ unsigned __stdcall Run(void* data) {
                                     std::max(1, MulDiv(source.height, edge, largest)));
                 image = &scaled;
             }
-            if (WaitForSingleObject(job->cancel, 0) == WAIT_OBJECT_0) result->status = ERROR_CANCELLED;
+            if (WaitForSingleObject(cancel, 0) == WAIT_OBJECT_0) result.status = ERROR_CANCELLED;
             else if (SaveImageAs(*image, input, {})) {
-                result->status = Recognize(input, output, job->cancel, job->language);
-                if (result->status == ERROR_SUCCESS || result->status == ERROR_RESOURCE_LANG_NOT_FOUND) {
-                    if (!ParseResult(ReadResultFile(output), *result, {source.width, source.height},
-                                     {image->width, image->height}) && result->status == ERROR_SUCCESS)
-                        result->status = ERROR_INVALID_DATA;
+                result.status = Recognize(input, output, cancel, language);
+                if (result.status == ERROR_SUCCESS || result.status == ERROR_RESOURCE_LANG_NOT_FOUND) {
+                    if (!ParseResult(ReadResultFile(output), result, {source.width, source.height},
+                                     {image->width, image->height}) && result.status == ERROR_SUCCESS)
+                        result.status = ERROR_INVALID_DATA;
                 }
             }
             DeleteFileW(output);
         }
         DeleteFileW(input);
     }
+    return result;
+}
+
+namespace {
+unsigned __stdcall Run(void* data) {
+    std::unique_ptr<Job> job(static_cast<Job*>(data));
+    auto result = std::make_unique<OcrResult>(RecognizeImage(*job->image, job->cancel, job->language));
     if (PostMessageW(job->notify, OcrCompleteMessage, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
     return 0;
 }

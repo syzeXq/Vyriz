@@ -2494,7 +2494,7 @@ void App::openHistory() {
     auto choice = ShowCaptureHistory(hwnd_, settings_.appearance, history_, captureFolders(),
         {recent_.begin(), recent_.end()}, [this](const auto& path) { return linkForCapture(path); },
         [this](const auto& path) { return copyRecentImage(path); },
-        [this](const auto& path) { return copyCaptureLink(path); }, settings_.advanced.memoryMiB);
+        [this](const auto& path) { return copyCaptureLink(path); }, settings_.advanced.memoryMiB, settings_.ocrLanguage);
     choosingRegion_ = false;
     if (exiting_) return;
     if (choice.combined) {

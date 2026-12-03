@@ -1,4 +1,4 @@
-# Vyriz 4.12.0 user guide
+# Vyriz 4.13.0 user guide
 
 ## Install and set up
 
@@ -236,3 +236,9 @@ In **Capture history**, select up to 16 captures. **Batch export** writes separa
 While recording, press **Ctrl + Alt + M** or choose **Add recording marker** from the tray. If the shortcut is occupied, use the tray or assign your own under **Record shortcut**. Vyriz writes the times next to the video in a `.markers.txt` file. **Tools → Open last recording markers** opens the latest list.
 
 **Tools → Trim recording** accepts MP4 and MOV. Enter start and end in seconds, with up to three decimal digits. Leave the end blank to keep the rest. Fast trimming copies streams and may start at an earlier keyframe. Precise trimming decodes the codecs used by Vyriz recordings and re-encodes the video and audio. Both create a new file, and neither modifies the source.
+
+## Search text and clean up capture history
+
+Open **Tray → Recent captures → Capture history**. Select up to 16 captures and click **Index text**. Vyriz recognizes them one at a time using the configured Windows OCR language. **Cancel OCR** stops the batch and retains completed entries. Type a word or phrase in the history search box to match recognized text alongside filenames, paths and dates. The local index remains available after restart and stores up to 1,000 entries with up to 2,048 characters each. Re-index a modified screenshot to search its latest text. **Clear text index** removes recognized text for all indexed captures.
+
+**Recycle selected** reviews the selected files. **Clean visible captures** reviews the capture list after applying your current search and filters. Both commands skip favorites and show the exact file paths and total size before asking you to confirm. Use **Open Recycle Bin** to restore files. Recycled captures are removed from the local text index. To find a restored image by its contents, index it again.

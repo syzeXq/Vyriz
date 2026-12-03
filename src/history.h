@@ -2,14 +2,10 @@
 
 #include "appearance.h"
 #include "image.h"
+#include "history_tools.h"
 #include <functional>
 #include <atomic>
 #include <vector>
-
-struct CaptureEntry {
-    std::wstring path;
-    FILETIME time;
-};
 
 std::vector<CaptureEntry> CollectCaptureFiles(const std::vector<std::wstring>& folders,
     const std::vector<std::wstring>& known, std::size_t limit, const std::atomic<bool>* cancelled = nullptr);
@@ -17,6 +13,7 @@ std::vector<CaptureEntry> CollectCaptureFiles(const std::vector<std::wstring>& f
 class HistoryIndex {
 public:
     void setPath(std::wstring path);
+    std::wstring textPath() const { return path_.empty() ? std::wstring{} : path_ + L".ocr"; }
     void remember(const std::wstring& capture);
     bool flush();
     const std::vector<std::wstring>& saved();
@@ -42,4 +39,4 @@ using HistoryLink = std::function<std::wstring(const std::wstring&)>;
 using HistoryCopy = std::function<bool(const std::wstring&)>;
 HistorySelection ShowCaptureHistory(HWND owner, const Appearance& appearance, HistoryIndex& index,
     std::vector<std::wstring> folders, std::vector<std::wstring> recent, const HistoryLink& link,
-    const HistoryCopy& copy, const HistoryCopy& copyLink, int memoryMiB);
+    const HistoryCopy& copy, const HistoryCopy& copyLink, int memoryMiB, const std::wstring& language);
