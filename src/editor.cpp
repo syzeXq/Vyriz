@@ -771,6 +771,7 @@ struct Editor {
     bool panning = false;
     RECT exactRegion{};
     std::wstring documentTitle, outputLabel;
+    bool previewShare = false, localOnly = false;
     bool pixelGrid = false, showingOriginal = false, holdingOriginal = false, pickingColor = false;
     Mode mode = Mode::Inline;
     Tool tool = Tool::Pen;
@@ -938,7 +939,7 @@ struct Editor {
                 if (std::find(order.begin(), order.end(), i) == order.end()) order.push_back(i);
             for (const int i : order) {
                 auto button = Tools[i];
-                if (button.tool == Tool::Region && mode != Mode::Inline) continue;
+                if (button.tool == Tool::Region && (mode != Mode::Inline || previewShare)) continue;
                 if (custom.empty() && i > 0 && button.group != Tools[i - 1].group && x > start) {
                     int groupWidth = 0;
                     for (int j = i; j < static_cast<int>(std::size(Tools)) && Tools[j].group == button.group; ++j)
@@ -951,6 +952,10 @@ struct Editor {
                         separators.push_back({middle, y + scale(7), middle + 1, y + rowHeight - scale(7)});
                         x += groupGap;
                     }
+                }
+                if (previewShare && button.tool == Tool::Done) {
+                    button.text = L"Send";
+                    button.width = 110;
                 }
                 const int width = scale(button.width == 32 ? options.toolbarSize : button.width);
                 if (x > start && x + width > end) {
@@ -1100,6 +1105,7 @@ struct Editor {
             hint = Tr(L"Drag to capture · Hold Shift to refine");
         }
 
+        if (previewShare && !choosing) hint = Tr(L"Send the edited image · Ctrl+Enter");
         if (pickingColor) hint = Tr(L"Click a pixel to pick its color · Esc cancels");
         else if (originalPreview()) hint = Tr(L"Original preview");
         else if (canHighlight() && !IsRectEmpty(&windowHighlight))
@@ -1491,7 +1497,8 @@ struct Editor {
         if (!project && !EqualRect(&desktop, &desktopAtOpen)) result = EditorResult::Cancelled;
         Image output;
         RECT screenBox = box;
-        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive || result == EditorResult::Lens) {
+        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive || result == EditorResult::Lens || result == EditorResult::SharePreview ||
+            result == EditorResult::Share || result == EditorResult::LocalCapture) {
             const RECT full = original.bounds();
             if (EqualRect(&box, &full)) {
                 output = rendered ? std::move(rendered) : std::move(original);
@@ -2132,7 +2139,8 @@ struct Editor {
         switch (action) {
         case Tool::More: more(); return;
         case Tool::Done:
-            finish(EditorResult::Captured, outputArea());
+            finish(previewShare ? EditorResult::Share : localOnly ? EditorResult::LocalCapture : EditorResult::Captured,
+                   outputArea());
             return;
         case Tool::Cancel:
             finish(EditorResult::Cancelled);
@@ -2425,7 +2433,8 @@ struct Editor {
         }
         finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
                : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
-               : mode == Mode::Lens ? EditorResult::Lens : EditorResult::Captured, chosen);
+               : mode == Mode::Lens ? EditorResult::Lens : previewShare ? EditorResult::SharePreview
+               : localOnly ? EditorResult::LocalCapture : EditorResult::Captured, chosen);
     }
 
     void up(POINT point, bool right, bool shift) {
@@ -2644,7 +2653,10 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             return 0;
         }
         if (!state->canNavigate() || state->panning) break;
-        if (wparam == VK_RETURN) { state->click(Tool::Done); return 0; }
+        if (wparam == VK_RETURN) {
+            if (!state->previewShare || (GetKeyState(VK_CONTROL) & 0x8000)) state->click(Tool::Done);
+            return 0;
+        }
         if ((GetKeyState(VK_CONTROL) & 0x8000) && (wparam == 'Z' || wparam == 'Y')) {
             state->click(wparam == 'Z' ? Tool::Undo : Tool::Redo);
             return 0;
@@ -2712,9 +2724,12 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->project = !input.file.empty() || bool(document);
     state->ownsDraft = !editorDraftPath.empty() && input.file == editorDraftPath;
     state->outputLabel = input.outputLabel;
+    state->previewShare = input.previewShare;
+    state->localOnly = input.localOnly;
     if (document) {
         state->original = std::move(document);
-        state->documentTitle = Tr(input.picture ? L"Vyriz — clipboard image" : L"Vyriz — last capture");
+        state->documentTitle = Tr(input.previewShare ? L"Vyriz — share preview" : input.localOnly ? L"Vyriz — combined capture"
+                                  : input.picture ? L"Vyriz — clipboard image" : L"Vyriz — last capture");
     } else if (input.picture) {
         auto picture = LoadPicture(input.file.c_str(), 0);
         state->original = std::move(picture.image);

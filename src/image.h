@@ -24,7 +24,7 @@ public:
     std::size_t bytes() const { return std::size_t(width) * height * 4; }
     RECT bounds() const { return {0, 0, width, height}; }
 
-    static Image Allocate(int width, int height);
+    static Image Allocate(int width, int height, bool transferable = false);
     static Image Capture(RECT screen, bool cursor = false);
     bool captureInto(RECT screen);
     Image crop(RECT rect) const;
@@ -52,6 +52,8 @@ struct ImportedImage {
 };
 
 ImportedImage LoadPicture(const wchar_t* filename, int megapixels);
+SIZE ReadPictureSize(const wchar_t* filename);
+ImportedImage LoadPictureWithin(const wchar_t* filename, std::size_t bytes);
 Image LoadThumbnail(const wchar_t* filename);
 std::wstring DroppedPicture(HDROP drop, POINT* point = nullptr);
 

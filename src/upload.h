@@ -13,6 +13,7 @@ struct UploadedScreenshot {
     std::wstring id, deleteKey;
     DWORD status = 0;
     bool inlineFailed = false;
+    std::wstring captureKey{};
 };
 
 // Takes a PNG or JPEG from an already-open file at offset zero.

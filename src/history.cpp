@@ -212,6 +212,193 @@ unsigned __stdcall ScanThread(void* data) {
     return 0;
 }
 
+constexpr int CombineLimit = 16;
+constexpr UINT_PTR CombineTimer = 1;
+
+struct CombineTask {
+    std::vector<std::wstring> paths;
+    int columns = 1;
+    std::size_t budget = 0;
+    std::atomic<bool> cancelled{false}, done{false};
+    Image image;
+    const wchar_t* error = nullptr;
+};
+
+void BuildCombinedImage(CombineTask& task) {
+    std::vector<SIZE> sizes;
+    std::vector<LONG> widths(task.columns), heights((task.paths.size() + task.columns - 1) / task.columns);
+    std::uint64_t largest = 0;
+    for (std::size_t i = 0; i < task.paths.size(); ++i) {
+        if (task.cancelled) return;
+        const auto size = ReadPictureSize(task.paths[i].c_str());
+        if (!size.cx || !size.cy) {
+            task.error = L"Could not read one of the selected captures.";
+            return;
+        }
+        sizes.push_back(size);
+        auto& width = widths[i % task.columns];
+        auto& height = heights[i / task.columns];
+        width = std::max(width, size.cx);
+        height = std::max(height, size.cy);
+        largest = std::max(largest, std::uint64_t(size.cx) * size.cy);
+    }
+    std::vector<std::int64_t> x(widths.size() + 1), y(heights.size() + 1);
+    for (std::size_t i = 0; i < widths.size(); ++i) x[i + 1] = x[i] + widths[i];
+    for (std::size_t i = 0; i < heights.size(); ++i) y[i + 1] = y[i] + heights[i];
+    const auto pixels = std::uint64_t(x.back()) * y.back();
+    if (pixels + largest > task.budget / 4) {
+        task.error = L"Combined image exceeds the editor memory limit.";
+        return;
+    }
+    auto canvas = Image::Allocate(static_cast<int>(x.back()), static_cast<int>(y.back()), true);
+    if (!canvas) {
+        task.error = L"Combined image exceeds the editor memory limit.";
+        return;
+    }
+    std::fill_n(canvas.pixels, pixels, 0x00ffffffu);
+    for (std::size_t i = 0; i < task.paths.size(); ++i) {
+        if (task.cancelled) return;
+        const auto size = sizes[i];
+        auto input = LoadPictureWithin(task.paths[i].c_str(), std::size_t(size.cx) * size.cy * 4);
+        if (!input.image || input.scaled || input.image.width != size.cx || input.image.height != size.cy) {
+            task.error = L"Could not read one of the selected captures.";
+            return;
+        }
+        auto* destination = canvas.pixels + y[i / task.columns] * canvas.width + x[i % task.columns];
+        for (int row = 0; row < size.cy; ++row)
+            std::copy_n(input.image.pixels + std::size_t(row) * size.cx, size.cx,
+                        destination + std::size_t(row) * canvas.width);
+    }
+    task.image = std::move(canvas);
+}
+
+unsigned __stdcall CombineThread(void* data) {
+    std::unique_ptr<std::shared_ptr<CombineTask>> payload(static_cast<std::shared_ptr<CombineTask>*>(data));
+    auto& task = **payload;
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(initialized)) {
+        BuildCombinedImage(task);
+        CoUninitialize();
+    } else task.error = L"Could not read one of the selected captures.";
+    task.done.store(true, std::memory_order_release);
+    return 0;
+}
+
+struct CombineDialog {
+    const Appearance& appearance;
+    std::vector<std::wstring> paths;
+    std::size_t budget;
+    DialogTheme theme;
+    std::shared_ptr<CombineTask> task;
+    Image result;
+
+    void updateOrder(HWND window, int selected) const {
+        const auto list = GetDlgItem(window, IDC_COMBINE_ORDER);
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        for (const auto& path : paths)
+            SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(path.c_str() + (path.find_last_of(L"\\/") + 1)));
+        SendMessageW(list, LB_SETCURSEL, selected, 0);
+        updateButtons(window);
+    }
+
+    void updateButtons(HWND window) const {
+        const auto selected = SendDlgItemMessageW(window, IDC_COMBINE_ORDER, LB_GETCURSEL, 0, 0);
+        EnableWindow(GetDlgItem(window, IDC_COMBINE_UP), !task && selected > 0);
+        EnableWindow(GetDlgItem(window, IDC_COMBINE_DOWN), !task && selected >= 0 && selected + 1 < int(paths.size()));
+    }
+};
+
+INT_PTR CALLBACK CombineProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& state = *reinterpret_cast<CombineDialog*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Combine captures"));
+        for (const auto& [id, label] : {std::pair{IDC_COMBINE_LABEL, L"Layout"}, {IDC_COMBINE_UP, L"Move up"},
+             {IDC_COMBINE_DOWN, L"Move down"}, {IDOK, L"Combine"}, {IDCANCEL, L"Cancel"}})
+            SetDlgItemTextW(window, id, Tr(label));
+        for (const auto* label : {L"Vertical", L"Horizontal", L"Grid (2 columns)", L"Grid (3 columns)", L"Grid (4 columns)"})
+            SendDlgItemMessageW(window, IDC_COMBINE_LAYOUT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(label)));
+        SendDlgItemMessageW(window, IDC_COMBINE_LAYOUT, CB_SETCURSEL, 0, 0);
+        state.theme.apply(window, state.appearance);
+        state.updateOrder(window, 0);
+        return TRUE;
+    }
+    auto* state = reinterpret_cast<CombineDialog*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!state) return FALSE;
+    if (message == WM_TIMER && wparam == CombineTimer && state->task && state->task->done.load(std::memory_order_acquire)) {
+        KillTimer(window, CombineTimer);
+        if (state->task->cancelled) { EndDialog(window, IDCANCEL); return TRUE; }
+        if (state->task->image) {
+            state->result = std::move(state->task->image);
+            EndDialog(window, IDOK);
+        } else {
+            SetDlgItemTextW(window, IDC_COMBINE_STATUS, Tr(state->task->error ? state->task->error
+                                                      : L"Could not read one of the selected captures."));
+            state->task.reset();
+            for (int id : {IDOK, IDC_COMBINE_ORDER, IDC_COMBINE_LAYOUT}) EnableWindow(GetDlgItem(window, id), TRUE);
+            state->updateButtons(window);
+        }
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        if (state->task) {
+            state->task->cancelled = true;
+            SetDlgItemTextW(window, IDC_COMBINE_STATUS, Tr(L"Cancelling…"));
+            EnableWindow(GetDlgItem(window, IDCANCEL), FALSE);
+        } else EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && !state->task) {
+        const int id = LOWORD(wparam);
+        if (id == IDC_COMBINE_UP || id == IDC_COMBINE_DOWN) {
+            const int selected = int(SendDlgItemMessageW(window, IDC_COMBINE_ORDER, LB_GETCURSEL, 0, 0));
+            const int target = selected + (id == IDC_COMBINE_UP ? -1 : 1);
+            if (selected >= 0 && target >= 0 && target < int(state->paths.size())) {
+                std::swap(state->paths[selected], state->paths[target]);
+                state->updateOrder(window, target);
+            }
+            return TRUE;
+        }
+        if (id == IDC_COMBINE_ORDER && HIWORD(wparam) == LBN_SELCHANGE) state->updateButtons(window);
+        if (id == IDOK) {
+            const auto layout = SendDlgItemMessageW(window, IDC_COMBINE_LAYOUT, CB_GETCURSEL, 0, 0);
+            auto task = std::make_shared<CombineTask>();
+            task->paths = state->paths;
+            task->budget = state->budget;
+            task->columns = layout == 1 ? int(task->paths.size()) : layout >= 2 ? int(layout) : 1;
+            task->columns = std::min(task->columns, int(task->paths.size()));
+            if (!SetTimer(window, CombineTimer, 60, nullptr)) {
+                SetDlgItemTextW(window, IDC_COMBINE_STATUS, Tr(L"Could not start combining captures."));
+                return TRUE;
+            }
+            auto* payload = new std::shared_ptr<CombineTask>(task);
+            auto worker = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, CombineThread, payload, 0, nullptr));
+            if (!worker) {
+                delete payload;
+                KillTimer(window, CombineTimer);
+                SetDlgItemTextW(window, IDC_COMBINE_STATUS, Tr(L"Could not start combining captures."));
+                return TRUE;
+            }
+            CloseHandle(worker);
+            state->task = std::move(task);
+            SetDlgItemTextW(window, IDC_COMBINE_STATUS, Tr(L"Combining captures…"));
+            for (int control : {IDOK, IDC_COMBINE_ORDER, IDC_COMBINE_LAYOUT})
+                EnableWindow(GetDlgItem(window, control), FALSE);
+            state->updateButtons(window);
+            return TRUE;
+        }
+    }
+    return state->theme.handle(window, message, wparam, lparam);
+}
+
+Image CombineCaptures(HWND owner, const Appearance& appearance, std::vector<std::wstring> paths, int memoryMiB) {
+    CombineDialog dialog{appearance, std::move(paths), std::size_t(memoryMiB) * 1024 * 1024, {}, {}, {}};
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_COMBINE), owner, CombineProc,
+                    reinterpret_cast<LPARAM>(&dialog));
+    if (dialog.task) dialog.task->cancelled = true;
+    return std::move(dialog.result);
+}
+
 struct HistoryDialog {
     const Appearance& appearance;
     HistoryIndex& index;
@@ -221,18 +408,31 @@ struct HistoryDialog {
     Image preview;
     std::vector<std::wstring> rows, search;
     bool scanFailed = false;
+    const HistoryLink& link;
+    const HistoryCopy& copy;
+    const HistoryCopy& copyLink;
+    int memoryMiB;
 
     const CaptureEntry* current(HWND window) const {
-        const auto row = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETCURSEL, 0, 0);
-        if (row == LB_ERR) return nullptr;
+        int row = 0;
+        if (SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0) != 1 ||
+            SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELITEMS, 1, reinterpret_cast<LPARAM>(&row)) != 1)
+            return nullptr;
         const auto entry = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETITEMDATA, row, 0);
         return entry >= 0 && static_cast<std::size_t>(entry) < scan->entries.size() ? &scan->entries[entry] : nullptr;
     }
 
     void selection(HWND window) {
         const auto* entry = current(window);
+        const bool linked = entry && !link(entry->path).empty();
         for (const int button : {IDOK, IDC_HISTORY_COPY, IDC_HISTORY_REVEAL, IDC_HISTORY_PIN})
             EnableWindow(GetDlgItem(window, button), entry != nullptr);
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_SHARE), entry && !linked);
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_LINK), linked);
+        const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0);
+        EnableWindow(GetDlgItem(window, IDC_HISTORY_COMBINE), count >= 2 && count <= CombineLimit);
+        SetDlgItemTextW(window, IDC_HISTORY_SELECT_HINT, Tr(count > CombineLimit
+            ? L"Select up to 16 captures to combine." : L"Ctrl or Shift selects multiple captures"));
         SetDlgItemTextW(window, IDC_HISTORY_PATH, entry ? entry->path.c_str() : L"");
         SetDlgItemTextW(window, IDC_HISTORY_PIN,
                         Tr(entry && index.isFavorite(entry->path) ? L"Remove from favorites" : L"Add to favorites"));
@@ -264,7 +464,10 @@ struct HistoryDialog {
             if (!preserve.empty() && ComparePath(path, preserve) == CSTR_EQUAL) selected = static_cast<int>(row);
         }
         const auto count = SendMessageW(list, LB_GETCOUNT, 0, 0);
-        if (count > 0) SendMessageW(list, LB_SETCURSEL, selected, 0);
+        if (count > 0) {
+            SendMessageW(list, LB_SETCARETINDEX, selected, 0);
+            SendMessageW(list, LB_SETSEL, TRUE, selected);
+        }
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(list, nullptr, TRUE);
         std::wstring status = Tr(L"No matching captures");
@@ -293,7 +496,9 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         SetWindowTextW(window, Tr(L"Capture history"));
         for (const auto& [id, label] : {std::pair{IDC_HISTORY_LABEL, L"Search by name, path or date"},
              {IDC_HISTORY_ONLY, L"Favorites only"}, {IDOK, L"Open in editor"}, {IDCANCEL, L"Close"},
-             {IDC_HISTORY_COPY, L"Copy image"}, {IDC_HISTORY_REVEAL, L"Show in Explorer"}})
+             {IDC_HISTORY_COPY, L"Copy image"}, {IDC_HISTORY_REVEAL, L"Show in Explorer"},
+             {IDC_HISTORY_SHARE, L"Share…"}, {IDC_HISTORY_LINK, L"Copy link"},
+             {IDC_HISTORY_COMBINE, L"Combine captures…"}})
             SetDlgItemTextW(window, id, Tr(label));
         SendDlgItemMessageW(window, IDC_HISTORY_SEARCH, EM_SETLIMITTEXT, 255, 0);
         state.theme.apply(window, state.appearance);
@@ -340,8 +545,33 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         }
         if (id == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
+        if (id == IDC_HISTORY_COMBINE) {
+            int selected[CombineLimit]{};
+            const auto count = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELCOUNT, 0, 0);
+            if (count < 2 || count > CombineLimit ||
+                SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETSELITEMS, count,
+                                    reinterpret_cast<LPARAM>(selected)) != count) return TRUE;
+            std::vector<std::wstring> paths;
+            for (int i = 0; i < count; ++i) {
+                const auto index = SendDlgItemMessageW(window, IDC_HISTORY_LIST, LB_GETITEMDATA, selected[i], 0);
+                if (index < 0 || static_cast<std::size_t>(index) >= state->scan->entries.size()) return TRUE;
+                paths.push_back(state->scan->entries[index].path);
+            }
+            state->result.combined = CombineCaptures(window, state->appearance, std::move(paths), state->memoryMiB);
+            if (state->result.combined) EndDialog(window, IDOK);
+            return TRUE;
+        }
         const auto* entry = state->current(window);
         if (!entry) return FALSE;
+        if (id == IDC_HISTORY_COPY || id == IDC_HISTORY_LINK) {
+            const bool image = id == IDC_HISTORY_COPY;
+            const bool copied = (image ? state->copy : state->copyLink)(entry->path);
+            SetDlgItemTextW(window, IDC_HISTORY_STATUS,
+                Tr(copied ? (image ? L"Screenshot copied to the clipboard." : L"Link copied to the clipboard.")
+                          : (image ? L"Could not copy the recent capture." : L"Could not copy the link.")));
+            if (!image && !copied) state->selection(window);
+            return TRUE;
+        }
         if (id == IDC_HISTORY_PIN) {
             if (state->index.toggleFavorite(entry->path)) state->fill(window, entry->path);
             else MessageBoxW(window, Tr(L"Could not change favorites. The list can hold up to 128 captures."),
@@ -349,9 +579,10 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         }
         const bool open = id == IDOK || (id == IDC_HISTORY_LIST && HIWORD(wparam) == LBN_DBLCLK);
-        if (open || id == IDC_HISTORY_COPY || id == IDC_HISTORY_REVEAL) {
-            state->result = {open ? HistoryAction::Open : id == IDC_HISTORY_COPY ? HistoryAction::Copy : HistoryAction::Reveal,
-                             entry->path};
+        if (open || id == IDC_HISTORY_SHARE || id == IDC_HISTORY_REVEAL) {
+            state->result.action = open ? HistoryAction::Open : id == IDC_HISTORY_SHARE ? HistoryAction::Share
+                                                                                       : HistoryAction::Reveal;
+            state->result.path = entry->path;
             EndDialog(window, IDOK);
             return TRUE;
         }
@@ -362,7 +593,8 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 } // namespace
 
 HistorySelection ShowCaptureHistory(HWND owner, const Appearance& appearance, HistoryIndex& index,
-    std::vector<std::wstring> folders, std::vector<std::wstring> recent) {
+    std::vector<std::wstring> folders, std::vector<std::wstring> recent, const HistoryLink& link,
+    const HistoryCopy& copy, const HistoryCopy& copyLink, int memoryMiB) {
     auto scan = std::make_shared<Scan>();
     scan->folders = std::move(folders);
     scan->known = std::move(recent);
@@ -371,7 +603,7 @@ HistorySelection ShowCaptureHistory(HWND owner, const Appearance& appearance, Hi
     scan->pins = index.favorites();
     auto* payload = new std::shared_ptr<Scan>(scan);
     const HANDLE thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ScanThread, payload, 0, nullptr));
-    HistoryDialog state{appearance, index, {}, scan, {}, {}, {}, {}, !thread};
+    HistoryDialog state{appearance, index, {}, scan, {}, {}, {}, {}, !thread, link, copy, copyLink, memoryMiB};
     if (thread) CloseHandle(thread);
     else { delete payload; scan->done = true; }
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_HISTORY), owner, HistoryProc,

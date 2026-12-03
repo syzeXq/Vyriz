@@ -124,17 +124,24 @@ bool IsMemoryError(HRESULT error) {
            error == HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT);
 }
 
-ImportedImage DecodePicture(const wchar_t* filename, std::uint64_t budget) {
-    ComPtr<IWICImagingFactory> factory;
-    ComPtr<IWICBitmapDecoder> decoder;
-    ComPtr<IWICBitmapFrameDecode> frame;
+HRESULT OpenPictureFrame(const wchar_t* filename, ComPtr<IWICImagingFactory>& factory,
+                         ComPtr<IWICBitmapDecoder>& decoder, ComPtr<IWICBitmapFrameDecode>& frame,
+                         UINT& width, UINT& height) {
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                   __uuidof(IWICImagingFactory), reinterpret_cast<void**>(factory.put()));
     if (SUCCEEDED(hr)) hr = factory->CreateDecoderFromFilename(filename, nullptr, GENERIC_READ,
                                                                WICDecodeMetadataCacheOnDemand, decoder.put());
     if (SUCCEEDED(hr)) hr = decoder->GetFrame(0, frame.put());
-    UINT width = 0, height = 0;
     if (SUCCEEDED(hr)) hr = frame->GetSize(&width, &height);
+    return hr;
+}
+
+ImportedImage DecodePicture(const wchar_t* filename, std::uint64_t budget) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT width = 0, height = 0;
+    HRESULT hr = OpenPictureFrame(filename, factory, decoder, frame, width, height);
     if (FAILED(hr) || !width || !height) return {};
 
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -197,11 +204,15 @@ void Image::reset() {
     width = height = 0;
 }
 
-Image Image::Allocate(int width, int height) {
+Image Image::Allocate(int width, int height, bool transferable) {
     Image image;
     if (width <= 0 || height <= 0 || std::uint64_t(width) * height > MaxImagePixels) return image;
 
-    image.dc = CreateCompatibleDC(nullptr);
+    // A DC created with a null reference is valid only as long as its creating thread lives.
+    HDC reference = transferable ? GetDC(nullptr) : nullptr;
+    if (transferable && !reference) return {};
+    image.dc = CreateCompatibleDC(reference);
+    if (reference) ReleaseDC(nullptr, reference);
     if (!image.dc) return {};
     BITMAPINFO info = BitmapInfo(width, height);
     void* pixels = nullptr;
@@ -327,6 +338,20 @@ ImportedImage LoadPicture(const wchar_t* filename, int megapixels) {
     const auto pixels = megapixels > 0 ? std::min(MaxImagePixels, std::uint64_t(megapixels) * 1000000u)
                                       : MaxImagePixels;
     return ReadPicture(filename, pixels);
+}
+
+SIZE ReadPictureSize(const wchar_t* filename) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT width = 0, height = 0;
+    if (FAILED(OpenPictureFrame(filename, factory, decoder, frame, width, height)) ||
+        !width || !height || std::uint64_t(width) * height > MaxImagePixels) return {};
+    return {static_cast<LONG>(width), static_cast<LONG>(height)};
+}
+
+ImportedImage LoadPictureWithin(const wchar_t* filename, std::size_t bytes) {
+    return bytes >= 4 ? ReadPicture(filename, std::min(MaxImagePixels, std::uint64_t(bytes / 4))) : ImportedImage{};
 }
 
 Image LoadThumbnail(const wchar_t* filename) {

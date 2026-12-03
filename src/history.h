@@ -1,6 +1,8 @@
 #pragma once
 
 #include "appearance.h"
+#include "image.h"
+#include <functional>
 #include <atomic>
 #include <vector>
 
@@ -28,11 +30,15 @@ private:
     bool loaded_ = false, dirty_ = false;
 };
 
-enum class HistoryAction { None, Open, Copy, Reveal };
+enum class HistoryAction { None, Open, Reveal, Share };
 struct HistorySelection {
     HistoryAction action = HistoryAction::None;
     std::wstring path;
+    Image combined;
 };
 
+using HistoryLink = std::function<std::wstring(const std::wstring&)>;
+using HistoryCopy = std::function<bool(const std::wstring&)>;
 HistorySelection ShowCaptureHistory(HWND owner, const Appearance& appearance, HistoryIndex& index,
-    std::vector<std::wstring> folders, std::vector<std::wstring> recent);
+    std::vector<std::wstring> folders, std::vector<std::wstring> recent, const HistoryLink& link,
+    const HistoryCopy& copy, const HistoryCopy& copyLink, int memoryMiB);

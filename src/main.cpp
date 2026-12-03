@@ -59,7 +59,7 @@ constexpr std::size_t UnsavedLimit = 64u * 1024 * 1024;
 constexpr std::size_t UploadHistoryLimit = 20;
 constexpr const wchar_t* ProfileNames[]{L"Chat", L"Documents", L"Work"};
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, SharePreview, ShareNow, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -92,6 +92,8 @@ constexpr ActionInfo Actions[]{
     {L"Search region with Google Lens…", L"Lens", L"Ctrl+Alt+G", IDC_LENS_HOTKEY},
     {L"Capture and share", L"Share", L"Ctrl+Alt+U", IDC_SHARE_HOTKEY},
     {L"Recover editor draft", L"Draft", L"", 0},
+    {L"Preview and share", L"SharePreview", L"", 0},
+    {L"Capture and share immediately", L"ShareNow", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -186,6 +188,7 @@ struct Settings {
     bool upload = false;
     bool lensNoticeAccepted = false;
     UploadProvider uploadProvider = UploadProvider::BasePic;
+    bool shareWithPreview = false;
     MonitorScope monitorScope = MonitorScope::Desktop;
     bool right = true;
     bool notify = false;
@@ -210,7 +213,8 @@ enum class ClipboardState { Idle, Pending, Copied, Failed };
 
 struct SaveJob {
     Image image;
-    std::wstring folder, name, path, savedPath, uploadPath;
+    std::wstring folder, name, path, savedPath, uploadPath, sourcePath, captureKey;
+    std::size_t decodeBudget = 0;
     ExportOptions options;
     std::shared_ptr<Image> shared;
     HWND notify = nullptr;
@@ -236,6 +240,7 @@ struct UploadJob {
     bool lens = false, jpeg = false, explicitShare = false;
     UploadProvider provider = UploadProvider::BasePic;
     UploadedScreenshot result, removal;
+    std::wstring captureKey;
     bool removed = false;
     std::atomic<bool> finished{false};
     ~UploadJob() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
@@ -484,7 +489,30 @@ bool BrowserImage(ImageFormat format) {
     return format == ImageFormat::Png || format == ImageFormat::Jpeg;
 }
 
+std::wstring CaptureUploadKey(const std::wstring& path, const FILETIME& time, DWORD sizeHigh, DWORD sizeLow) {
+    if (path.empty() || path.size() > 1024 || path.find_first_of(L"\r\n\t|") != path.npos) return {};
+    return std::to_wstring(time.dwHighDateTime) + L"." + std::to_wstring(time.dwLowDateTime) + L"." +
+           std::to_wstring(sizeHigh) + L"." + std::to_wstring(sizeLow) + L"|" + path;
+}
+
+std::wstring CaptureUploadKey(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA file{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file) ||
+        (file.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return {};
+    return CaptureUploadKey(path, file.ftLastWriteTime, file.nFileSizeHigh, file.nFileSizeLow);
+}
+
+bool SameCaptureKey(const std::wstring& a, const std::wstring& b) {
+    return !a.empty() && !b.empty() && CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
 bool SaveJobImage(SaveJob& job, bool prepareUpload = true) {
+    if (!job.sourcePath.empty()) {
+        if (!SameCaptureKey(job.captureKey, CaptureUploadKey(job.sourcePath))) return false;
+        auto decoded = LoadPictureWithin(job.sourcePath.c_str(), job.decodeBudget);
+        return decoded.image && !decoded.scaled && SameCaptureKey(job.captureKey, CaptureUploadKey(job.sourcePath)) &&
+            SaveTemporaryImage(decoded.image, {}, job.savedPath);
+    }
     if (job.uploadOnly) {
         const auto options = BrowserImage(job.options.format) ? job.options : ExportOptions{};
         return SaveTemporaryImage(job.source(), options, job.savedPath);
@@ -495,8 +523,10 @@ bool SaveJobImage(SaveJob& job, bool prepareUpload = true) {
         if (!SaveImageAs(job.source(), job.path, job.options)) return false;
         job.savedPath = job.path;
     }
-    if (prepareUpload && job.uploadEpoch && !BrowserImage(job.options.format))
-        SaveTemporaryImage(job.source(), {}, job.uploadPath);
+    if (prepareUpload && job.uploadEpoch) {
+        job.captureKey = CaptureUploadKey(job.savedPath);
+        if (!BrowserImage(job.options.format)) SaveTemporaryImage(job.source(), {}, job.uploadPath);
+    }
     return true;
 }
 
@@ -650,7 +680,10 @@ private:
     void openClipboardImage();
     void openDropWindow();
     void openDocument(const std::wstring& path);
-    void copyRecentImage(const std::wstring& path);
+    bool copyRecentImage(const std::wstring& path);
+    std::wstring linkForCapture(const std::wstring& path) const;
+    bool copyCaptureLink(const std::wstring& path);
+    void shareHistoryCapture(const std::wstring& path);
     void revealCapture(const std::wstring& path);
     void compare();
     void diagnostic();
@@ -710,7 +743,7 @@ void App::loadUploadHistory() {
     if (file == INVALID_HANDLE_VALUE) return;
     const DWORD size = GetFileSize(file, nullptr);
     std::wstring data;
-    if (size <= 64 * 1024 && size % sizeof(wchar_t) == 0) {
+    if (size <= 128 * 1024 && size % sizeof(wchar_t) == 0) {
         data.resize(size / sizeof(wchar_t));
         DWORD read = 0;
         if (!ReadFile(file, data.data(), size, &read, nullptr) || read != size) data.clear();
@@ -727,13 +760,13 @@ void App::loadUploadHistory() {
         if (end == data.npos) break;
         std::wstring_view row(data.data() + start, end - start);
         start = end + 1;
-        std::array<std::wstring_view, 4> fields{};
+        std::array<std::wstring_view, 5> fields{};
         for (std::size_t i = 0; i < fields.size(); ++i) {
             const auto tab = row.find(L'\t');
             fields[i] = row.substr(0, tab);
             row = tab == row.npos ? std::wstring_view{} : row.substr(tab + 1);
         }
-        const auto [link, deletion, id, key] = fields;
+        const auto [link, deletion, id, key, capture] = fields;
         if (link.empty() || link.size() > 512 || link.find_first_not_of(
             L"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.:/") != link.npos) continue;
         const bool baseValid = link.substr(0, base.size()) == base && token(id) && token(key) && deletion.empty();
@@ -745,6 +778,7 @@ void App::loadUploadHistory() {
         item.deleteLink = deletion;
         item.id = id;
         item.deleteKey = key;
+        if (capture.size() <= 1100 && capture.find(L'\0') == capture.npos) item.captureKey = capture;
         uploadHistory_.push_back(std::move(item));
     }
 }
@@ -753,7 +787,8 @@ void App::saveUploadHistory() {
     if (uploadHistoryFile_.empty()) return;
     std::wstring data;
     for (const auto& image : uploadHistory_)
-        data += image.link + L"\t" + image.deleteLink + L"\t" + image.id + L"\t" + image.deleteKey + L"\n";
+        data += image.link + L"\t" + image.deleteLink + L"\t" + image.id + L"\t" + image.deleteKey +
+                L"\t" + image.captureKey + L"\n";
     const auto temporary = uploadHistoryFile_ + L".tmp";
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -801,6 +836,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.copy = setting(L"Copy", L"1") == L"1";
     candidate.save = setting(L"Save", L"1") == L"1";
     candidate.upload = setting(L"UploadScreenshots", L"0") == L"1";
+    candidate.shareWithPreview = setting(L"ShareWithPreview", L"0") == L"1";
     candidate.lensNoticeAccepted = setting(L"LensNoticeAccepted", L"0") == L"1";
     candidate.uploadProvider = setting(L"UploadProvider", L"BasePic") == L"Kappa"
         ? UploadProvider::Kappa : UploadProvider::BasePic;
@@ -963,6 +999,7 @@ std::wstring SettingsText(const Settings& settings) {
     add(L"Copy", settings.copy ? L"1" : L"0");
     add(L"Save", settings.save ? L"1" : L"0");
     add(L"UploadScreenshots", settings.upload ? L"1" : L"0");
+    add(L"ShareWithPreview", settings.shareWithPreview ? L"1" : L"0");
     add(L"LensNoticeAccepted", settings.lensNoticeAccepted ? L"1" : L"0");
     add(L"UploadProvider", settings.uploadProvider == UploadProvider::Kappa ? L"Kappa" : L"BasePic");
     add(L"MonitorScope", std::to_wstring(static_cast<int>(settings.monitorScope)));
@@ -1244,7 +1281,16 @@ int App::run() {
 }
 
 void App::EditorComplete(EditorResult result, Image image, RECT area) {
-    if (result == EditorResult::Captured || result == EditorResult::Copy || result == EditorResult::Save ||
+    if (result == EditorResult::SharePreview) {
+        EditorInput input;
+        input.previewShare = true;
+        input.outputLabel = std::wstring(Tr(L"Public upload")) + L" · " + UploadProviderName(active->settings_.uploadProvider);
+        OpenEditor(active->instance_, Mode::Inline, false, active->settings_.appearance, active->settings_.importMegapixels,
+                   active->settings_.advanced, EditorComplete, input, std::move(image));
+        return;
+    }
+    if (result == EditorResult::Captured || result == EditorResult::LocalCapture || result == EditorResult::Share ||
+        result == EditorResult::Copy || result == EditorResult::Save ||
         result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr ||
         result == EditorResult::ReviewSensitive || result == EditorResult::Lens) {
         if (result == EditorResult::Captured && !IsRectEmpty(&area)) {
@@ -1287,7 +1333,7 @@ bool IsStillCapture(Action action) {
     switch (action) {
     case Action::Inline: case Action::Quick: case Action::After: case Action::Window: case Action::Screen:
     case Action::Scroll: case Action::PickWindow: case Action::Monitor: case Action::Repeat: case Action::Exact:
-    case Action::Area1: case Action::Area2: case Action::Area3: case Action::Lens: case Action::Share:
+    case Action::Area1: case Action::Area2: case Action::Area3: case Action::Lens: case Action::Share: case Action::SharePreview: case Action::ShareNow:
         return true;
     default: return false;
     }
@@ -1333,7 +1379,8 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     }
     exactSlot_ = -1;
     activeProfile_ = profile;
-    shareCapture_ = action == Action::Share;
+    const bool previewShare = action == Action::SharePreview || (action == Action::Share && settings_.shareWithPreview);
+    shareCapture_ = action == Action::ShareNow || (action == Action::Share && !previewShare);
     lastAction_ = action;
     windowTitle_.clear();
     windowApp_.clear();
@@ -1353,8 +1400,11 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     const auto open = [&](Mode mode, bool right = false) {
         EditorInput input;
         input.captureBounds = CaptureBounds(settings_.monitorScope, foreground);
+        input.previewShare = previewShare;
         if (mode != Mode::Lens && mode != Mode::Recording && mode != Mode::ReadText && mode != Mode::ReviewSensitive)
-            input.outputLabel = captureLabel();
+            input.outputLabel = previewShare
+                ? std::wstring(Tr(L"Public upload")) + L" · " + UploadProviderName(settings_.uploadProvider)
+                : captureLabel();
         OpenEditor(instance_, mode, right, settings_.appearance, settings_.importMegapixels,
                    settings_.advanced, EditorComplete, input);
     };
@@ -1366,7 +1416,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     case Action::DropImage: openDropWindow(); break;
     case Action::History: openHistory(); break;
     case Action::Draft: recoverDraft(); break;
-    case Action::Share: open(Mode::Quick); break;
+    case Action::Share: case Action::SharePreview: case Action::ShareNow: open(Mode::Quick); break;
     case Action::EditLast: editLastCapture(); break;
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
@@ -1472,6 +1522,7 @@ void App::recoverDraft() {
     }
     EditorInput input;
     input.file = draftFile_;
+    input.localOnly = true;
     OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
                settings_.advanced, EditorComplete, input);
 }
@@ -1551,7 +1602,8 @@ void App::output(Image image, EditorResult result) {
     }
     const auto& options = settings_.advanced;
     const auto profile = captureProfile();
-    const bool capture = result == EditorResult::Captured;
+    const bool share = result == EditorResult::Share;
+    const bool capture = result == EditorResult::Captured || result == EditorResult::LocalCapture || share;
     const bool lens = result == EditorResult::Lens;
     if (capture) {
         ++captureNumber_;
@@ -1560,10 +1612,10 @@ void App::output(Image image, EditorResult result) {
     }
     const bool allowCache = capture && options.keepUnsaved;
     const auto cacheLimit = std::min(UnsavedLimit, std::size_t(options.memoryMiB) * 1024 * 1024);
-    const bool copy = result == EditorResult::Copy || (result == EditorResult::Captured && profile.copy);
+    const bool copy = result == EditorResult::Copy || (capture && profile.copy);
     const bool save = result == EditorResult::Save || result == EditorResult::SaveAs ||
-                      (result == EditorResult::Captured && profile.save);
-    const bool upload = lens || (capture && captureUploads());
+                      (capture && profile.save);
+    const bool upload = lens || share || (result == EditorResult::Captured && captureUploads());
     if (!copy && !save && !upload && !allowCache) return;
     const int width = lens ? image.width : options.exportWidth ? options.exportWidth
                     : std::max(1, MulDiv(image.width, options.exportSize, 100));
@@ -1621,7 +1673,8 @@ void App::output(Image image, EditorResult result) {
         job->captureNumber = capture ? captureNumber_ : 0;
         job->uploadOnly = !save;
         job->lens = lens;
-        job->explicitShare = capture && (shareCapture_ || profile.sharing == ProfileSharing::Share);
+        job->explicitShare = share || (result == EditorResult::Captured &&
+            (shareCapture_ || profile.sharing == ProfileSharing::Share));
         if (upload) {
             job->uploadEpoch = uploadEpoch_;
             job->uploadProvider = settings_.uploadProvider;
@@ -1744,6 +1797,15 @@ void App::queueUpload(const SaveJob& job) {
     task->lens = job.lens;
     task->explicitShare = job.explicitShare;
     task->provider = job.uploadProvider;
+    task->captureKey = job.captureKey;
+    if (!task->captureKey.empty() && !temporary) {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(task->file, &info) || !SameCaptureKey(task->captureKey,
+            CaptureUploadKey(path, info.ftLastWriteTime, info.nFileSizeHigh, info.nFileSizeLow))) {
+            report(Tr(L"The capture changed before it could be shared."), true);
+            return;
+        }
+    }
     task->jpeg = job.options.format == ImageFormat::Jpeg;
     if (pendingUploads_.size() >= 8) {
         failedUpload_ = std::move(task);
@@ -1827,8 +1889,12 @@ void App::completeUpload() {
         failedUpload_ = std::move(task);
         report(error.c_str(), true);
     } else {
+        task->result.captureKey = std::move(task->captureKey);
         uploadHistory_.erase(std::remove_if(uploadHistory_.begin(), uploadHistory_.end(),
-            [&](const auto& image) { return image.link == task->result.link; }), uploadHistory_.end());
+            [&](const auto& image) {
+                return image.link == task->result.link &&
+                    (image.captureKey.empty() || SameCaptureKey(image.captureKey, task->result.captureKey));
+            }), uploadHistory_.end());
         uploadHistory_.push_front(std::move(task->result));
         if (uploadHistory_.size() > UploadHistoryLimit) uploadHistory_.pop_back();
         saveUploadHistory();
@@ -2137,15 +2203,76 @@ std::vector<std::wstring> App::recentFiles() const {
     return result;
 }
 
-void App::copyRecentImage(const std::wstring& path) {
+bool App::copyRecentImage(const std::wstring& path) {
     auto image = LoadPicture(path.c_str(), 0);
-    if (!image.image || image.scaled || !CopyImage(hwnd_, image.image)) {
-        report(Tr(L"Could not copy the recent capture."), true);
-        return;
-    }
+    if (!image.image || image.scaled || !CopyImage(hwnd_, image.image)) return false;
     KillTimer(hwnd_, ClipboardTimer);
     clipboard_.reset();
     clipboardState_ = ClipboardState::Copied;
+    return true;
+}
+
+std::wstring App::linkForCapture(const std::wstring& path) const {
+    if (uploadHistory_.empty()) return {};
+    const auto key = CaptureUploadKey(path);
+    const auto found = std::find_if(uploadHistory_.begin(), uploadHistory_.end(), [&](const auto& item) {
+        return SameCaptureKey(item.captureKey, key);
+    });
+    return found == uploadHistory_.end() ? std::wstring{} : found->link;
+}
+
+bool App::copyCaptureLink(const std::wstring& path) {
+    const auto link = linkForCapture(path);
+    if (link.empty() || !CopyText(hwnd_, link)) return false;
+    KillTimer(hwnd_, ClipboardTimer);
+    clipboard_.reset();
+    clipboardState_ = ClipboardState::Copied;
+    return true;
+}
+
+void App::shareHistoryCapture(const std::wstring& path) {
+    if (!linkForCapture(path).empty()) {
+        if (copyCaptureLink(path)) report(Tr(L"Link copied to the clipboard."));
+        else report(Tr(L"Could not copy the link."), true);
+        return;
+    }
+    const auto key = CaptureUploadKey(path);
+    if (key.empty()) { report(Tr(L"Could not open the screenshot for upload."), true); return; }
+    const auto same = [&](const auto& job) { return SameCaptureKey(key, job->captureKey); };
+    const auto sameSource = [&](const auto& job) { return !job->sourcePath.empty() && same(job); };
+    if ((upload_ && same(upload_)) || (saving_ && sameSource(saving_)) ||
+        std::any_of(pendingUploads_.begin(), pendingUploads_.end(), same) ||
+        std::any_of(pending_.begin(), pending_.end(), sameSource)) {
+        report(Tr(L"This capture is already waiting to upload."));
+        return;
+    }
+    const auto provider = settings_.uploadProvider;
+    const auto name = path.substr(path.find_last_of(L"\\/") + 1);
+    const auto prompt = std::wstring(Tr(L"Upload this saved capture? Anyone with the link can view it.")) +
+        L"\n\n" + name + L"\n" + UploadProviderName(provider);
+    choosingRegion_ = true;
+    const bool accepted = MessageBoxW(hwnd_, prompt.c_str(), Title, MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
+    choosingRegion_ = false;
+    if (!accepted || exiting_) return;
+    auto job = std::make_unique<SaveJob>();
+    job->captureKey = key;
+    job->explicitShare = true;
+    job->captureNumber = captureNumber_;
+    job->clipboardSequence = GetClipboardSequenceNumber();
+    job->uploadProvider = provider;
+    const auto dot = path.find_last_of(L'.');
+    const auto extension = dot == path.npos ? std::wstring{} : Lower(path.substr(dot));
+    if (extension == L".png" || extension == L".jpg" || extension == L".jpeg") {
+        job->savedPath = path;
+        job->options.format = extension == L".png" ? ImageFormat::Png : ImageFormat::Jpeg;
+        queueUpload(*job);
+    } else {
+        job->sourcePath = path;
+        job->decodeBudget = std::size_t(settings_.advanced.memoryMiB) * 1024 * 1024;
+        job->uploadOnly = true;
+        job->notify = hwnd_;
+        enqueue(std::move(job));
+    }
 }
 
 void App::revealCapture(const std::wstring& path) {
@@ -2155,12 +2282,22 @@ void App::revealCapture(const std::wstring& path) {
 
 void App::openHistory() {
     choosingRegion_ = true;
-    const auto choice = ShowCaptureHistory(hwnd_, settings_.appearance, history_, captureFolders(),
-                                           {recent_.begin(), recent_.end()});
+    auto choice = ShowCaptureHistory(hwnd_, settings_.appearance, history_, captureFolders(),
+        {recent_.begin(), recent_.end()}, [this](const auto& path) { return linkForCapture(path); },
+        [this](const auto& path) { return copyRecentImage(path); },
+        [this](const auto& path) { return copyCaptureLink(path); }, settings_.advanced.memoryMiB);
     choosingRegion_ = false;
+    if (exiting_) return;
+    if (choice.combined) {
+        EditorInput input;
+        input.localOnly = true;
+        OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
+                   settings_.advanced, EditorComplete, input, std::move(choice.combined));
+        return;
+    }
     switch (choice.action) {
     case HistoryAction::Open: openDocument(choice.path); break;
-    case HistoryAction::Copy: copyRecentImage(choice.path); break;
+    case HistoryAction::Share: shareHistoryCapture(choice.path); break;
     case HistoryAction::Reveal: revealCapture(choice.path); break;
     default: break;
     }
@@ -2648,6 +2785,8 @@ void App::menu() {
         if (!pinned(Action::RedactText)) action(tools, Action::RedactText);
         if (!pinned(Action::Lens)) action(tools, Action::Lens);
         if (!pinned(Action::Share)) action(tools, Action::Share);
+        const auto alternateShare = settings_.shareWithPreview ? Action::ShareNow : Action::SharePreview;
+        if (!pinned(alternateShare)) action(tools, alternateShare);
         if (!draftFile_.empty() && GetFileAttributesW(draftFile_.c_str()) != INVALID_FILE_ATTRIBUTES) {
             if (!pinned(Action::Draft)) action(tools, Action::Draft);
             add(tools, discardDraftItem, L"Discard editor draft…", !IsEditorOpen());
@@ -2762,7 +2901,7 @@ void App::menu() {
         };
         switch (command) {
         case 0: ShellExecuteW(hwnd_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
-        case 1: copyRecentImage(path); break;
+        case 1: finishCopy(copyRecentImage(path)); break;
         case 2: revealCapture(path); break;
         case 3: case 4: case 5: {
             const bool copied = command == 5 ? CopyFileToClipboard(hwnd_, path)
@@ -2805,7 +2944,7 @@ constexpr int HighlightFields[] = {
 };
 
 constexpr int UploadFields[] = {
-    IDC_UPLOAD, IDC_UPLOAD_PUBLIC, IDC_UPLOAD_CLIPBOARD, IDC_UPLOAD_PROVIDER, IDC_UPLOAD_PROVIDER_LABEL
+    IDC_UPLOAD, IDC_UPLOAD_PUBLIC, IDC_UPLOAD_CLIPBOARD, IDC_UPLOAD_PROVIDER, IDC_UPLOAD_PROVIDER_LABEL, IDC_UPLOAD_PREVIEW
 };
 constexpr int MonitorFields[] = {IDC_MONITOR_SCOPE, IDC_MONITOR_SCOPE_LABEL, IDC_MONITOR_SCOPE_HINT};
 void ShowSettingsPage(HWND window, int page);
@@ -3706,6 +3845,7 @@ Settings App::readSettingsDraft(HWND window, int& invalid) const {
     update.copy = IsDlgButtonChecked(window, IDC_COPY) == BST_CHECKED;
     update.save = IsDlgButtonChecked(window, IDC_SAVE) == BST_CHECKED;
     update.upload = IsDlgButtonChecked(window, IDC_UPLOAD) == BST_CHECKED;
+    update.shareWithPreview = IsDlgButtonChecked(window, IDC_UPLOAD_PREVIEW) == BST_CHECKED;
     update.uploadProvider = static_cast<UploadProvider>(ReadCombo(window, IDC_UPLOAD_PROVIDER, 2));
     update.monitorScope = static_cast<MonitorScope>(ReadCombo(window, IDC_MONITOR_SCOPE, int(std::size(MonitorScopes))));
     update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
@@ -3846,6 +3986,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         CheckDlgButton(window, IDC_COPY, settings.copy ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_SAVE, settings.save ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_UPLOAD, settings.upload ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_UPLOAD_PREVIEW, settings.shareWithPreview ? BST_CHECKED : BST_UNCHECKED);
         for (const auto provider : {UploadProvider::BasePic, UploadProvider::Kappa})
             SendDlgItemMessageW(window, IDC_UPLOAD_PROVIDER, CB_ADDSTRING, 0,
                                 reinterpret_cast<LPARAM>(UploadProviderName(provider)));

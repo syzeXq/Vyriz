@@ -1,4 +1,4 @@
-# Vyriz 4.10.0 user guide
+# Vyriz 4.11.0 user guide
 
 ## Install and set up
 
@@ -23,6 +23,16 @@ Open **Settings → Upload**, select **BasePic** or **Kappa**, and enable **Auto
 Use **Ctrl + Alt + U** or **Tray → Tools → Capture and share** to upload a single selected region. The shortcut works with automatic uploads off. The browser link is copied if the clipboard is still available. Change the shortcut under **Settings → Hotkeys**.
 
 Use **Tray → Tools → Recent uploads** to open an image or copy its link. The last 20 links remain available after restart. Choose **Delete uploaded image** for BasePic or copy and open the deletion link for Kappa. Anyone with the direct link can view the image. If an upload fails, open **Tools → Retry last upload** during the same session and choose BasePic or Kappa. Vyriz reuses the same image and keeps your default host setting.
+
+### Preview before uploading
+
+Use **Tray → Tools → Preview and share** to select a region and open it in the editor. Only the selected pixels are brought into the preview. Draw annotations or use **Opaque redaction** to cover private details. Choose **Send** or press **Ctrl + Enter** to send the edited image. **Esc** closes it. To make **Ctrl + Alt + U** use this workflow, enable **Settings → Upload → Preview before Capture and share**. **Capture and share immediately** remains available in the tray or as an assignable shortcut.
+
+### Copying, sharing and combining from history
+
+Open **Tray → Recent captures → Capture history**. Select one capture and choose **Copy image**, **Open in editor** or **Share**. **Share** asks you to confirm the selected host. For a capture with a known upload link, **Copy link** reuses it and keeps the history window open. Files modified or replaced since uploading need a fresh share. Links recorded in 4.10 and earlier are still available under **Recent uploads**.
+
+To combine images, select 2–16 captures with **Ctrl** or **Shift**, then choose **Combine captures**. Choose a vertical strip, horizontal strip or a grid, and use **Move up** or **Move down** to reorder. The result opens in the editor at the original pixel dimensions. Empty space is white. Press **Ctrl + S** to save it or **Ctrl + C** to copy it. Reduce the number of images if the output and its largest source exceed the editor memory limit.
 
 ## Update Vyriz
 
