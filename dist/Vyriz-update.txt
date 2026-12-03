@@ -1,14 +1,11 @@
 VYRIZ-UPDATE-1
-4.9.2
-x86 @app Vyriz-x86.exe 888832 222762223118b498e07c242ea9adff9b7b8899b90c87fd8ea40c5088d1ac235c
+4.9.3
+x86 @app Vyriz-x86.exe 889344 e23dcec3852fa96d211ba6206afdadadc68950f003ac0d0c4adc03654fd2e70c
 x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 800768 a56880b04330845176127c0eb7d06f7df480748742785d1c0c372e5485747306
+x64 @app Vyriz-x64.exe 801280 6faab3325e7ad07f0ba4a56b71e2e48692726ba3c6dcce3853538fea0c3c41df
 x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
 
-More readable selection and smoother settings updates
+Google Lens notice appears only once
 
-• Selection and window highlighting use two independently configurable outline colors.
-• Settings keeps drafts across sections. Save applies changes and leaves the window open.
-• Autosave applies edits when switching sections, closing settings, or restarting for an update. With autosave off, choose to save, discard, or postpone when there are unsaved edits.
-• Ctrl+Alt+G opens Google Lens region search by default. Change it in Hotkeys.
-• Pin up to six tray commands, including Lens, and move the grouped commands into All commands for a shorter menu.
+• After confirming with OK, later Lens searches open the region selector directly, including after restarting Vyriz.
+• Repeated hotkeys while the notice is open no longer create extra dialogs.

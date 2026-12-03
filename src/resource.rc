@@ -173,8 +173,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 4,9,2,0
-PRODUCTVERSION 4,9,2,0
+FILEVERSION 4,9,3,0
+PRODUCTVERSION 4,9,3,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -185,8 +185,8 @@ BEGIN
             VALUE "FileDescription", "Vyriz screenshot editor\0"
             VALUE "InternalName", "Vyriz\0"
             VALUE "ProductName", "Vyriz\0"
-            VALUE "ProductVersion", "4.9.2\0"
-            VALUE "FileVersion", "4.9.2\0"
+            VALUE "ProductVersion", "4.9.3\0"
+            VALUE "FileVersion", "4.9.3\0"
         END
     END
     BLOCK "VarFileInfo"

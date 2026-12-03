@@ -1,4 +1,4 @@
-# Vyriz 4.9.2 user guide
+# Vyriz 4.9.3 user guide
 
 ## Install and set up
 
@@ -10,7 +10,7 @@ The main tray menu follows the app’s Dark, Light or System appearance. Open **
 
 If you are updating from Kadr, exit it before launching Vyriz. Your preferences, shortcuts and save location carry over. Vyriz opens existing **.kadr** projects and uses **.vyriz** for new projects.
 
-Use **Tray → Tools → Search region with Google Lens** to search a selected region. Vyriz first sends it to your selected image host and opens the results in your browser. You can also choose **Search with Google Lens** for a picture under **Recent uploads**.
+Use **Tray → Tools → Search region with Google Lens** to search a selected region. Vyriz first sends it to your selected image host and opens the results in your browser. You can also choose **Search with Google Lens** for a picture under **Recent uploads**. Vyriz shows the upload notice on first use. Click **OK** once to skip it on later searches.
 
 Open **Settings → Displays** to limit interactive capture to the display under the pointer, the primary display, or the display with the active window. **All displays** lets you drag across monitors. **Entire desktop** and **Exact region** still use the complete desktop.
 

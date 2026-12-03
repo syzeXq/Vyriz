@@ -180,6 +180,7 @@ struct Settings {
     bool copy = true;
     bool save = true;
     bool upload = false;
+    bool lensNoticeAccepted = false;
     UploadProvider uploadProvider = UploadProvider::BasePic;
     MonitorScope monitorScope = MonitorScope::Desktop;
     bool right = true;
@@ -719,6 +720,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.copy = setting(L"Copy", L"1") == L"1";
     candidate.save = setting(L"Save", L"1") == L"1";
     candidate.upload = setting(L"UploadScreenshots", L"0") == L"1";
+    candidate.lensNoticeAccepted = setting(L"LensNoticeAccepted", L"0") == L"1";
     candidate.uploadProvider = setting(L"UploadProvider", L"BasePic") == L"Kappa"
         ? UploadProvider::Kappa : UploadProvider::BasePic;
     candidate.monitorScope = static_cast<MonitorScope>(ReadNumber(setting(L"MonitorScope", L""), 0, 0, 3));
@@ -865,6 +867,7 @@ std::wstring SettingsText(const Settings& settings) {
     add(L"Copy", settings.copy ? L"1" : L"0");
     add(L"Save", settings.save ? L"1" : L"0");
     add(L"UploadScreenshots", settings.upload ? L"1" : L"0");
+    add(L"LensNoticeAccepted", settings.lensNoticeAccepted ? L"1" : L"0");
     add(L"UploadProvider", settings.uploadProvider == UploadProvider::Kappa ? L"Kappa" : L"BasePic");
     add(L"MonitorScope", std::to_wstring(static_cast<int>(settings.monitorScope)));
     add(L"RightButton", settings.right ? L"1" : L"0");
@@ -1265,11 +1268,18 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
     case Action::Lens: {
-        const auto message = std::wstring(Tr(L"Search uploads the selected region and opens Google Lens. Anyone with the link can view it.")) +
-            L"\n\n" + Tr(L"Image host") + L": " + UploadProviderName(settings_.uploadProvider);
-        const auto accepted = MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_, message.c_str(),
-            L"Google Lens", MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
-        if (accepted && !exiting_) open(Mode::Lens);
+        if (!settings_.lensNoticeAccepted) {
+            const auto message = std::wstring(Tr(L"Search uploads the selected region and opens Google Lens. Anyone with the link can view it.")) +
+                L"\n\n" + Tr(L"Image host") + L": " + UploadProviderName(settings_.uploadProvider);
+            choosingRegion_ = true;
+            const bool accepted = MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_, message.c_str(),
+                L"Google Lens", MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
+            choosingRegion_ = false;
+            if (!accepted || exiting_) return;
+            settings_.lensNoticeAccepted = true;
+            if (!writeSettings(settings_)) report(Tr(L"Could not write settings to LocalAppData."), true);
+        }
+        open(Mode::Lens);
         break;
     }
     case Action::Area1: case Action::Area2: case Action::Area3:
@@ -2096,6 +2106,7 @@ void App::settingsTransfer(bool save) {
     }
     auto selected = loadSettings(path);
     selected.upload = settings_.upload;
+    selected.lensNoticeAccepted = settings_.lensNoticeAccepted;
     selected.uploadProvider = settings_.uploadProvider;
     std::wstring problem;
     if (!applySettings(selected, problem) || !problem.empty())
