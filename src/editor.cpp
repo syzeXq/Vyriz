@@ -771,7 +771,7 @@ struct Editor {
     bool panning = false;
     RECT exactRegion{};
     std::wstring documentTitle, outputLabel;
-    bool previewShare = false, localOnly = false, pinResult = false;
+    bool previewShare = false, localOnly = false, pinResult = false, bindResult = false;
     bool pixelGrid = false, showingOriginal = false, holdingOriginal = false, pickingColor = false;
     Mode mode = Mode::Inline;
     Tool tool = Tool::Pen;
@@ -1498,7 +1498,7 @@ struct Editor {
         if (!project && !EqualRect(&desktop, &desktopAtOpen)) result = EditorResult::Cancelled;
         Image output;
         RECT screenBox = box;
-        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive || result == EditorResult::Lens || result == EditorResult::SharePreview ||
+        if (result == EditorResult::Captured || result == EditorResult::Ocr || result == EditorResult::ReviewSensitive || result == EditorResult::Lens || result == EditorResult::SharePreview || result == EditorResult::DeferShare ||
             result == EditorResult::Share || result == EditorResult::LocalCapture || result == EditorResult::Pin) {
             const RECT full = original.bounds();
             if (EqualRect(&box, &full)) {
@@ -1509,7 +1509,7 @@ struct Editor {
             GdiFlush();
             if (!output) result = EditorResult::Failed;
         }
-        if (result == EditorResult::Record || result == EditorResult::Scroll || (result == EditorResult::Captured && !project))
+        if (result == EditorResult::Record || result == EditorResult::Scroll || result == EditorResult::BindRegion || (result == EditorResult::Captured && !project))
             OffsetRect(&screenBox, screen.left, screen.top);
         else if (project) screenBox = {};
         if (result == EditorResult::Cancelled || result == EditorResult::Failed) saveDraft(true);
@@ -2514,8 +2514,8 @@ struct Editor {
         }
         finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
                : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
-               : mode == Mode::Lens ? EditorResult::Lens : previewShare ? EditorResult::SharePreview
-               : pinResult ? EditorResult::Pin : localOnly ? EditorResult::LocalCapture : EditorResult::Captured, chosen);
+               : mode == Mode::Lens ? EditorResult::Lens : mode == Mode::DeferShare ? EditorResult::DeferShare : previewShare ? EditorResult::SharePreview
+               : bindResult ? EditorResult::BindRegion : pinResult ? EditorResult::Pin : localOnly ? EditorResult::LocalCapture : EditorResult::Captured, chosen);
     }
 
     void up(POINT point, bool right, bool shift) {
@@ -2808,6 +2808,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->previewShare = input.previewShare;
     state->localOnly = input.localOnly;
     state->pinResult = input.pinResult;
+    state->bindResult = input.bindResult;
     if (document) {
         state->original = std::move(document);
         state->documentTitle = Tr(input.previewShare ? L"Vyriz — share preview" : input.localOnly ? L"Vyriz — combined capture"

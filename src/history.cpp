@@ -11,7 +11,8 @@
 
 namespace {
 constexpr std::size_t HistoryLimit = 1500, SavedLimit = 256, FavoriteLimit = 128;
-constexpr DWORD IndexBytes = 1024 * 1024;
+constexpr std::size_t ApplicationLimit = 1200;
+constexpr DWORD IndexBytes = 4 * 1024 * 1024;
 constexpr UINT_PTR ScanTimer = 1, PreviewTimer = 2;
 
 int ComparePath(const std::wstring& a, const std::wstring& b) {
@@ -22,6 +23,11 @@ auto FindPath(std::vector<std::wstring>& paths, const std::wstring& target) {
     return std::find_if(paths.begin(), paths.end(), [&](const auto& path) {
         return ComparePath(path, target) == CSTR_EQUAL;
     });
+}
+
+std::wstring ApplicationKey(std::wstring path) {
+    if (!path.empty()) CharLowerBuffW(path.data(), DWORD(path.size()));
+    return path;
 }
 
 bool IsImageFile(const std::wstring& name) {
@@ -35,6 +41,29 @@ bool IsImageFile(const std::wstring& name) {
 bool Newer(const CaptureEntry& a, const CaptureEntry& b) {
     const auto date = CompareFileTime(&a.stamp.modified, &b.stamp.modified);
     return date ? date > 0 : ComparePath(a.path, b.path) == CSTR_LESS_THAN;
+}
+
+std::uint64_t FileTicks(FILETIME time) {
+    return (std::uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+std::pair<std::uint64_t, std::uint64_t> LocalPeriod(int filter) {
+    if (filter <= 0) return {};
+    SYSTEMTIME today{};
+    GetLocalTime(&today);
+    today.wHour = today.wMinute = today.wSecond = today.wMilliseconds = 0;
+    FILETIME midnight{};
+    if (!SystemTimeToFileTime(&today, &midnight)) return {};
+    constexpr std::uint64_t day = 86400ULL * 10000000;
+    const auto end = FileTicks(midnight) + day;
+    const auto days = filter == 1 ? 1 : filter == 2 ? 7 : 30;
+    return {end - days * day, end};
+}
+
+bool InPeriod(FILETIME time, const std::pair<std::uint64_t, std::uint64_t>& period) {
+    if (!period.second) return true;
+    FILETIME local{};
+    return FileTimeToLocalFileTime(&time, &local) && FileTicks(local) >= period.first && FileTicks(local) < period.second;
 }
 
 std::wstring DateLabel(FILETIME time) {
@@ -113,9 +142,18 @@ void HistoryIndex::load() {
     for (std::size_t start = 1; start < data.size();) {
         auto end = data.find(L'\n', start);
         if (end == data.npos) end = data.size();
-        if (end > start + 2 && end <= start + 1026 && data[start + 1] == L'\t') {
+        if (end > start + 2 && end <= start + 1160 && data[start + 1] == L'\t') {
             auto path = data.substr(start + 2, end - start - 2);
-            if (path.find_first_of(L"\r\t") == path.npos && path.find(L'\0') == path.npos) {
+            if (data[start] == L'A' && applications_.size() < ApplicationLimit) {
+                const auto tab = path.find(L'\t');
+                if (tab > 0 && tab <= 128 && path.size() > tab + 1 && path.size() - tab <= 1025 &&
+                    path.find(L'\r') == path.npos && path.find(L'\0') == path.npos &&
+                    path.find(L'\t', tab + 1) == path.npos) {
+                    auto key = ApplicationKey(path.substr(tab + 1));
+                    if (applications_.emplace(key, path.substr(0, tab)).second)
+                        applicationOrder_.push_back(std::move(key));
+                }
+            } else if (path.size() <= 1024 && path.find_first_of(L"\r\t") == path.npos && path.find(L'\0') == path.npos) {
                 if (data[start] == L'F' && favorites_.size() < FavoriteLimit) favorites_.push_back(std::move(path));
                 else if (data[start] == L'R' && saved_.size() < SavedLimit) saved_.push_back(std::move(path));
             }
@@ -124,11 +162,36 @@ void HistoryIndex::load() {
     }
 }
 
-void HistoryIndex::remember(const std::wstring& capture) {
+void HistoryIndex::remember(const std::wstring& capture, const std::wstring& app) {
     if (path_.empty()) return;
     load();
     LimitPathList(saved_, capture, SavedLimit);
+    if (!capture.empty() && capture.size() <= 1024 && capture.find_first_of(L"\r\n\t") == capture.npos &&
+        !app.empty() && app.size() <= 128 && app.find_first_of(L"\r\n\t") == app.npos) {
+        auto key = ApplicationKey(capture);
+        if (applications_.count(key)) {
+            const auto stale = std::find(applicationOrder_.begin(), applicationOrder_.end(), key);
+            if (stale != applicationOrder_.end()) applicationOrder_.erase(stale);
+        } else if (applications_.size() >= ApplicationLimit) {
+            applications_.erase(applicationOrder_.front());
+            applicationOrder_.pop_front();
+        }
+        applications_[key] = app;
+        applicationOrder_.push_back(std::move(key));
+    }
     dirty_ = true;
+}
+
+std::wstring HistoryIndex::application(const std::wstring& capture) {
+    load();
+    const auto found = applications_.find(ApplicationKey(capture));
+    if (found != applications_.end()) return found->second;
+    const auto name = capture.substr(capture.find_last_of(L"\\/") + 1);
+    const auto dot = name.find_last_of(L'.'), sep = name.find_last_of(L'_');
+    constexpr wchar_t alphabet[] = L"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    if (dot != name.npos && sep != name.npos && sep > 0 && dot == sep + 9 &&
+        name.substr(sep + 1, 8).find_first_not_of(alphabet) == name.npos) return name.substr(0, sep);
+    return {};
 }
 
 bool HistoryIndex::flush() {
@@ -137,6 +200,7 @@ bool HistoryIndex::flush() {
     std::wstring data = L"\ufeff";
     for (const auto& path : favorites_) data += L"F\t" + path + L"\n";
     for (const auto& path : saved_) data += L"R\t" + path + L"\n";
+    for (const auto& path : applicationOrder_) data += L"A\t" + applications_.at(path) + L"\t" + path + L"\n";
     const auto temporary = path_ + L".tmp";
     const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -490,7 +554,8 @@ struct HistoryDialog {
     std::shared_ptr<Scan> scan;
     HistorySelection result;
     Image preview;
-    std::vector<std::wstring> rows, search;
+    std::vector<std::wstring> rows, search, apps;
+    std::vector<std::wstring> appFilters;
     bool scanFailed = false;
     const HistoryLink& link;
     const HistoryCopy& copy;
@@ -558,12 +623,17 @@ struct HistoryDialog {
         wchar_t query[256]{};
         GetDlgItemTextW(window, IDC_HISTORY_SEARCH, query, std::size(query));
         const auto needle = SearchText(query);
+        const auto app = SendDlgItemMessageW(window, IDC_HISTORY_APP, CB_GETCURSEL, 0, 0);
+        const auto period = LocalPeriod(int(SendDlgItemMessageW(window, IDC_HISTORY_PERIOD, CB_GETCURSEL, 0, 0)));
         const bool pinsOnly = IsDlgButtonChecked(window, IDC_HISTORY_ONLY) == BST_CHECKED;
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         SendMessageW(list, LB_RESETCONTENT, 0, 0);
         int selected = 0;
         for (std::size_t i = 0; i < rows.size(); ++i) {
             const auto& entry = scan->entries[i];
+            if ((app == 1 && !apps[i].empty()) ||
+                (app >= 2 && std::size_t(app - 2) < appFilters.size() && apps[i] != appFilters[app - 2]) ||
+                !InPeriod(entry.stamp.modified, period)) continue;
             if (!needle.empty() && search[i].find(needle) == search[i].npos &&
                 !scan->text.contains(entry, needle)) continue;
             const auto& path = entry.path;
@@ -593,12 +663,31 @@ struct HistoryDialog {
     void indexRows(HWND window) {
         rows.clear();
         search.clear();
+        apps.clear();
+        std::map<std::wstring, std::wstring> labels;
         for (const auto& entry : scan->entries) {
             const auto name = entry.path.substr(entry.path.find_last_of(L"\\/") + 1);
             const auto date = DateLabel(entry.stamp.modified);
             rows.push_back(date + L"  ·  " + name);
-            search.push_back(SearchText(entry.path + L" " + date));
+            const auto app = index.application(entry.path);
+            apps.push_back(SearchText(app));
+            if (!apps.back().empty()) labels.try_emplace(apps.back(), app);
+            search.push_back(SearchText(entry.path + L" " + date + L" " + app));
         }
+        const auto control = GetDlgItem(window, IDC_HISTORY_APP);
+        const auto row = SendMessageW(control, CB_GETCURSEL, 0, 0);
+        const auto previous = row >= 2 && std::size_t(row - 2) < appFilters.size() ? appFilters[row - 2] : std::wstring{};
+        appFilters.clear();
+        SendMessageW(control, CB_RESETCONTENT, 0, 0);
+        for (const auto* label : {L"All applications", L"Unknown application"})
+            SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(label)));
+        LRESULT selected = row == 1 ? 1 : 0;
+        for (const auto& [key, label] : labels) {
+            appFilters.push_back(key);
+            const auto item = SendMessageW(control, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            if (key == previous) selected = item;
+        }
+        SendMessageW(control, CB_SETCURSEL, selected, 0);
         fill(window);
     }
     void startOcr(HWND window) {
@@ -632,7 +721,7 @@ struct HistoryDialog {
         }
         CloseHandle(thread);
         batch = std::move(task);
-        for (const int id : {IDC_HISTORY_SEARCH, IDC_HISTORY_ONLY, IDC_HISTORY_LIST, IDOK, IDC_HISTORY_COPY,
+        for (const int id : {IDC_HISTORY_SEARCH, IDC_HISTORY_ONLY, IDC_HISTORY_APP, IDC_HISTORY_PERIOD, IDC_HISTORY_LIST, IDOK, IDC_HISTORY_COPY,
              IDC_HISTORY_SHARE, IDC_HISTORY_LINK, IDC_HISTORY_REVEAL, IDC_HISTORY_PIN, IDC_HISTORY_BATCH,
              IDC_HISTORY_REPORT, IDC_HISTORY_COMBINE, IDC_HISTORY_TRASH, IDC_HISTORY_CLEAN, IDC_HISTORY_CLEAR_OCR})
             EnableWindow(GetDlgItem(window, id), FALSE);
@@ -664,7 +753,7 @@ struct HistoryDialog {
             status = Tr(L"Windows OCR failed. Check that an OCR language pack is installed.");
         if (closeAfterOcr && saved) { EndDialog(window, IDCANCEL); return; }
         closeAfterOcr = false;
-        for (const int id : {IDC_HISTORY_SEARCH, IDC_HISTORY_ONLY, IDC_HISTORY_LIST})
+        for (const int id : {IDC_HISTORY_SEARCH, IDC_HISTORY_ONLY, IDC_HISTORY_APP, IDC_HISTORY_PERIOD, IDC_HISTORY_LIST})
             EnableWindow(GetDlgItem(window, id), TRUE);
         SetDlgItemTextW(window, IDC_HISTORY_OCR, Tr(L"Index text"));
         fill(window);
@@ -729,7 +818,13 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
              {IDC_HISTORY_BIN, L"Open Recycle Bin"}, {IDC_HISTORY_CLEAR_OCR, L"Clear text index…"}})
             SetDlgItemTextW(window, id, Tr(label));
         SendDlgItemMessageW(window, IDC_HISTORY_SEARCH, EM_SETLIMITTEXT, 255, 0);
+        for (const auto* label : {L"Any time", L"Today", L"Last 7 days", L"Last 30 days"})
+            SendDlgItemMessageW(window, IDC_HISTORY_PERIOD, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(label)));
+        SendDlgItemMessageW(window, IDC_HISTORY_PERIOD, CB_SETCURSEL, 0, 0);
         state.theme.apply(window, state.appearance);
+        for (const auto* label : {L"All applications", L"Unknown application"})
+            SendDlgItemMessageW(window, IDC_HISTORY_APP, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(label)));
+        SendDlgItemMessageW(window, IDC_HISTORY_APP, CB_SETCURSEL, 0, 0);
         state.fill(window);
         SetTimer(window, ScanTimer, 60, nullptr);
         return TRUE;
@@ -793,7 +888,8 @@ INT_PTR CALLBACK HistoryProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             }
             return TRUE;
         }
-        if ((id == IDC_HISTORY_SEARCH && HIWORD(wparam) == EN_CHANGE) || id == IDC_HISTORY_ONLY) {
+        if ((id == IDC_HISTORY_SEARCH && HIWORD(wparam) == EN_CHANGE) || id == IDC_HISTORY_ONLY ||
+            ((id == IDC_HISTORY_APP || id == IDC_HISTORY_PERIOD) && HIWORD(wparam) == CBN_SELCHANGE)) {
             state->fill(window);
             return TRUE;
         }
@@ -865,7 +961,7 @@ HistorySelection ShowCaptureHistory(HWND owner, const Appearance& appearance, Hi
     scan->textPath = index.textPath();
     auto* payload = new std::shared_ptr<Scan>(scan);
     const HANDLE thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, ScanThread, payload, 0, nullptr));
-    HistoryDialog state{appearance, index, {}, scan, {}, {}, {}, {}, !thread, link, copy, copyLink, memoryMiB, language, {}, false};
+    HistoryDialog state{appearance, index, {}, scan, {}, {}, {}, {}, {}, {}, !thread, link, copy, copyLink, memoryMiB, language, {}, false};
     if (thread) CloseHandle(thread);
     else { delete payload; scan->done = true; }
     DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_HISTORY), owner, HistoryProc,

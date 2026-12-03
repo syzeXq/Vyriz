@@ -52,5 +52,15 @@ int wmain(int argc, wchar_t** argv) {
         std::string(marker, read).find("#1\r\n") != std::string::npos &&
         std::string(marker, read).find("#2\r\n") != std::string::npos;
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-    return Check(markers, "write both markers into a sidecar file") ? 0 : 1;
+    if (!Check(markers, "write both markers into a sidecar file")) return 1;
+    const auto trialFolder = JoinPath(folder, L"trial");
+    if (!Check(EnsureFolder(trialFolder) && recording.start(region, settings, trialFolder, error, true),
+               "start the recording trial with the packaged encoder")) return 1;
+    const auto deadline = GetTickCount64() + 15000;
+    while (!recording.finished() && GetTickCount64() < deadline) Sleep(100);
+    if (!Check(recording.finished(), "recording trial stops without a manual stop")) return 1;
+    const auto trial = recording.complete();
+    if (!Check(trial.saved && trial.frames > 0 && trial.measuredMs >= 8000 && trial.measuredMs <= 10000,
+               "parse measured frames and elapsed time from the trial")) return 1;
+    return Check(RemoveDirectoryW(trialFolder.c_str()), "trial deletes its video, progress and log files") ? 0 : 1;
 }

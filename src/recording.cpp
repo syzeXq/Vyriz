@@ -142,7 +142,7 @@ bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& se
     settings = std::move(selected);
     return true;
 }
-bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& folder,std::wstring& error) {
+bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& folder,std::wstring& error, bool trial) {
     if(active()) return false;
     error=Tr(L"Could not start recording.");
     const auto encoder = RecorderExecutable();
@@ -177,6 +177,8 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     destination_=stem+(s.codec==1?L".mov":L".mp4");
     temporary_=stem+L".recording";
     log_=stem+L".log";
+    trial_ = trial;
+    progress_ = trial ? stem + L".progress" : std::wstring{};
     const auto n=[](int i){return std::to_wstring(i);};
     std::vector<std::wstring> args{encoder,L"-hide_banner",L"-loglevel",L"error",L"-n",L"-stdin",
         L"-filter_threads",L"1",L"-thread_queue_size",L"2",L"-f",L"gdigrab",L"-draw_mouse",s.cursor?L"1":L"0",
@@ -191,7 +193,8 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     if(s.codec==1) args.insert(args.end(),{L"-q:v",n(s.quality)});
     else args.insert(args.end(),{L"-b:v",n(s.bitrate)+L"k"});
     if(s.codec==3) args.insert(args.end(),{L"-hw_encoding",L"1"});
-    if(s.limitSeconds) args.insert(args.end(),{L"-t",n(s.limitSeconds)});
+    if (trial) args.insert(args.end(), {L"-progress", progress_, L"-stats_period", L"0.5"});
+    if (trial || s.limitSeconds) args.insert(args.end(), {L"-t", n(trial ? 10 : s.limitSeconds)});
     args.insert(args.end(),{L"-g",n(s.fps*2),L"-movflags",L"+frag_keyframe+empty_moov+default_base_moof",
         L"-f",s.codec==1?L"mov":L"mp4",temporary_});
     std::wstring command;
@@ -266,6 +269,25 @@ RecordingResult Recorder::complete(bool shuttingDown) {
     CloseHandle(job_);
     input_ = process_ = job_ = nullptr;
     WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (trial_) {
+        RecordingResult result;
+        const auto end = stoppedAt_ ? stoppedAt_ : GetTickCount64();
+        result.measuredMs = static_cast<int>(std::clamp<ULONGLONG>(end - startedAt_, 1, 10000));
+        if (FILE* file = _wfopen(progress_.c_str(), L"rb")) {
+            char row[80]{};
+            for (int i = 0; i < 8192 && std::fgets(row, sizeof(row), file); ++i) {
+                int value = 0;
+                if (std::sscanf(row, "frame=%d", &value) == 1) result.frames = std::max(0, value);
+                if (std::sscanf(row, "drop_frames=%d", &value) == 1) result.dropped = std::max(0, value);
+            }
+            std::fclose(file);
+        }
+        result.saved = !status && result.frames > 0;
+        DeleteFileW(progress_.c_str());
+        DeleteFileW(temporary_.c_str());
+        DeleteFileW(log_.c_str());
+        return result;
+    }
     const bool hasData = GetFileAttributesExW(temporary_.c_str(), GetFileExInfoStandard, &data) &&
                          (data.nFileSizeHigh || data.nFileSizeLow > 256);
     if (!status && hasData && MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH)) {

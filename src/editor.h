@@ -4,15 +4,15 @@
 #include "appearance.h"
 #include <memory>
 
-enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick, Exact, ReadText, ReviewSensitive, Lens };
-enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record, ReviewSensitive, Lens, SharePreview, Share, LocalCapture };
+enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick, Exact, ReadText, ReviewSensitive, Lens, DeferShare };
+enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record, ReviewSensitive, Lens, SharePreview, Share, LocalCapture, BindRegion, DeferShare };
 struct EditorInput {
     std::wstring file;
     bool picture = false;
     RECT screenRegion{};
     std::wstring outputLabel;
     RECT captureBounds{};
-    bool previewShare = false, localOnly = false, pinResult = false;
+    bool previewShare = false, localOnly = false, pinResult = false, bindResult = false;
 };
 using EditorCallback = void (*)(EditorResult, Image, RECT);
 

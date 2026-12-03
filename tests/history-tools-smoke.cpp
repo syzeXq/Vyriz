@@ -142,6 +142,13 @@ void Search(HWND history, const wchar_t* query, int count) {
           "search returns the expected number of captures");
 }
 
+void Filter(HWND history, int id, int row, int count) {
+    SendDlgItemMessageW(history, id, CB_SETCURSEL, row, 0);
+    SendMessageW(history, WM_COMMAND, MAKEWPARAM(id, CBN_SELCHANGE), 0);
+    Check(WaitFor([&] { return SendDlgItemMessageW(history, IDC_HISTORY_LIST, LB_GETCOUNT, 0, 0) == count; }),
+          "filter returns the expected number of captures");
+}
+
 HWND CleanupPreview(HWND history, const std::wstring& wanted) {
     PostMessageW(history, WM_COMMAND, IDC_HISTORY_CLEAN, 0);
     const auto confirmation = Await(L"#32770", L"Review files for the Recycle Bin");
@@ -175,8 +182,28 @@ int wmain(int argc, wchar_t** argv) {
     MakeScreenshot(payload, L"MEETING NOTES");
     MakeScreenshot(favorite, L"DIFFERENT TEXT");
 
+    const auto index = std::wstring(L"\ufeffA\tBrowser\t") + payload + L"\nA\tNotes\t" + favorite + L"\n";
+    Write(profile + L"\\settings.ini.history", index.data(), static_cast<DWORD>(index.size() * sizeof(wchar_t)));
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER stamp{};
+    stamp.LowPart = now.dwLowDateTime;
+    stamp.HighPart = now.dwHighDateTime;
+    stamp.QuadPart -= 14ULL * 86400 * 10000000;
+    const FILETIME older{stamp.LowPart, stamp.HighPart};
+    const auto old = CreateFileW(favorite.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(old != INVALID_HANDLE_VALUE && SetFileTime(old, nullptr, nullptr, &older), "age a history fixture");
+    CloseHandle(old);
+
     auto tray = Launch(argv[1]);
     auto history = OpenHistory(tray);
+    Check(SendDlgItemMessageW(history, IDC_HISTORY_APP, CB_GETCOUNT, 0, 0) == 4,
+          "history lists both stored applications");
+    Filter(history, IDC_HISTORY_APP, 3, 1);
+    Filter(history, IDC_HISTORY_PERIOD, 2, 0);
+    Filter(history, IDC_HISTORY_APP, 0, 1);
+    Filter(history, IDC_HISTORY_PERIOD, 0, 2);
     Select(history, L"Keep-Favorite");
     SendMessageW(history, WM_COMMAND, IDC_HISTORY_PIN, 0);
     Select(history, L"Recycle-Fixture");
@@ -189,6 +216,9 @@ int wmain(int argc, wchar_t** argv) {
         tray = Launch(argv[1]);
         history = OpenHistory(tray);
         Search(history, L"meeting", 1);
+        Filter(history, IDC_HISTORY_APP, 3, 0);
+        Filter(history, IDC_HISTORY_APP, 2, 1);
+        Filter(history, IDC_HISTORY_APP, 0, 1);
         Search(history, L"irrelevant phrase", 0);
         Search(history, L"", 2);
     }

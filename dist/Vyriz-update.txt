@@ -1,10 +1,12 @@
 VYRIZ-UPDATE-1
-4.13.0
-x86 @app Vyriz-x86.exe 1016832 8a36e211596fbfb74a49150632cbdf6050c21309613dfcdd4a98d84aa3af5cea
+4.14.0
+x86 @app Vyriz-x86.exe 1085440 54e8abe10d68861c22225a097b6f3758de4beba3aba7d41de4674bd0d2b6c0fc
 x86 recorder-x86.exe recorder-x86.exe 3722254 a8944075acc6afa87e1fbe4d8f39f04d82be66c1f3fbf636605268c6a8c2f77c
-x64 @app Vyriz-x64.exe 923136 eb2c349cb76f7e958d24ff2d16d5f91baed5927adb9e22d2db0586a91bc4cb72
+x64 @app Vyriz-x64.exe 990208 58d067efdf164034a1b77dbeab1dd2bab840696a45b1e8c9e65398d372a196e0
 x64 recorder-x64.exe recorder-x64.exe 3794944 94fadc64794f3f4f614a84f65fd4d9dccfbc8de7940104107a467ed3b3517262
 
-Index selected screenshots with Windows OCR and search their text across restarts.
-Recycle selected or visible captures after reviewing the file paths and total size.
-Favorites are protected. Open the Windows Recycle Bin from history to restore files.
+- Test your recording settings for 10 seconds and see actual FPS, estimated missing frames and encoder drops. Apply a lighter profile if needed.
+- Capture a screenshot to send later. The upload queue keeps local copies across restarts and asks before sending.
+- Bind a saved region to the active application window. It follows the window as you move or resize it, including across displays.
+- Filter capture history by application and date alongside OCR search and favorites.
+- Use the question-mark buttons in Settings and Advanced for explanations in English, Ukrainian and Russian.

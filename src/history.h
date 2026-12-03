@@ -6,6 +6,8 @@
 #include <functional>
 #include <atomic>
 #include <vector>
+#include <map>
+#include <deque>
 
 std::vector<CaptureEntry> CollectCaptureFiles(const std::vector<std::wstring>& folders,
     const std::vector<std::wstring>& known, std::size_t limit, const std::atomic<bool>* cancelled = nullptr);
@@ -14,7 +16,8 @@ class HistoryIndex {
 public:
     void setPath(std::wstring path);
     std::wstring textPath() const { return path_.empty() ? std::wstring{} : path_ + L".ocr"; }
-    void remember(const std::wstring& capture);
+    void remember(const std::wstring& capture, const std::wstring& app = {});
+    std::wstring application(const std::wstring& capture);
     bool flush();
     const std::vector<std::wstring>& saved();
     const std::vector<std::wstring>& favorites();
@@ -24,6 +27,8 @@ private:
     void load();
     std::wstring path_;
     std::vector<std::wstring> saved_, favorites_;
+    std::map<std::wstring, std::wstring> applications_;
+    std::deque<std::wstring> applicationOrder_;
     bool loaded_ = false, dirty_ = false;
 };
 

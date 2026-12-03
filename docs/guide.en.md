@@ -1,4 +1,4 @@
-# Vyriz 4.13.0 user guide
+# Vyriz 4.14.0 user guide
 
 ## Install and set up
 
@@ -242,3 +242,11 @@ While recording, press **Ctrl + Alt + M** or choose **Add recording marker** fro
 Open **Tray → Recent captures → Capture history**. Select up to 16 captures and click **Index text**. Vyriz recognizes them one at a time using the configured Windows OCR language. **Cancel OCR** stops the batch and retains completed entries. Type a word or phrase in the history search box to match recognized text alongside filenames, paths and dates. The local index remains available after restart and stores up to 1,000 entries with up to 2,048 characters each. Re-index a modified screenshot to search its latest text. **Clear text index** removes recognized text for all indexed captures.
 
 **Recycle selected** reviews the selected files. **Clean visible captures** reviews the capture list after applying your current search and filters. Both commands skip favorites and show the exact file paths and total size before asking you to confirm. Use **Open Recycle Bin** to restore files. Recycled captures are removed from the local text index. To find a restored image by its contents, index it again.
+
+## Recording test, deferred uploads and window-bound regions
+
+- **Test recording.** Open **Tray → Tools → Test recording (10 seconds)** and select the area you want to record. Move or scroll as you would in a real recording. The results show the measured and configured FPS, estimated missing frames and drops reported by the encoder. If offered, apply the lighter profile and retest. The test discards the temporary video.
+- **Upload later.** Use **Tray → Tools → Capture to upload later** to store a screenshot locally, even with automatic uploads enabled. In **Tools → Upload queue** or **Settings → Upload → Upload queue**, select a saved item and choose **Send saved upload** or **Remove saved upload**. Confirm the host when you send it. You can also select a failed upload and choose **Save for later**. The local queue survives a restart and holds eight images of up to 32 MiB each. If a saved upload fails, it returns to the deferred queue.
+- **Follow a window.** Activate the target window, then open **Capture modes → Bind region to active window**. Draw a region inside the window, choose one of the three saved slots and optionally name it. To reuse it, activate a window from the same application and run the saved region command from the tray or its assigned hotkey. Vyriz uses the same relative position and size inside the window after it moves or resizes. Keep the selected area visible on the desktop.
+- **Filter history.** In **Capture history**, choose an application and a period. These filters combine with favorites, filename and OCR text search. Older captures with the standard filename format may already show an app. For other older files, use **Unknown application**. Date filters use the file's last-modified date.
+- **Settings help.** Select **?** next to a setting for an explanation of how to use it and what it affects. Look for it in Capture, Image, Appearance, Highlight, Upload, Displays and Advanced.

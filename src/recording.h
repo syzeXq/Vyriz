@@ -16,10 +16,11 @@ struct RecordingResult {
     std::wstring file, details;
     bool saved = false;
     bool markerError = false;
+    int frames = 0, dropped = 0, measuredMs = 0;
 };
 class Recorder {
 public:
-    bool start(RECT region,const VideoSettings& settings,const std::wstring& folder,std::wstring& error);
+    bool start(RECT region,const VideoSettings& settings,const std::wstring& folder,std::wstring& error, bool trial = false);
     bool active() const { return process_!=nullptr; }
     bool finished() const;
     void requestStop();
@@ -31,7 +32,8 @@ public:
 private:
     HANDLE process_ = nullptr, input_ = nullptr, job_ = nullptr;
     ULONGLONG startedAt_ = 0, stoppedAt_ = 0;
-    std::wstring temporary_, destination_, log_;
+    std::wstring temporary_, destination_, log_, progress_;
+    bool trial_ = false;
     std::vector<ULONGLONG> markers_;
 };
 
