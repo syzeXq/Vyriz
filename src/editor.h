@@ -19,6 +19,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
                 const AdvancedOptions& options, EditorCallback callback, const EditorInput& input = {}, Image document = {});
 void FocusEditor();
 void RefreshEditorDisplay();
+void SetEditorDraftPath(const std::wstring& path);
 void CloseEditor();
 bool IsEditorOpen();
 HWND GetEditorWindow();

@@ -4,10 +4,15 @@
 #include "highlight.h"
 #include <array>
 
+enum class ProfileSharing { Inherit, Local, Share };
+
 struct CaptureProfile {
     bool copy = true, save = true;
     std::wstring folder;
     ExportOptions output;
+    std::wstring name{};
+    ProfileSharing sharing = ProfileSharing::Inherit;
+    bool ocr = false;
 };
 
 struct AdvancedOptions {
@@ -19,7 +24,8 @@ struct AdvancedOptions {
     int folderLayout = 1;
     std::wstring filename = L"{app}_{random}";
     std::wstring toolbar;
-    std::array<CaptureProfile, 2> profiles{{{true, false, {}, {}}, {false, true, {}, {ImageFormat::Jpeg, 95}}}};
+    std::array<CaptureProfile, 3> profiles{{{true, false, {}, {}},
+        {false, true, {}, {ImageFormat::Jpeg, 95}}, {true, true, {}, {}, {}, ProfileSharing::Local}}};
 };
 
 std::wstring PickPath(HWND owner, bool save, const wchar_t* filter, const wchar_t* extension,

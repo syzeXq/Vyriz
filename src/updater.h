@@ -8,7 +8,7 @@
 #include <vector>
 
 #ifndef VYRIZ_CURRENT_VERSION
-#define VYRIZ_CURRENT_VERSION L"4.9.3"
+#define VYRIZ_CURRENT_VERSION L"4.10.0"
 #endif
 inline constexpr wchar_t VyrizVersion[] = VYRIZ_CURRENT_VERSION;
 

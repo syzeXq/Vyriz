@@ -1,4 +1,4 @@
-# Vyriz 4.9.3 user guide
+# Vyriz 4.10.0 user guide
 
 ## Install and set up
 
@@ -20,7 +20,9 @@ The selection outline alternates two configurable colors. Use **Settings → Hig
 
 Open **Settings → Upload**, select **BasePic** or **Kappa**, and enable **Automatically upload screenshots**. The option starts off. Both services are free without an account. BasePic accepts up to 50 MB and Kappa up to 100 MiB per image. Vyriz copies the newest verified direct link when the clipboard stays unchanged. PNG and JPEG upload as saved. A separate PNG is prepared for BMP or TIFF, while your local file keeps the selected format.
 
-Open **Tray → Tools → Recent uploads** to open an image in the browser or copy its link. For BasePic, choose **Delete uploaded image**. For Kappa, copy and open the deletion link. The menu holds the last eight successful uploads in the current session. Anyone with the direct link can view the image.
+Use **Ctrl + Alt + U** or **Tray → Tools → Capture and share** to upload a single selected region. The shortcut works with automatic uploads off. The browser link is copied if the clipboard is still available. Change the shortcut under **Settings → Hotkeys**.
+
+Use **Tray → Tools → Recent uploads** to open an image or copy its link. The last 20 links remain available after restart. Choose **Delete uploaded image** for BasePic or copy and open the deletion link for Kappa. Anyone with the direct link can view the image. If an upload fails, open **Tools → Retry last upload** during the same session and choose BasePic or Kappa. Vyriz reuses the same image and keeps your default host setting.
 
 ## Update Vyriz
 
@@ -55,7 +57,13 @@ In **Settings → Highlight**, toggle the feature, include native Windows contro
 
 Enter multiple shortcuts separated by commas, for example `Ctrl+F9, Ctrl+Shift+F9`. Leave a field blank to disable its shortcut. The capture mode remains in the tray menu. The six default modes are configured under **Capture**. The three additional modes are under **Advanced**.
 
-The main settings are profile 1. In **Advanced → Capture profiles**, choose profile 2 or 3 and set its clipboard, save, folder, format and JPEG options. Blank profile folders inherit the main folder. Add `@2` or `@3` after a shortcut, for example `Ctrl+F9@2`, to use that profile for the capture. Profile 2 starts as copy only. Profile 3 starts as save-only JPEG at quality 95. If Windows reserves **Print Screen**, free it in the Windows keyboard settings or assign another shortcut in Vyriz.
+Open **Settings → Advanced → Capture profiles** to configure **Chat (@2)**, **Documents (@3)** or **Work (@4)**. Each has a name, clipboard and file actions, a folder, an image format and JPEG quality. Under **Sharing**, choose **Follow upload settings**, **Local only** or **Upload to the selected host**. Enable **Recognize text instead (OCR)** for a capture that opens OCR results in place of normal image output. A blank folder inherits the main folder. Assign a hotkey with **Settings → Hotkeys → Record shortcut**, or enter it manually, for example `Ctrl+F9@4`. An unmarked shortcut uses your main settings.
+
+Hold **Shift** while drawing a capture region to keep it on screen after releasing the mouse button. Use the arrow keys to move it one pixel, **Shift + arrows** to resize, or **F2** to enter width and height. **Enter** confirms and **Esc** returns to region selection.
+
+### Recovering an editor draft
+
+Vyriz keeps one local draft with editable layers, saved after a short pause in editing or when you close the editor. Reopen it from **Tray → Tools → Recover editor draft** after a crash or restart. If you no longer need it, choose **Discard editor draft**. The automatic draft uses up to 48 MiB of canvas and layer data, subject to the editor memory limit. For larger work, use **Save editable project**.
 
 ### Scrolling capture
 

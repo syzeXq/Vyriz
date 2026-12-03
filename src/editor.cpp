@@ -7,6 +7,7 @@
 #include <windowsx.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <process.h>
 #include <unordered_set>
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,9 @@ namespace {
 
 constexpr wchar_t EditorClass[] = L"Kadr.Editor";
 constexpr UINT_PTR MeasureTimer = 1;
+constexpr UINT_PTR DraftTimer = 2;
+constexpr UINT DraftDelayMs = 2600;
+std::wstring editorDraftPath;
 constexpr int PixelGridZoom = 600;
 std::vector<COLORREF> recentColors;
 
@@ -689,6 +693,20 @@ bool SaveProject(const std::wstring& path, Image& background, RECT crop, const s
     return false;
 }
 
+struct DraftSnapshot {
+    std::wstring path;
+    Image* original;
+    RECT crop;
+    std::vector<Layer> layers;
+    bool saved = false;
+};
+
+unsigned __stdcall DraftWorker(void* data) {
+    auto& draft = *static_cast<DraftSnapshot*>(data);
+    draft.saved = SaveProject(draft.path, *draft.original, draft.crop, draft.layers);
+    return 0;
+}
+
 bool ReadProject(const std::wstring& path, Image& background, RECT& crop, std::vector<Layer>& layers, int memoryMiB) {
     ProjectFile file(path, false);
     char magic[sizeof(ProjectMagic)]{};
@@ -787,9 +805,72 @@ struct Editor {
     SIZE measured{};
     bool measurePending = false;
     Mark active{};
+    bool adjustingSelection = false, refineDrag = false;
+    bool draftDirty = false, ownsDraft = false;
+    HANDLE draftThread = nullptr;
+    std::unique_ptr<DraftSnapshot> draftSnapshot;
 
-    ~Editor() { if (font) DeleteObject(font); }
+    void scheduleDraft() {
+        if (editorDraftPath.empty() || (mode != Mode::Inline && mode != Mode::After)) return;
+        draftDirty = true;
+        SetTimer(hwnd, DraftTimer, DraftDelayMs, nullptr);
+    }
+
+    void completeDraft() {
+        if (!draftThread) return;
+        WaitForSingleObject(draftThread, INFINITE);
+        CloseHandle(draftThread);
+        draftThread = nullptr;
+        ownsDraft = ownsDraft || draftSnapshot->saved;
+        draftSnapshot.reset();
+    }
+
+    void saveDraft(bool exiting = false) {
+        KillTimer(hwnd, DraftTimer);
+        if (draftThread) {
+            if (!exiting && WaitForSingleObject(draftThread, 0) == WAIT_TIMEOUT) {
+                SetTimer(hwnd, DraftTimer, 500, nullptr);
+                return;
+            }
+            completeDraft();
+        }
+        if (!draftDirty) return;
+        draftDirty = false;
+        const auto limit = std::min<std::size_t>(48, options.memoryMiB) * 1024 * 1024;
+        if (original.bytes() > limit || trackedBytes(false) > limit - original.bytes()) return;
+        GdiFlush();
+        if (exiting) {
+            ownsDraft = SaveProject(editorDraftPath, original, baseCrop, layers) || ownsDraft;
+            return;
+        }
+        auto draft = std::make_unique<DraftSnapshot>();
+        draft->path = editorDraftPath;
+        // The source pixels are immutable while the editor is open. Wait before moving or freeing them.
+        draft->original = &original;
+        draft->crop = baseCrop;
+        draft->layers = layers;
+        draftThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, DraftWorker, draft.get(), 0, nullptr));
+        if (draftThread) {
+            draftSnapshot = std::move(draft);
+            SetTimer(hwnd, DraftTimer, 500, nullptr);
+        } else draftDirty = true;
+    }
+
+    ~Editor() {
+        completeDraft();
+        if (font) DeleteObject(font);
+    }
     int scale(int value) const { return MulDiv(value, dpi, 96); }
+
+    void setDpi(UINT value) {
+        dpi = std::clamp<int>(value, 96, 384);
+        if (font) DeleteObject(font);
+        const auto* face = toolbarResource.load(appearance.toolbarFont.file)
+            ? appearance.toolbarFont.face.c_str() : DefaultFont;
+        font = CreateFontW(-scale(13), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+    }
     bool hasTools() const { return !choosing; }
     RECT outputArea() const { return IsRectEmpty(&crop) ? original.bounds() : crop; }
     const Image& image() const { return rendered ? rendered : original; }
@@ -1016,7 +1097,7 @@ struct Editor {
             hint = Tr(L"Left-drag to open the editor. Esc cancels.");
         } else {
             title = Tr(L"Select a region to capture");
-            hint = Tr(L"Left-drag and release. Esc cancels.");
+            hint = Tr(L"Drag to capture · Hold Shift to refine");
         }
 
         if (pickingColor) hint = Tr(L"Click a pixel to pick its color · Esc cancels");
@@ -1042,7 +1123,8 @@ struct Editor {
         SetTextColor(dc, palette.muted);
         wchar_t caption[260]{};
         const bool showZoom = hasTools() && (windowed || zoom != 100);
-        if (!outputLabel.empty()) {
+        if (adjustingSelection) hint = Tr(L"Arrows move · Shift+arrows resize · F2 size · Enter confirms");
+        else if (!outputLabel.empty()) {
             if (showZoom) std::swprintf(caption, std::size(caption), L"%ls  ·  %d%%  ·  %ls",
                                         outputLabel.c_str(), zoom, hint);
             else std::swprintf(caption, std::size(caption), L"%ls  ·  %ls", outputLabel.c_str(), hint);
@@ -1073,7 +1155,7 @@ struct Editor {
             KillTimer(hwnd, MeasureTimer);
             measurePending = false;
         }
-        const RECT next = selecting ? meterRect() : RECT{};
+        const RECT next = selecting || adjustingSelection ? meterRect() : RECT{};
         const RECT dirty = Unite(shownMeter, next);
         shownMeter = next;
         measured = {Width(area), Height(area)};
@@ -1125,7 +1207,7 @@ struct Editor {
 
 
     void paintMeasurement(HDC dc, const RECT& invalid) const {
-        if (!selecting || IsRectEmpty(&shownMeter) ||
+        if ((!selecting && !adjustingSelection) || IsRectEmpty(&shownMeter) ||
             invalid.left >= shownMeter.right || invalid.right <= shownMeter.left ||
             invalid.top >= shownMeter.bottom || invalid.bottom <= shownMeter.top) return;
         const RECT& meter = shownMeter;
@@ -1308,7 +1390,7 @@ struct Editor {
             drawing = false;
             if (!IsLettering(active.tool)) commit();
         }
-        selecting = false;
+        selecting = adjustingSelection = false;
         area = {};
         loupeBox = {};
         updateMeasurement();
@@ -1380,9 +1462,9 @@ struct Editor {
 
         if (drawing) renderMark(dc, active);
         RECT guide = mode == Mode::Exact ? exactRegion : mode == Mode::WindowPick ? windowHighlight
-                                         : selecting ? area : crop;
+                                         : selecting || adjustingSelection ? area : crop;
         if (canHighlight() && !IsRectEmpty(&windowHighlight) &&
-            !selecting && !drawing && !manipulating && !panning && !originalPreview() && !pickingColor)
+            !selecting && !adjustingSelection && !drawing && !manipulating && !panning && !originalPreview() && !pickingColor)
             guide = windowHighlight;
         if (!IsRectEmpty(&guide)) {
             if (!highlightPainter) highlightPainter.emplace(options.highlight);
@@ -1404,6 +1486,7 @@ struct Editor {
     void finish(EditorResult result, RECT box = {}) {
         if (!hwnd || finishing) return;
         finishing = true;
+        completeDraft();
         const RECT desktop = DesktopBounds();
         if (!project && !EqualRect(&desktop, &desktopAtOpen)) result = EditorResult::Cancelled;
         Image output;
@@ -1421,6 +1504,11 @@ struct Editor {
         if (result == EditorResult::Record || result == EditorResult::Scroll || (result == EditorResult::Captured && !project))
             OffsetRect(&screenBox, screen.left, screen.top);
         else if (project) screenBox = {};
+        if (result == EditorResult::Cancelled || result == EditorResult::Failed) saveDraft(true);
+        else {
+            KillTimer(hwnd, DraftTimer);
+            if (ownsDraft) DeleteFileW(editorDraftPath.c_str());
+        }
         auto complete = callback;
         HWND previous = previousForeground;
         DestroyWindow(hwnd);
@@ -1462,6 +1550,7 @@ struct Editor {
     void recordChanges(Transaction changes) {
         history.resize(index);
         applyTransaction(changes, true);
+        scheduleDraft();
         for (const auto& change : changes) {
             const auto& mark = change.after;
             if (!mark) continue;
@@ -2072,6 +2161,7 @@ struct Editor {
             if (index) {
                 selectLayer(NoLayer);
                 applyTransaction(history[--index], false);
+                scheduleDraft();
                 rebuild();
             }
             break;
@@ -2079,6 +2169,7 @@ struct Editor {
             if (index < history.size()) {
                 selectLayer(NoLayer);
                 applyTransaction(history[index++], true);
+                scheduleDraft();
                 rebuild();
             }
             break;
@@ -2108,8 +2199,9 @@ struct Editor {
                 std::clamp(p.y, bounds.top, bounds.bottom - 1)};
     }
 
-    void down(POINT point, bool right) {
+    void down(POINT point, bool right, bool shift) {
         if (panning || selecting || drawing || manipulating || mode == Mode::Exact) return;
+        if (adjustingSelection) clearAdjustingSelection();
         if (!right && (GetKeyState(VK_SPACE) & 0x8000)) {
             beginPan(point);
             return;
@@ -2158,6 +2250,7 @@ struct Editor {
             if (selected != NoLayer) invalidateElement(selectedBounds);
             selecting = true;
             selectingWithRight = right;
+            refineDrag = shift;
             anchor = limit(point);
             area = Normalized(anchor, anchor);
             SetCapture(hwnd);
@@ -2194,6 +2287,7 @@ struct Editor {
     }
 
     void move(POINT point) {
+        if (adjustingSelection) return;
         if (panning) {
             viewport = {panOrigin.x + panAnchor.x - point.x, panOrigin.y + panAnchor.y - point.y};
             updateViewport();
@@ -2275,7 +2369,66 @@ struct Editor {
         }
     }
 
-    void up(POINT point, bool right) {
+    void clearAdjustingSelection() {
+        adjustingSelection = false;
+        redrawCanvas(area);
+        area = {};
+        updateMeasurement();
+        InvalidateRect(hwnd, &footer, FALSE);
+    }
+
+    void adjustRegion(WPARAM key) {
+        const bool resize = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const RECT before = area;
+        const LONG dx = key == VK_LEFT ? -1 : key == VK_RIGHT ? 1 : 0;
+        const LONG dy = key == VK_UP ? -1 : key == VK_DOWN ? 1 : 0;
+        if (resize) {
+            area.right = std::clamp<LONG>(area.right + dx, area.left + 2, original.width);
+            area.bottom = std::clamp<LONG>(area.bottom + dy, area.top + 2, original.height);
+        } else OffsetRect(&area, std::clamp<LONG>(dx, -area.left, original.width - area.right),
+                          std::clamp<LONG>(dy, -area.top, original.height - area.bottom));
+        if (EqualRect(&before, &area)) return;
+        anchor = {area.left, area.top};
+        redrawCanvas(Unite(before, area));
+        updateMeasurement();
+    }
+
+    void editSelectionSize() {
+        std::vector<InputField> fields{
+            {L"Width", std::to_wstring(Width(area)), {}},
+            {L"Height", std::to_wstring(Height(area)), {}},
+        };
+        if (!EditFields(hwnd, appearance, L"Selection size", fields) || !hwnd || !adjustingSelection) return;
+        const RECT before = area;
+        area.right = area.left + FieldNumber(fields[0].value, 2, original.width - area.left, Width(area));
+        area.bottom = area.top + FieldNumber(fields[1].value, 2, original.height - area.top, Height(area));
+        anchor = {area.left, area.top};
+        redrawCanvas(Unite(before, area));
+        updateMeasurement();
+    }
+
+    void acceptRegion(RECT chosen) {
+        if (mode == Mode::After && choosing) {
+            crop = baseCrop = chosen;
+            choosing = false;
+            tool = Tool::Pen;
+            scheduleDraft();
+            layout();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+        if (mode == Mode::Scroll && (Width(chosen) < 64 || Height(chosen) < 64)) {
+            MessageBoxW(hwnd, Tr(L"Select a region of at least 64 × 64 pixels for scrolling capture."), L"Vyriz",
+                        MB_OK | MB_ICONINFORMATION);
+            if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
+        finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
+               : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
+               : mode == Mode::Lens ? EditorResult::Lens : EditorResult::Captured, chosen);
+    }
+
+    void up(POINT point, bool right, bool shift) {
         if (panning) {
             if (!right) {
                 move(point);
@@ -2295,28 +2448,19 @@ struct Editor {
             const bool click = right && !exceededClickSlop && !IsRectEmpty(&clickTarget);
             const RECT chosen = click ? clickTarget : area;
             clickTarget = {};
-            area = {};
             if ((right && !rightButton && !click) || Width(chosen) < 2 || Height(chosen) < 2) {
+                area = {};
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return;
             }
-            if (mode == Mode::After && choosing) {
-                crop = baseCrop = chosen;
-                choosing = false;
-                tool = Tool::Pen;
-                layout();
-                InvalidateRect(hwnd, nullptr, FALSE);
+            if (!click && (refineDrag || shift)) {
+                adjustingSelection = true;
+                updateMeasurement();
+                InvalidateRect(hwnd, &footer, FALSE);
                 return;
             }
-            if (mode == Mode::Scroll && (Width(chosen) < 64 || Height(chosen) < 64)) {
-                MessageBoxW(hwnd, Tr(L"Select a region of at least 64 × 64 pixels for scrolling capture."), L"Vyriz",
-                            MB_OK | MB_ICONINFORMATION);
-                if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
-                return;
-            }
-            finish(mode == Mode::Scroll ? EditorResult::Scroll : mode == Mode::Recording ? EditorResult::Record
-                   : mode == Mode::ReadText ? EditorResult::Ocr : mode == Mode::ReviewSensitive ? EditorResult::ReviewSensitive
-                   : mode == Mode::Lens ? EditorResult::Lens : EditorResult::Captured, chosen);
+            area = {};
+            acceptRegion(chosen);
         } else if (drawing && !right) {
             move(point);
             drawing = false;
@@ -2360,8 +2504,8 @@ BOOL CALLBACK CollectWindow(HWND window, LPARAM data) {
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked)
         return TRUE;
     RECT region{}, visible{};
-    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &region, sizeof(region))))
-        GetWindowRect(window, &region);
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &region, sizeof(region))) ||
+        IsRectEmpty(&region)) GetWindowRect(window, &region);
     if (!IntersectRect(&visible, &region, &state.screen) || Width(visible) <= 4 || Height(visible) <= 4)
         return TRUE;
     OffsetRect(&visible, -state.screen.left, -state.screen.top);
@@ -2387,6 +2531,15 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     switch (message) {
     case WM_SIZE: if (state->windowed) state->resizeViewport(); return 0;
+    case WM_DPICHANGED:
+        if (state->windowed) {
+            const auto& placement = *reinterpret_cast<const RECT*>(lparam);
+            state->setDpi(HIWORD(wparam));
+            SetWindowPos(hwnd, nullptr, placement.left, placement.top, Width(placement), Height(placement),
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            state->resizeViewport();
+        }
+        return 0;
     case WM_HSCROLL: state->scrollViewport(SB_HORZ, LOWORD(wparam)); return 0;
     case WM_VSCROLL: state->scrollViewport(SB_VERT, LOWORD(wparam)); return 0;
     case WM_MOUSEWHEEL:
@@ -2407,6 +2560,7 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_MOUSEMOVE: state->move(point); return 0;
     case WM_TIMER:
         if (wparam == MeasureTimer) { state->updateMeasurement(); return 0; }
+        if (wparam == DraftTimer) { state->saveDraft(); return 0; }
         break;
     case WM_LBUTTONDBLCLK:
         if (!state->originalPreview() && !state->pickingColor && state->editText(state->canvasPoint(point))) return 0;
@@ -2414,10 +2568,10 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN:
     case WM_RBUTTONDBLCLK:
-        state->down(point, message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK);
+        state->down(point, message == WM_RBUTTONDOWN || message == WM_RBUTTONDBLCLK, (wparam & MK_SHIFT) != 0);
         return 0;
     case WM_LBUTTONUP:
-    case WM_RBUTTONUP: state->up(point, message == WM_RBUTTONUP); return 0;
+    case WM_RBUTTONUP: state->up(point, message == WM_RBUTTONUP, (wparam & MK_SHIFT) != 0); return 0;
     case WM_CAPTURECHANGED:
         state->panning = false;
         state->cancelManipulation();
@@ -2455,6 +2609,17 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
         if (wparam == 'O') { state->holdOriginal(false); return 0; }
         break;
     case WM_KEYDOWN:
+        if (state->adjustingSelection) {
+            if (wparam >= VK_LEFT && wparam <= VK_DOWN) state->adjustRegion(wparam);
+            if (wparam == VK_ESCAPE) state->clearAdjustingSelection();
+            if (wparam == VK_F2) state->editSelectionSize();
+            if (wparam == VK_RETURN) {
+                const auto chosen = state->area;
+                state->clearAdjustingSelection();
+                state->acceptRegion(chosen);
+            }
+            return 0;
+        }
         if (wparam == VK_ESCAPE) {
             if (state->pickingColor) { state->setColorPicker(false); return 0; }
             if (state->showingOriginal) { state->toggleOriginal(); return 0; }
@@ -2545,6 +2710,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->options = options;
     state->appearance = appearance;
     state->project = !input.file.empty() || bool(document);
+    state->ownsDraft = !editorDraftPath.empty() && input.file == editorDraftPath;
     state->outputLabel = input.outputLabel;
     if (document) {
         state->original = std::move(document);
@@ -2588,11 +2754,15 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     GetCursorPos(&cursor);
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
-    if (GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor))
+    auto toolbarMonitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    if (GetMonitorInfoW(toolbarMonitor, &monitor))
         state->monitor = monitor.rcMonitor;
     else
         state->monitor = state->screen;
-    if (!IntersectRect(&state->monitor, &state->monitor, &state->screen)) state->monitor = state->screen;
+    if (!IntersectRect(&state->monitor, &state->monitor, &state->screen)) {
+        state->monitor = state->screen;
+        toolbarMonitor = MonitorFromRect(&state->screen, MONITOR_DEFAULTTONEAREST);
+    }
     OffsetRect(&state->monitor, -state->screen.left, -state->screen.top);
     if (state->project) {
         RECT bounds = state->original.bounds();
@@ -2634,28 +2804,35 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
         state->finish(EditorResult::Cancelled);
         return;
     }
-    using DpiFunction = UINT (WINAPI*)(HWND);
-    FARPROC findDpi = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
-    DpiFunction dpiForWindow = nullptr;
-    static_assert(sizeof(findDpi) == sizeof(dpiForWindow));
-    std::memcpy(&dpiForWindow, &findDpi, sizeof(findDpi));
-    if (dpiForWindow) {
-        state->dpi = std::clamp<int>(dpiForWindow(hwnd), 96, 192);
-    } else if (HDC dc = GetDC(hwnd)) {
-        state->dpi = std::clamp(GetDeviceCaps(dc, LOGPIXELSX), 96, 192);
-        ReleaseDC(hwnd, dc);
+    using WindowDpi = UINT (WINAPI*)(HWND);
+    auto address = GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+    WindowDpi windowDpi = nullptr;
+    static_assert(sizeof(address) == sizeof(windowDpi));
+    std::memcpy(&windowDpi, &address, sizeof(address));
+    UINT dpi = windowDpi ? windowDpi(hwnd) : 96;
+    if (!state->project && toolbarMonitor != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
+        using MonitorDpi = HRESULT (WINAPI*)(HMONITOR, int, UINT*, UINT*);
+        if (const auto library = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+            auto address = GetProcAddress(library, "GetDpiForMonitor");
+            MonitorDpi monitorDpi = nullptr;
+            static_assert(sizeof(address) == sizeof(monitorDpi));
+            std::memcpy(&monitorDpi, &address, sizeof(address));
+            UINT horizontal = dpi, vertical = dpi;
+            if (monitorDpi && SUCCEEDED(monitorDpi(toolbarMonitor, 0, &horizontal, &vertical))) dpi = horizontal;
+            FreeLibrary(library);
+        }
     }
-    const auto* face = state->toolbarResource.load(appearance.toolbarFont.file)
-        ? appearance.toolbarFont.face.c_str() : DefaultFont;
-    state->font = CreateFontW(-state->scale(13), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+    state->setDpi(state->project ? dpi : std::min(dpi, 192u));
     if (state->project) {
         state->windowed = true;
         state->positionDocumentWindow(state->documentTitle.c_str());
         state->fitCanvas();
     } else state->layout();
-    ShowWindow(hwnd, SW_SHOW);
+    if (state->windowed) ShowWindow(hwnd, SW_SHOW);
+    else {
+        // Raise the capture overlay above other topmost windows, even if Windows denies activation.
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    }
     if (!state->hwnd) return;
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
@@ -2666,8 +2843,11 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     UpdateWindow(hwnd);
 }
 
+void SetEditorDraftPath(const std::wstring& path) { editorDraftPath = path; }
+
 void CloseEditor() {
     if (auto state = editor) {
+        state->saveDraft(true);
         if (state->hwnd) DestroyWindow(state->hwnd);
     }
 }

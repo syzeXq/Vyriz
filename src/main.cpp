@@ -56,8 +56,10 @@ constexpr int FirstHotkey = 100;
 constexpr int KeysPerAction = 12;
 constexpr std::size_t ScrollLimit = 48u * 1024 * 1024;
 constexpr std::size_t UnsavedLimit = 64u * 1024 * 1024;
+constexpr std::size_t UploadHistoryLimit = 20;
+constexpr const wchar_t* ProfileNames[]{L"Chat", L"Documents", L"Work"};
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -88,6 +90,8 @@ constexpr ActionInfo Actions[]{
     {L"Drop an image…", L"DropImage", L"", 0},
     {L"Capture history…", L"History", L"", 0},
     {L"Search region with Google Lens…", L"Lens", L"Ctrl+Alt+G", IDC_LENS_HOTKEY},
+    {L"Capture and share", L"Share", L"Ctrl+Alt+U", IDC_SHARE_HOTKEY},
+    {L"Recover editor draft", L"Draft", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -213,7 +217,7 @@ struct SaveJob {
     UINT_PTR sequence = 0;
     std::uint64_t captureNumber = 0;
     DWORD clipboardSequence = 0;
-    bool saved = false, uploadOnly = false, lens = false;
+    bool saved = false, uploadOnly = false, lens = false, explicitShare = false;
     UINT_PTR uploadEpoch = 0;
     UploadProvider uploadProvider = UploadProvider::BasePic;
     DWORD error = 0;
@@ -229,7 +233,7 @@ struct UploadJob {
     HANDLE file = INVALID_HANDLE_VALUE;
     std::uint64_t captureNumber = 0;
     DWORD clipboardSequence = 0;
-    bool lens = false, jpeg = false;
+    bool lens = false, jpeg = false, explicitShare = false;
     UploadProvider provider = UploadProvider::BasePic;
     UploadedScreenshot result, removal;
     bool removed = false;
@@ -242,11 +246,7 @@ unsigned __stdcall UploadWorker(void* data) {
         static_cast<std::shared_ptr<UploadJob>*>(data));
     auto& task = **owner;
     if (!task.removal.link.empty()) task.removed = DeleteBasePicImage(task.removal);
-    else {
-        task.result = UploadScreenshot(task.file, task.provider, task.jpeg);
-        CloseHandle(task.file);
-        task.file = INVALID_HANDLE_VALUE;
-    }
+    else task.result = UploadScreenshot(task.file, task.provider, task.jpeg);
     task.finished.store(true, std::memory_order_release);
     PostMessageW(task.notify, UploadMessage, 0, 0);
     return 0;
@@ -338,7 +338,8 @@ bool ParseSettings(const Settings& settings, std::vector<Binding>& bindings, std
             Binding binding{};
             binding.id = FirstHotkey + static_cast<int>(action) * KeysPerAction + item;
             const auto at = choice.find(L'@');
-            if (at != std::wstring::npos && choice.size() == at + 2 && (choice.back() == L'2' || choice.back() == L'3'))
+            if (at != std::wstring::npos && choice.size() == at + 2 && choice.back() >= L'2' &&
+                choice.back() <= L'1' + int(settings.advanced.profiles.size()))
                 binding.profile = choice.back() - L'1';
             if (item == KeysPerAction || (at != std::wstring::npos && !binding.profile) ||
                 !ParseBinding(choice.substr(0, at), binding)) {
@@ -560,6 +561,13 @@ private:
     std::shared_ptr<UploadJob> upload_;
     std::deque<std::shared_ptr<UploadJob>> pendingUploads_;
     std::deque<UploadedScreenshot> uploadHistory_;
+    std::shared_ptr<UploadJob> failedUpload_;
+    std::wstring uploadHistoryFile_, draftFile_;
+    void loadUploadHistory();
+    void saveUploadHistory();
+    void retryUpload(UploadProvider provider);
+    void recoverDraft();
+    bool captureUploads() const;
     void queueUpload(const SaveJob& job);
     void queueUploadDeletion(const UploadedScreenshot& image);
     void startUpload();
@@ -595,6 +603,7 @@ private:
     HistoryIndex history_;
     unsigned fileCounter_ = 0;
     std::uint64_t captureNumber_ = 0;
+    bool shareCapture_ = false;
     std::wstring lastCapturePath_;
     std::shared_ptr<Image> lastCapturePixels_;
     struct Delayed {
@@ -694,15 +703,87 @@ COLORREF ReadColor(const std::wstring& text, COLORREF fallback) {
     return static_cast<COLORREF>(ReadNumber(text, static_cast<int>(fallback), 0, 0xffffff));
 }
 
+void App::loadUploadHistory() {
+    if (uploadHistoryFile_.empty()) return;
+    HANDLE file = CreateFileW(uploadHistoryFile_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    const DWORD size = GetFileSize(file, nullptr);
+    std::wstring data;
+    if (size <= 64 * 1024 && size % sizeof(wchar_t) == 0) {
+        data.resize(size / sizeof(wchar_t));
+        DWORD read = 0;
+        if (!ReadFile(file, data.data(), size, &read, nullptr) || read != size) data.clear();
+    }
+    CloseHandle(file);
+    const auto token = [](std::wstring_view value) {
+        constexpr std::wstring_view allowed = L"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
+        return !value.empty() && value.size() <= 128 && value.find_first_not_of(allowed) == value.npos;
+    };
+    constexpr std::wstring_view base = L"https://basepic.com/", kappa = L"https://kappalol.com/",
+                               kappaDelete = L"https://kappalol.com/delete?";
+    for (std::size_t start = 0; start < data.size() && uploadHistory_.size() < UploadHistoryLimit;) {
+        const auto end = data.find(L'\n', start);
+        if (end == data.npos) break;
+        std::wstring_view row(data.data() + start, end - start);
+        start = end + 1;
+        std::array<std::wstring_view, 4> fields{};
+        for (std::size_t i = 0; i < fields.size(); ++i) {
+            const auto tab = row.find(L'\t');
+            fields[i] = row.substr(0, tab);
+            row = tab == row.npos ? std::wstring_view{} : row.substr(tab + 1);
+        }
+        const auto [link, deletion, id, key] = fields;
+        if (link.empty() || link.size() > 512 || link.find_first_not_of(
+            L"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.:/") != link.npos) continue;
+        const bool baseValid = link.substr(0, base.size()) == base && token(id) && token(key) && deletion.empty();
+        const bool kappaValid = link.substr(0, kappa.size()) == kappa && id.empty() && key.empty() &&
+            deletion.substr(0, kappaDelete.size()) == kappaDelete && token(deletion.substr(kappaDelete.size()));
+        if (!baseValid && !kappaValid) continue;
+        UploadedScreenshot item;
+        item.link = link;
+        item.deleteLink = deletion;
+        item.id = id;
+        item.deleteKey = key;
+        uploadHistory_.push_back(std::move(item));
+    }
+}
+
+void App::saveUploadHistory() {
+    if (uploadHistoryFile_.empty()) return;
+    std::wstring data;
+    for (const auto& image : uploadHistory_)
+        data += image.link + L"\t" + image.deleteLink + L"\t" + image.id + L"\t" + image.deleteKey + L"\n";
+    const auto temporary = uploadHistoryFile_ + L".tmp";
+    HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+        const DWORD size = static_cast<DWORD>(data.size() * sizeof(wchar_t));
+        DWORD written = 0;
+        const bool saved = WriteFile(file, data.data(), size, &written, nullptr) && written == size && FlushFileBuffers(file);
+        CloseHandle(file);
+        if (saved && MoveFileExW(temporary.c_str(), uploadHistoryFile_.c_str(),
+                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return;
+        DeleteFileW(temporary.c_str());
+    }
+    report(Tr(L"Could not save upload history."), true);
+}
+
 void App::readSettings() {
     auto local = KnownFolder(FOLDERID_LocalAppData);
     if (!local.empty()) {
         std::wstring configFolder = JoinPath(local, LegacyProfile);
-        if (EnsureFolder(configFolder)) settingsFile_ = JoinPath(configFolder, L"settings.ini");
+        if (EnsureFolder(configFolder)) {
+            settingsFile_ = JoinPath(configFolder, L"settings.ini");
+            uploadHistoryFile_ = JoinPath(configFolder, L"uploads.tsv");
+            draftFile_ = JoinPath(configFolder, L"editor-draft.vyriz");
+        }
     }
     welcomeNeeded_ = !GetPrivateProfileIntW(LegacyProfile, L"Onboarded", 0, settingsFile_.c_str()) &&
         GetPrivateProfileIntW(LegacyProfile, L"Language", 99, settingsFile_.c_str()) == 99;
     settings_ = loadSettings(settingsFile_);
+    loadUploadHistory();
+    SetEditorDraftPath(draftFile_);
     if (!settingsFile_.empty()) history_.setPath(settingsFile_ + L".history");
     UiLanguage = settings_.language;
 }
@@ -767,6 +848,18 @@ Settings App::loadSettings(const std::wstring& path) const {
         candidate.keys[i] = setting(Actions[i].setting, Actions[i].defaultKey);
     if (setting(L"LensShortcutConfigured", L"0") != L"1" && candidate.keys[static_cast<int>(Action::Lens)].empty())
         candidate.keys[static_cast<int>(Action::Lens)] = Actions[static_cast<int>(Action::Lens)].defaultKey;
+    const auto shareIndex = static_cast<int>(Action::Share);
+    if (setting(Actions[shareIndex].setting, L"@missing") == L"@missing") {
+        const auto defaultShare = std::move(candidate.keys[shareIndex]);
+        candidate.keys[shareIndex].clear();
+        std::vector<Binding> existing;
+        std::wstring problem;
+        Binding share{};
+        if (ParseBinding(defaultShare, share) && ParseSettings(candidate, existing, problem) &&
+            std::none_of(existing.begin(), existing.end(), [&](const Binding& other) {
+                return other.mods == share.mods && other.key == share.key;
+            })) candidate.keys[shareIndex] = defaultShare;
+    }
     auto& options = candidate.advanced;
     auto& highlight = options.highlight;
     highlight.enabled = setting(L"CaptureHighlight", L"1") == L"1";
@@ -808,6 +901,9 @@ Settings App::loadSettings(const std::wstring& path) const {
             int(profile.output.format), 0, int(ImageFormat::Count) - 1));
         profile.output.jpegQuality = ReadNumber(setting((key + L"Quality").c_str(), L""),
             profile.output.jpegQuality, 1, 100);
+        profile.name = setting((key + L"Name").c_str(), L"").substr(0, 48);
+        profile.sharing = static_cast<ProfileSharing>(ReadNumber(setting((key + L"Sharing").c_str(), L""), 0, 0, 2));
+        profile.ocr = setting((key + L"Ocr").c_str(), L"0") == L"1";
     }
     candidate.video.codec = ReadNumber(setting(L"VideoEncoder", L""), 0, 0, 3);
     candidate.video.width = ReadNumber(setting(L"VideoWidth", L""), 854, 0, 8192);
@@ -936,6 +1032,9 @@ std::wstring SettingsText(const Settings& settings) {
         add((key + L"Folder").c_str(), profile.folder);
         add((key + L"Format").c_str(), std::to_wstring(int(profile.output.format)));
         add((key + L"Quality").c_str(), std::to_wstring(profile.output.jpegQuality));
+        add((key + L"Name").c_str(), profile.name);
+        add((key + L"Sharing").c_str(), std::to_wstring(int(profile.sharing)));
+        add((key + L"Ocr").c_str(), profile.ocr ? L"1" : L"0");
     }
     for (std::size_t i = 0; i < settings.regions.size(); ++i) {
         const auto& region = settings.regions[i];
@@ -1040,7 +1139,7 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
     if (settings_.upload != candidate.upload || settings_.uploadProvider != candidate.uploadProvider) {
         ++uploadEpoch_;
         pendingUploads_.erase(std::remove_if(pendingUploads_.begin(), pendingUploads_.end(),
-            [](const auto& job) { return !job->lens && job->removal.link.empty(); }), pendingUploads_.end());
+            [](const auto& job) { return !job->lens && !job->explicitShare && job->removal.link.empty(); }), pendingUploads_.end());
     }
     settings_ = candidate;
     UiLanguage = settings_.language;
@@ -1154,6 +1253,7 @@ void App::EditorComplete(EditorResult result, Image image, RECT area) {
         }
         active->output(std::move(image), result);
     }
+    if (!IsEditorOpen()) active->shareCapture_ = false;
     if (result == EditorResult::Scroll) active->beginScroll(area);
     if (result == EditorResult::Record) active->beginRecording(area);
     if (result == EditorResult::Failed) active->report(Tr(L"Could not capture the screen."), true);
@@ -1187,7 +1287,7 @@ bool IsStillCapture(Action action) {
     switch (action) {
     case Action::Inline: case Action::Quick: case Action::After: case Action::Window: case Action::Screen:
     case Action::Scroll: case Action::PickWindow: case Action::Monitor: case Action::Repeat: case Action::Exact:
-    case Action::Area1: case Action::Area2: case Action::Area3: case Action::Lens:
+    case Action::Area1: case Action::Area2: case Action::Area3: case Action::Lens: case Action::Share:
         return true;
     default: return false;
     }
@@ -1208,7 +1308,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (!foreground) foreground = GetForegroundWindow();
     cancelDelay();
     if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::OpenImage &&
-        action != Action::ReadText && action != Action::RedactText && action != Action::Lens && action != Action::EditLast &&
+        action != Action::ReadText && action != Action::RedactText && action != Action::Lens && action != Action::EditLast && action != Action::Draft &&
         action != Action::OpenClipboard && action != Action::DropImage && action != Action::History) {
         if (!SetTimer(hwnd_, DelayTimer, 100, nullptr)) {
             report(Tr(L"Could not start the capture timer."), true);
@@ -1233,6 +1333,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     }
     exactSlot_ = -1;
     activeProfile_ = profile;
+    shareCapture_ = action == Action::Share;
     lastAction_ = action;
     windowTitle_.clear();
     windowApp_.clear();
@@ -1264,6 +1365,8 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     case Action::OpenClipboard: openClipboardImage(); break;
     case Action::DropImage: openDropWindow(); break;
     case Action::History: openHistory(); break;
+    case Action::Draft: recoverDraft(); break;
+    case Action::Share: open(Mode::Quick); break;
     case Action::EditLast: editLastCapture(); break;
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
@@ -1356,13 +1459,34 @@ CaptureProfile App::captureProfile() const {
                           : CaptureProfile{settings_.copy, settings_.save, settings_.folder, settings_.output};
 }
 
+bool App::captureUploads() const {
+    const auto mode = activeProfile_ ? settings_.advanced.profiles[activeProfile_ - 1].sharing
+                                    : ProfileSharing::Inherit;
+    return shareCapture_ || mode == ProfileSharing::Share || (mode == ProfileSharing::Inherit && settings_.upload);
+}
+
+void App::recoverDraft() {
+    if (draftFile_.empty() || GetFileAttributesW(draftFile_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        report(Tr(L"No editor draft is available."), true);
+        return;
+    }
+    EditorInput input;
+    input.file = draftFile_;
+    OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
+               settings_.advanced, EditorComplete, input);
+}
+
 std::wstring App::captureLabel() const {
     const auto profile = captureProfile();
-    auto label = std::wstring(Tr(L"Profile")) + L" " + std::to_wstring(activeProfile_ + 1) + L" · ";
+    auto label = profile.name.empty() ? std::wstring(Tr(activeProfile_ ? ProfileNames[activeProfile_ - 1] : L"Main profile"))
+                                      : profile.name;
+    label += L" · ";
+    if (shareCapture_) return std::wstring(Tr(L"Public upload")) + L" · " + UploadProviderName(settings_.uploadProvider);
+    if (profile.ocr) return label + L"OCR";
     if (profile.copy) label += Tr(L"Clipboard");
     if (profile.copy && profile.save) label += L" + ";
     if (profile.save) label += ImageFormats[static_cast<int>(profile.output.format)].name;
-    if (settings_.upload) {
+    if (captureUploads()) {
         if (profile.copy || profile.save) label += L" + ";
         label += Tr(L"Upload");
     } else if (!profile.copy && !profile.save) label += Tr(L"No automatic output");
@@ -1408,6 +1532,7 @@ void App::editLastCapture() {
 void App::output(Image image, EditorResult result) {
     if (!image) { report(Tr(L"Could not capture the screen."), true); return; }
     if (result == EditorResult::Pin) { PinImage(instance_, std::move(image)); return; }
+    if (result == EditorResult::Captured && captureProfile().ocr && !shareCapture_) result = EditorResult::Ocr;
     if (result == EditorResult::Ocr || result == EditorResult::ReviewSensitive) {
         if (reviewingOcr_ || exiting_) return;
         reviewingOcr_ = true;
@@ -1438,7 +1563,7 @@ void App::output(Image image, EditorResult result) {
     const bool copy = result == EditorResult::Copy || (result == EditorResult::Captured && profile.copy);
     const bool save = result == EditorResult::Save || result == EditorResult::SaveAs ||
                       (result == EditorResult::Captured && profile.save);
-    const bool upload = lens || (capture && settings_.upload);
+    const bool upload = lens || (capture && captureUploads());
     if (!copy && !save && !upload && !allowCache) return;
     const int width = lens ? image.width : options.exportWidth ? options.exportWidth
                     : std::max(1, MulDiv(image.width, options.exportSize, 100));
@@ -1496,6 +1621,7 @@ void App::output(Image image, EditorResult result) {
         job->captureNumber = capture ? captureNumber_ : 0;
         job->uploadOnly = !save;
         job->lens = lens;
+        job->explicitShare = capture && (shareCapture_ || profile.sharing == ProfileSharing::Share);
         if (upload) {
             job->uploadEpoch = uploadEpoch_;
             job->uploadProvider = settings_.uploadProvider;
@@ -1561,7 +1687,7 @@ void App::completeSave(bool notify) {
 
 void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
     if (result->uploadOnly) {
-        if (notify && (result->lens || (settings_.upload && result->uploadEpoch == uploadEpoch_))) {
+        if (notify && (result->lens || result->explicitShare || (settings_.upload && result->uploadEpoch == uploadEpoch_))) {
             if (result->saved) queueUpload(*result);
             else report(Tr(L"Could not prepare the screenshot for upload."), true);
         }
@@ -1594,14 +1720,10 @@ void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
         auto message = std::wstring(Tr(L"Screenshot saved.")) + L" " + lastSaved_;
         report(message.c_str());
     }
-    if (notify && settings_.upload && result->uploadEpoch == uploadEpoch_) queueUpload(*result);
+    if (notify && (result->explicitShare || (settings_.upload && result->uploadEpoch == uploadEpoch_))) queueUpload(*result);
 }
 
 void App::queueUpload(const SaveJob& job) {
-    if (pendingUploads_.size() >= 8) {
-        report(Tr(L"The upload queue is full. This screenshot was not uploaded."), true);
-        return;
-    }
     const bool temporary = job.uploadOnly || !BrowserImage(job.options.format);
     const auto& path = temporary && !job.uploadOnly ? job.uploadPath : job.savedPath;
     if (path.empty()) {
@@ -1620,8 +1742,36 @@ void App::queueUpload(const SaveJob& job) {
     task->captureNumber = job.captureNumber;
     task->clipboardSequence = job.clipboardSequence;
     task->lens = job.lens;
+    task->explicitShare = job.explicitShare;
     task->provider = job.uploadProvider;
     task->jpeg = job.options.format == ImageFormat::Jpeg;
+    if (pendingUploads_.size() >= 8) {
+        failedUpload_ = std::move(task);
+        report(Tr(L"The upload queue is full. Retry the last upload from the tray."), true);
+        return;
+    }
+    pendingUploads_.push_back(std::move(task));
+    startUpload();
+}
+
+void App::retryUpload(UploadProvider provider) {
+    if (!failedUpload_) return;
+    if (pendingUploads_.size() >= 8) {
+        report(Tr(L"The upload queue is full. Try again shortly."), true);
+        return;
+    }
+    if (!SetFilePointerEx(failedUpload_->file, {}, nullptr, FILE_BEGIN)) {
+        failedUpload_.reset();
+        report(Tr(L"Could not open the screenshot for upload."), true);
+        return;
+    }
+    auto task = std::move(failedUpload_);
+    task->provider = provider;
+    task->explicitShare = true;
+    task->captureNumber = captureNumber_;
+    task->clipboardSequence = GetClipboardSequenceNumber();
+    task->result = {};
+    task->finished.store(false);
     pendingUploads_.push_back(std::move(task));
     startUpload();
 }
@@ -1654,6 +1804,7 @@ void App::startUpload() {
             upload_ = std::move(task);
         } else {
             delete workerData;
+            if (task->file != INVALID_HANDLE_VALUE) failedUpload_ = std::move(task);
             report(Tr(L"Could not start the screenshot upload."), true);
         }
     }
@@ -1666,23 +1817,28 @@ void App::completeUpload() {
         if (task->removed) {
             uploadHistory_.erase(std::remove_if(uploadHistory_.begin(), uploadHistory_.end(),
                 [&](const auto& image) { return image.link == task->removal.link; }), uploadHistory_.end());
+            saveUploadHistory();
             report(Tr(L"Uploaded image deleted."));
         } else report(Tr(L"Could not delete the uploaded image."), true);
     } else if (task->result.link.empty()) {
         auto error = std::wstring(Tr(task->result.inlineFailed ? L"The host did not return an image that opens in the browser."
                                                                : L"Screenshot upload failed."));
         if (task->result.status) error += L" (HTTP " + std::to_wstring(task->result.status) + L")";
+        failedUpload_ = std::move(task);
         report(error.c_str(), true);
     } else {
+        uploadHistory_.erase(std::remove_if(uploadHistory_.begin(), uploadHistory_.end(),
+            [&](const auto& image) { return image.link == task->result.link; }), uploadHistory_.end());
         uploadHistory_.push_front(std::move(task->result));
-        if (uploadHistory_.size() > 8) uploadHistory_.pop_back();
+        if (uploadHistory_.size() > UploadHistoryLimit) uploadHistory_.pop_back();
+        saveUploadHistory();
         if (task->lens) {
             if (!OpenLens(hwnd_, uploadHistory_.front().link))
                 report(Tr(L"Could not open Google Lens. The link is in Recent uploads."), true);
             startUpload();
             return;
         }
-        const bool copied = settings_.upload && settings_.uploadProvider == task->provider && task->captureNumber == captureNumber_ && !clipboard_ &&
+        const bool copied = (task->explicitShare || (settings_.upload && settings_.uploadProvider == task->provider)) && task->captureNumber == captureNumber_ && !clipboard_ &&
             task->clipboardSequence == GetClipboardSequenceNumber() && CopyText(hwnd_, uploadHistory_.front().link);
         if (!copied || settings_.notify)
             report(Tr(copied ? L"Screenshot uploaded. Link copied to the clipboard."
@@ -2220,7 +2376,9 @@ constexpr wchar_t ImageFilter[] =
 
 void App::openDocument(const std::wstring& path) {
     if (path.empty() || exiting_ || recorder_.active() || scroll_) return;
+    if (IsEditorOpen()) { FocusEditor(); return; }
     activeProfile_ = 0;
+    shareCapture_ = false;
     lastAction_ = Action::Inline;
     windowTitle_.clear();
     windowApp_.clear();
@@ -2328,10 +2486,15 @@ void App::recordShortcut(HWND owner) {
 
     std::vector<std::wstring> actions;
     for (const auto& info : Actions) actions.emplace_back(Tr(info.title));
+    std::vector<std::wstring> profiles{L"Main profile"};
+    for (std::size_t i = 0; i < advancedDraft_.profiles.size(); ++i) {
+        const auto& name = advancedDraft_.profiles[i].name;
+        profiles.push_back(name.empty() ? ProfileNames[i] : name);
+    }
     std::vector<InputField> fields{
         {L"Capture action", L"0", actions},
         {L"Shortcut", L"", {}, true},
-        {L"Capture profile", L"0", {L"Main profile", L"Profile 2", L"Profile 3"}},
+        {L"Capture profile", L"0", profiles},
         {L"Existing shortcuts", L"0", {L"Keep and add", L"Replace for this action"}},
     };
 
@@ -2348,7 +2511,7 @@ void App::recordShortcut(HWND owner) {
     if (!accepted || fields[1].value.empty() || !IsWindow(owner)) return;
 
     const int action = FieldNumber(fields[0].value, 0, static_cast<int>(Action::Count) - 1, 0);
-    const int profile = FieldNumber(fields[2].value, 0, 2, 0);
+    const int profile = FieldNumber(fields[2].value, 0, int(advancedDraft_.profiles.size()), 0);
     auto& keys = update.keys[action];
     if (fields[3].value == L"1") keys.clear();
     if (!keys.empty()) keys += L", ";
@@ -2413,6 +2576,7 @@ void App::menu() {
     constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
     constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
     constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
+    constexpr int retryBasePic = 54, retryKappa = 55, discardDraftItem = 56;
     const auto uploads = uploadHistory_;
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
@@ -2483,6 +2647,16 @@ void App::menu() {
         add(tools, compareItem, L"Compare images…");
         if (!pinned(Action::RedactText)) action(tools, Action::RedactText);
         if (!pinned(Action::Lens)) action(tools, Action::Lens);
+        if (!pinned(Action::Share)) action(tools, Action::Share);
+        if (!draftFile_.empty() && GetFileAttributesW(draftFile_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!pinned(Action::Draft)) action(tools, Action::Draft);
+            add(tools, discardDraftItem, L"Discard editor draft…", !IsEditorOpen());
+        }
+        if (failedUpload_) {
+            const auto retry = submenu(tools, L"Retry last upload");
+            add(retry, retryBasePic, L"BasePic");
+            add(retry, retryKappa, L"Kappa");
+        }
         if (!pinned(Action::OpenClipboard)) action(tools, Action::OpenClipboard);
         if (!pinned(Action::DropImage)) action(tools, Action::DropImage);
         if (!pinned(Action::Record)) action(tools, Action::Record);
@@ -2529,6 +2703,13 @@ void App::menu() {
     } else if (choice == stopVideoItem) stopRecording();
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == statusItem) showOutputStatus();
+    else if (choice == retryBasePic || choice == retryKappa) retryUpload(choice == retryKappa ? UploadProvider::Kappa : UploadProvider::BasePic);
+    else if (choice == discardDraftItem && !IsEditorOpen()) {
+        if (MessageBoxW(hwnd_, Tr(L"Discard the local editor draft?"), Title,
+                       MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && !IsEditorOpen() &&
+            !DeleteFileW(draftFile_.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            report(Tr(L"Could not discard the editor draft."), true);
+    }
     else if (choice == uploadSettingsItem) showSettings(IDC_PAGE_UPLOAD);
     else if (choice >= uploadBase && std::size_t((choice - uploadBase) / uploadCommands) < uploads.size()) {
         const auto index = choice - uploadBase;
@@ -2600,7 +2781,7 @@ constexpr int CaptureFields[] = {
 constexpr int HotkeyFields[] = {
     IDC_SECTION_KEYS, IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
     IDC_LABEL_WINDOW, IDC_WINDOW, IDC_LABEL_SCREEN, IDC_SCREEN, IDC_LABEL_SCROLL, IDC_SCROLL,
-    IDC_KEY_HINT, IDC_RESET_KEYS, IDC_RECORD_SHORTCUT, IDC_LENS_HOTKEY, IDC_LABEL_LENS_HOTKEY,
+    IDC_KEY_HINT, IDC_RESET_KEYS, IDC_RECORD_SHORTCUT, IDC_LENS_HOTKEY, IDC_LABEL_LENS_HOTKEY, IDC_SHARE_HOTKEY, IDC_LABEL_SHARE_HOTKEY,
 };
 constexpr int ImageFields[] = {
     IDC_SECTION_IMAGE, IDC_LABEL_FORMAT, IDC_FORMAT, IDC_FORMAT_HINT, IDC_LABEL_QUALITY,
@@ -2732,13 +2913,18 @@ void Labels(HWND window, const wchar_t* title, std::initializer_list<std::pair<i
 }
 
 struct ProfileDraft {
-    std::array<CaptureProfile, 2> profiles;
+    decltype(AdvancedOptions::profiles) profiles;
     int index = 0;
     Appearance appearance;
     DialogTheme theme;
 };
 
-void ShowProfile(HWND window, const CaptureProfile& profile) {
+void ShowProfile(HWND window, const CaptureProfile& profile, int index) {
+    const auto name = GetDlgItem(window, IDC_PROFILE_DISPLAY_NAME);
+    SendMessageW(name, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(Tr(ProfileNames[index])));
+    SetDlgItemTextW(window, IDC_PROFILE_DISPLAY_NAME, profile.name.c_str());
+    SendDlgItemMessageW(window, IDC_PROFILE_SHARING, CB_SETCURSEL, static_cast<int>(profile.sharing), 0);
+    CheckDlgButton(window, IDC_PROFILE_OCR, profile.ocr ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(window, IDC_PROFILE_COPY, profile.copy ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(window, IDC_PROFILE_SAVE, profile.save ? BST_CHECKED : BST_UNCHECKED);
     SetDlgItemTextW(window, IDC_PROFILE_FOLDER, profile.folder.c_str());
@@ -2747,6 +2933,9 @@ void ShowProfile(HWND window, const CaptureProfile& profile) {
 }
 
 bool TakeProfile(HWND window, CaptureProfile& profile) {
+    profile.name = Trim(DialogText(window, IDC_PROFILE_DISPLAY_NAME));
+    profile.sharing = static_cast<ProfileSharing>(ReadCombo(window, IDC_PROFILE_SHARING, 3));
+    profile.ocr = IsDlgButtonChecked(window, IDC_PROFILE_OCR) == BST_CHECKED;
     profile.copy = IsDlgButtonChecked(window, IDC_PROFILE_COPY) == BST_CHECKED;
     profile.save = IsDlgButtonChecked(window, IDC_PROFILE_SAVE) == BST_CHECKED;
     profile.folder = Trim(DialogText(window, IDC_PROFILE_FOLDER));
@@ -2768,13 +2957,18 @@ INT_PTR CALLBACK ProfilesProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             {IDC_PROFILE_SAVE, L"Save to file"}, {IDC_PROFILE_FOLDER_LABEL, L"Screenshots folder"},
             {IDC_PROFILE_FORMAT_LABEL, L"Format"}, {IDC_PROFILE_QUALITY_LABEL, L"JPEG quality"},
             {IDC_PROFILE_BROWSE, L"Browse…"}, {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"},
-            {IDC_PROFILE_HELP, L"Add @2 or @3 to a shortcut to select that profile. An empty folder uses the main folder."}});
-        for (const wchar_t* item : {L"2", L"3"})
+            {IDC_PROFILE_DISPLAY_NAME_LABEL, L"Profile name"}, {IDC_PROFILE_SHARING_LABEL, L"Sharing"},
+            {IDC_PROFILE_OCR, L"Recognize text instead (OCR)"},
+            {IDC_PROFILE_HELP, L"Add @2, @3 or @4 to a shortcut to select that profile. An empty folder uses the main folder."}});
+        SendDlgItemMessageW(window, IDC_PROFILE_DISPLAY_NAME, EM_SETLIMITTEXT, 48, 0);
+        for (const wchar_t* item : {L"Follow upload settings", L"Local only", L"Upload to the selected host"})
+            SendDlgItemMessageW(window, IDC_PROFILE_SHARING, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Tr(item)));
+        for (const wchar_t* item : {L"2", L"3", L"4"})
             SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
         SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_SETCURSEL, 0, 0);
         for (const auto& format : ImageFormats)
             SendDlgItemMessageW(window, IDC_PROFILE_FORMAT, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(format.name));
-        ShowProfile(window, draft.profiles.front());
+        ShowProfile(window, draft.profiles.front(), 0);
         draft.theme.apply(window, draft.appearance);
         return TRUE;
     }
@@ -2785,8 +2979,8 @@ INT_PTR CALLBACK ProfilesProc(HWND window, UINT message, WPARAM wparam, LPARAM l
         case IDC_PROFILE_NUMBER:
             if (HIWORD(wparam) == CBN_SELCHANGE) {
                 if (TakeProfile(window, draft->profiles[draft->index])) {
-                    draft->index = ReadCombo(window, IDC_PROFILE_NUMBER, 2);
-                    ShowProfile(window, draft->profiles[draft->index]);
+                    draft->index = ReadCombo(window, IDC_PROFILE_NUMBER, int(draft->profiles.size()));
+                    ShowProfile(window, draft->profiles[draft->index], draft->index);
                 } else SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_SETCURSEL, draft->index, 0);
             }
             return TRUE;
@@ -2914,7 +3108,7 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
             {IDC_ADV_MEMORY_LABEL, L"Layer / undo memory, MiB"}, {IDC_ADV_BUTTON_LABEL, L"Toolbar button size, px"},
             {IDC_ADV_PICK_LABEL, L"Window under pointer"}, {IDC_ADV_MONITOR_LABEL, L"Monitor under pointer"},
             {IDC_ADV_REPEAT_LABEL, L"Repeat last region"}, {IDC_RECORD_LABEL, L"Recording hotkey"}, {IDC_ADV_NAME_LABEL, L"Filename template"},
-            {IDC_ADV_HELP, L"Filename fields: {app}, {random}, {date}, {time}, {window}, {counter}. Add @2 or @3 after a shortcut for a capture profile."},
+            {IDC_ADV_HELP, L"Filename fields: {app}, {random}, {date}, {time}, {window}, {counter}. Add @2, @3 or @4 after a shortcut for a capture profile."},
 
             {IDC_ADV_KEEP_UNSAVED, L"Keep the last unsaved capture in memory"},
             {IDC_ADV_PROFILES, L"Capture profiles…"}, {IDC_ADV_TOOLBAR, L"Toolbar buttons…"},

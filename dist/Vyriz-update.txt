@@ -1,11 +1,13 @@
 VYRIZ-UPDATE-1
-4.9.3
-x86 @app Vyriz-x86.exe 889344 e23dcec3852fa96d211ba6206afdadadc68950f003ac0d0c4adc03654fd2e70c
+4.10.0
+x86 @app Vyriz-x86.exe 911360 eb807638cbac2e34795c7807ed78ff5a43a782199b48734f5a33a6a8f25c86d7
 x86 recorder-x86.exe recorder-x86.exe 2664974 456575400d3e62effd6b635d6a71192307b7981c5974c2bba0b6796318073bff
-x64 @app Vyriz-x64.exe 801280 6faab3325e7ad07f0ba4a56b71e2e48692726ba3c6dcce3853538fea0c3c41df
+x64 @app Vyriz-x64.exe 822784 d2add756d5210fb0b0c83934ebe8e0a4a2fb307719914a1146ad6acab0a2538c
 x64 recorder-x64.exe recorder-x64.exe 2790400 a63e2c479a8871a45957af769fec3474078f6f2d2c0b7fde0a20155a9ebbe62d
 
-Google Lens notice appears only once
-
-• After confirming with OK, later Lens searches open the region selector directly, including after restarting Vyriz.
-• Repeated hotkeys while the notice is open no longer create extra dialogs.
+Capture and share a single region with Ctrl+Alt+U, even when automatic uploads are off.
+Recent uploads keeps up to 20 browser links and deletion controls across restarts.
+Retry a failed upload from the tray with BasePic or Kappa.
+Name capture profiles and configure each one's folder, format, sharing and OCR.
+Hold Shift while dragging to refine a selection. Use arrows, Shift+arrows or F2, then press Enter.
+Recover a local editable draft from the tray after an interruption.
