@@ -2,7 +2,7 @@
 
 Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11. Press **Print Screen**, draw with the left mouse button, then right-drag and release to capture a region. By default, Vyriz copies the result to the clipboard and saves a lossless PNG such as `2026-12/chrome_K4w7FmS2.png`. The folder groups captures by month and the filename starts with the active app.
 
-[Download Vyriz 4.14.0](https://github.com/syzeXq/Vyriz/releases/tag/v4.14.0)
+[Download Vyriz 4.14.1](https://github.com/syzeXq/Vyriz/releases/tag/v4.14.1)
 
 ## User guides
 
@@ -12,7 +12,7 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11.
 
 ## Getting started
 
-1. Extract `Vyriz-4.14.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
+1. Extract `Vyriz-4.14.1.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
 
@@ -72,3 +72,5 @@ Vyriz 4.12 adds per-application capture profiles, adjustable pins, side-by-side 
 Vyriz 4.13 adds on-demand OCR search in capture history and cleanup through the Windows Recycle Bin. History shows the paths and size before moving files and protects favorites.
 
 Vyriz 4.14 adds a ten-second recording test, uploads saved for later, regions that follow an active window, app and date filters in capture history, and contextual help beside settings.
+
+Vyriz 4.14.1 adds direct upload queue actions, clearer shortcut conflicts, copyable recording test results, and coverage checks for saved regions across displays.

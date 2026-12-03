@@ -1,12 +1,11 @@
 VYRIZ-UPDATE-1
-4.14.0
-x86 @app Vyriz-x86.exe 1085440 54e8abe10d68861c22225a097b6f3758de4beba3aba7d41de4674bd0d2b6c0fc
+4.14.1
+x86 @app Vyriz-x86.exe 1094656 2e30ce5d66ee3d29ff3d5a0faec09954611a32bc5bd3ef237b99a92d58682f12
 x86 recorder-x86.exe recorder-x86.exe 3722254 a8944075acc6afa87e1fbe4d8f39f04d82be66c1f3fbf636605268c6a8c2f77c
-x64 @app Vyriz-x64.exe 990208 58d067efdf164034a1b77dbeab1dd2bab840696a45b1e8c9e65398d372a196e0
+x64 @app Vyriz-x64.exe 998912 f093a3df712b902f275911aa03d38943e51c4592fc3ff2bb05435ec5b9114dd8
 x64 recorder-x64.exe recorder-x64.exe 3794944 94fadc64794f3f4f614a84f65fd4d9dccfbc8de7940104107a467ed3b3517262
 
-- Test your recording settings for 10 seconds and see actual FPS, estimated missing frames and encoder drops. Apply a lighter profile if needed.
-- Capture a screenshot to send later. The upload queue keeps local copies across restarts and asks before sending.
-- Bind a saved region to the active application window. It follows the window as you move or resize it, including across displays.
-- Filter capture history by application and date alongside OCR search and favorites.
-- Use the question-mark buttons in Settings and Advanced for explanations in English, Ukrainian and Russian.
+- Open the upload queue to send, remove, retry, or copy a link with a dedicated button. The list refreshes as uploads finish.
+- Shortcut conflicts name the Vyriz commands involved. If Windows refuses a shortcut, Settings highlights the affected field.
+- Copy a recording test report with the actual output resolution, codec, measured FPS, and frame counts.
+- Window-bound captures check the active displays, including gaps between monitors. Move the window back into view to reuse the saved region.

@@ -17,6 +17,7 @@ struct RecordingResult {
     bool saved = false;
     bool markerError = false;
     int frames = 0, dropped = 0, measuredMs = 0;
+    int width = 0, height = 0;
 };
 class Recorder {
 public:
@@ -34,6 +35,7 @@ private:
     ULONGLONG startedAt_ = 0, stoppedAt_ = 0;
     std::wstring temporary_, destination_, log_, progress_;
     bool trial_ = false;
+    int width_ = 0, height_ = 0;
     std::vector<ULONGLONG> markers_;
 };
 

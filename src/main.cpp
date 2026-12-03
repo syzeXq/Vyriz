@@ -10,6 +10,7 @@
 #include "updater.h"
 #include "history.h"
 #include "upload.h"
+#include "window_region.h"
 #include <atomic>
 
 #include <bcrypt.h>
@@ -255,6 +256,20 @@ struct UploadJob {
     ~UploadJob() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
 };
 
+enum class UploadRowKind { Saved, Failed, Active, Pending, Complete };
+
+struct UploadRow {
+    UploadRowKind kind;
+    std::shared_ptr<UploadJob> job;
+    std::wstring label, link;
+};
+
+struct UploadQueueDialog {
+    HWND window = nullptr;
+    DialogTheme theme;
+    std::vector<UploadRow> rows;
+};
+
 unsigned __stdcall UploadWorker(void* data) {
     const std::unique_ptr<std::shared_ptr<UploadJob>> owner(
         static_cast<std::shared_ptr<UploadJob>*>(data));
@@ -433,7 +448,8 @@ bool ParseBinding(const std::wstring& input, Binding& binding) {
     }
 }
 
-bool ParseSettings(const Settings& settings, std::vector<Binding>& bindings, std::wstring& problem) {
+bool ParseSettings(const Settings& settings, std::vector<Binding>& bindings, std::wstring& problem,
+                   int* invalidAction = nullptr, const Settings* current = nullptr) {
     for (std::size_t action = 0; action < settings.keys.size(); ++action) {
         const auto& keys = settings.keys[action];
         if (Trim(keys).empty()) continue;
@@ -449,13 +465,24 @@ bool ParseSettings(const Settings& settings, std::vector<Binding>& bindings, std
                 binding.profile = choice.back() - L'1';
             if (item == KeysPerAction || (at != std::wstring::npos && !binding.profile) ||
                 !ParseBinding(choice.substr(0, at), binding)) {
+                if (invalidAction) *invalidAction = int(action);
                 problem = std::wstring(Tr(Actions[action].title)) + Tr(L" — check the shortcut “") + choice + L"».";
                 return false;
             }
-            if (std::any_of(bindings.begin(), bindings.end(), [&binding](const Binding& existing) {
+            const auto duplicate = std::find_if(bindings.begin(), bindings.end(), [&binding](const Binding& existing) {
                 return existing.key == binding.key && existing.mods == binding.mods;
-            })) {
-                problem = Tr(L"Shortcut “") + choice + Tr(L"” is assigned more than once.");
+            });
+            if (duplicate != bindings.end()) {
+                const auto first = (duplicate->id - FirstHotkey) / KeysPerAction;
+                if (invalidAction) {
+                    const bool editFirst = current && current->keys[first] != settings.keys[first] &&
+                                           current->keys[action] == settings.keys[action];
+                    *invalidAction = editFirst ? first : int(action);
+                }
+                problem = std::wstring(Tr(L"Shortcut “")) + choice + Tr(L"” already belongs to ") +
+                          Tr(Actions[first].title) + L".";
+                if (first != int(action))
+                    problem += L"\n" + std::wstring(Tr(L"Conflicting command")) + L" — " + Tr(Actions[action].title);
                 return false;
             }
             bindings.push_back(binding);
@@ -671,7 +698,7 @@ private:
     HFONT settingsFont_ = nullptr, settingsHeading_ = nullptr, settingsTitle_ = nullptr;
     PrivateFont settingsFontResource_;
     bool settingsHighContrast_ = false;
-    int settingsPage_ = IDC_PAGE_CAPTURE;
+    int settingsPage_ = IDC_PAGE_CAPTURE, invalidHotkey_ = 0, invalidHotkeyAction_ = -1;
     Appearance appearanceDraft_;
     TrayCommands trayCommandsDraft_ = DefaultTrayCommands;
     bool compactTrayDraft_ = false;
@@ -695,10 +722,14 @@ private:
     std::deque<std::shared_ptr<UploadJob>> failedUploads_, deferredUploads_;
     unsigned uploadCount_ = 0;
     void rememberFailedUpload(std::shared_ptr<UploadJob> task, std::wstring error);
+    UploadQueueDialog* uploadQueueDialog_ = nullptr;
     void showUploadQueue();
+    void refreshUploadQueue(const std::wstring& preferred = {});
+    void uploadQueueAction(HWND window, int command);
+    static INT_PTR CALLBACK UploadQueueProc(HWND, UINT, WPARAM, LPARAM);
     void loadDeferredUploads();
     bool deferUpload(const std::shared_ptr<UploadJob>& task);
-    void resumeDeferredUpload(const std::shared_ptr<UploadJob>& task);
+    void resumeDeferredUpload(HWND owner, const std::shared_ptr<UploadJob>& task);
     std::wstring uploadHistoryFile_, draftFile_;
     void loadUploadHistory();
     void saveUploadHistory();
@@ -774,6 +805,7 @@ private:
     Settings readSettingsDraft(HWND window, int& invalid) const;
     bool settingsChanged(HWND window) const;
     bool saveSettingsWindow(HWND window, bool showErrors = true);
+    void highlightHotkey(HWND window, int action, bool focus);
     bool finishSettingsEdits(bool restarting);
     void navigateSettings(HWND window, int page);
     static void EditorComplete(EditorResult, Image, RECT);
@@ -829,7 +861,7 @@ private:
     void refreshSettingsStyle(HWND window);
     void refreshSettingsFonts(HWND window);
     void releaseSettingsFonts();
-    bool applySettings(const Settings& candidate, std::wstring& problem);
+    bool applySettings(const Settings& candidate, std::wstring& problem, int* invalidAction = nullptr);
     bool setBindings(const std::vector<Binding>& desired, std::wstring& problem);
     void addTray();
     void updateTray();
@@ -1241,13 +1273,13 @@ bool App::setBindings(const std::vector<Binding>& desired, std::wstring& problem
         } else {
             const auto action = (key.id - FirstHotkey) / KeysPerAction;
             if (!problem.empty()) problem += L"\n";
-            problem += std::wstring(Tr(Actions[action].title)) + Tr(L" — the shortcut is already in use or unavailable.");
+            problem += std::wstring(Tr(Actions[action].title)) + Tr(L" — Windows could not register this shortcut. It may be in use or reserved.");
         }
     }
     return problem.empty();
 }
 
-bool App::applySettings(const Settings& candidate, std::wstring& problem) {
+bool App::applySettings(const Settings& candidate, std::wstring& problem, int* invalidAction) {
     const bool usesDefaultFolder = candidate.save || std::any_of(candidate.advanced.profiles.begin(),
         candidate.advanced.profiles.end(), [](const CaptureProfile& item) { return item.save && item.folder.empty(); });
     const bool relativeProfile = std::any_of(candidate.advanced.profiles.begin(), candidate.advanced.profiles.end(),
@@ -1257,7 +1289,7 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
         return false;
     }
     std::vector<Binding> desired;
-    if (!ParseSettings(candidate, desired, problem)) return false;
+    if (!ParseSettings(candidate, desired, problem, invalidAction, &settings_)) return false;
 
     // Reuse working registrations when only non-keyboard settings changed.
     const bool keysChanged = candidate.keys != settings_.keys;
@@ -1276,6 +1308,7 @@ bool App::applySettings(const Settings& candidate, std::wstring& problem) {
             const bool registered = std::any_of(bindings_.begin(), bindings_.end(),
                                                 [&key](const Binding& active) { return active.id == key.id; });
             if (!registered && changed) {
+                if (invalidAction) *invalidAction = action;
                 restoreKeys();
                 return false;
             }
@@ -1985,16 +2018,21 @@ void App::queueUpload(const SaveJob& job) {
     }
     task->jpeg = job.options.format == ImageFormat::Jpeg;
     if (job.deferShare) {
-        if (deferUpload(task)) report(Tr(L"Screenshot saved to the deferred upload queue."));
+        if (deferUpload(task)) {
+            report(Tr(L"Screenshot saved to the deferred upload queue."));
+            refreshUploadQueue();
+        }
         else report(Tr(L"Could not save for later. The queue holds up to 8 images of at most 32 MiB each."), true);
         return;
     }
     if (pendingUploads_.size() >= 8) {
         rememberFailedUpload(std::move(task), Tr(L"The upload queue is full. Retry the last upload from the tray."));
+        refreshUploadQueue();
         return;
     }
     pendingUploads_.push_back(std::move(task));
     startUpload();
+    refreshUploadQueue();
 }
 
 namespace {
@@ -2084,18 +2122,16 @@ bool App::deferUpload(const std::shared_ptr<UploadJob>& task) {
     return false;
 }
 
-void App::resumeDeferredUpload(const std::shared_ptr<UploadJob>& task) {
+void App::resumeDeferredUpload(HWND owner, const std::shared_ptr<UploadJob>& task) {
+    const auto prompt = std::wstring(Tr(L"Upload this saved capture? Anyone with the link can view it.")) +
+        L"\n\n" + task->name + L"\n" + UploadProviderName(task->provider);
+    const bool accepted = MessageBoxW(owner, prompt.c_str(), Tr(L"Upload queue"),
+        MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
+    if (!accepted || exiting_) return;
     if (pendingUploads_.size() >= DeferredLimit) {
         report(Tr(L"The upload queue is full. Try again shortly."), true);
         return;
     }
-    const auto prompt = std::wstring(Tr(L"Upload this saved capture? Anyone with the link can view it.")) +
-        L"\n\n" + task->name + L"\n" + UploadProviderName(task->provider);
-    choosingRegion_ = true;
-    const bool accepted = MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_, prompt.c_str(), Tr(L"Upload queue"),
-        MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDOK;
-    choosingRegion_ = false;
-    if (!accepted || exiting_) return;
     task->file = CreateFileW(task->deferredPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (task->file == INVALID_HANDLE_VALUE || !DeferredSize(task->file)) {
@@ -2136,11 +2172,11 @@ void App::retryUpload(UploadProvider provider, std::shared_ptr<UploadJob> task) 
         report(Tr(L"The upload queue is full. Try again shortly."), true);
         return;
     }
-    failedUploads_.erase(selected);
     if (!SetFilePointerEx(task->file, {}, nullptr, FILE_BEGIN)) {
         report(Tr(L"Could not open the screenshot for upload."), true);
         return;
     }
+    failedUploads_.erase(selected);
     task->provider = provider;
     task->explicitShare = true;
     task->captureNumber = captureNumber_;
@@ -2152,65 +2188,150 @@ void App::retryUpload(UploadProvider provider, std::shared_ptr<UploadJob> task) 
     startUpload();
 }
 
-void App::showUploadQueue() {
-    std::vector<std::shared_ptr<UploadJob>> rows;
-    std::vector<std::wstring> labels, links;
-    const auto add = [&](const std::shared_ptr<UploadJob>& job, const wchar_t* status) {
+namespace {
+constexpr std::pair<int, const wchar_t*> QueueButtons[]{
+    {IDC_QUEUE_SEND, L"Send"}, {IDC_QUEUE_REMOVE, L"Remove from queue"},
+    {IDC_QUEUE_COPY, L"Copy link"}, {IDC_QUEUE_DEFER, L"Save for later"},
+    {IDC_QUEUE_BASEPIC, L"Retry with BasePic"}, {IDC_QUEUE_KAPPA, L"Retry with Kappa"},
+    {IDCANCEL, L"Close"},
+};
+
+const UploadRow* SelectedUpload(const UploadQueueDialog& dialog) {
+    const auto selection = SendDlgItemMessageW(dialog.window, IDC_QUEUE_LIST, LB_GETCURSEL, 0, 0);
+    return selection >= 0 && std::size_t(selection) < dialog.rows.size() ? &dialog.rows[selection] : nullptr;
+}
+
+void UpdateQueueButtons(const UploadQueueDialog& dialog) {
+    const auto* row = SelectedUpload(dialog);
+    const bool saved = row && row->kind == UploadRowKind::Saved;
+    const bool failed = row && row->kind == UploadRowKind::Failed;
+    EnableWindow(GetDlgItem(dialog.window, IDC_QUEUE_SEND), saved);
+    EnableWindow(GetDlgItem(dialog.window, IDC_QUEUE_REMOVE), saved || failed);
+    EnableWindow(GetDlgItem(dialog.window, IDC_QUEUE_COPY), row && row->kind == UploadRowKind::Complete);
+    for (const int id : {IDC_QUEUE_DEFER, IDC_QUEUE_BASEPIC, IDC_QUEUE_KAPPA})
+        EnableWindow(GetDlgItem(dialog.window, id), failed);
+}
+}
+
+void App::refreshUploadQueue(const std::wstring& preferred) {
+    if (!uploadQueueDialog_ || !uploadQueueDialog_->window) return;
+    auto& dialog = *uploadQueueDialog_;
+    const auto* selected = SelectedUpload(dialog);
+    const auto keepJob = selected ? selected->job : nullptr;
+    const auto keepLink = !preferred.empty() ? preferred : selected ? selected->link : std::wstring{};
+    const int oldRow = int(SendDlgItemMessageW(dialog.window, IDC_QUEUE_LIST, LB_GETCURSEL, 0, 0));
+    const auto add = [&](const std::shared_ptr<UploadJob>& job, UploadRowKind kind, const wchar_t* status) {
         if (!job || !job->removal.link.empty()) return;
         auto label = std::wstring(Tr(status)) + L" · " + job->name + L" · " + UploadProviderName(job->provider);
         if (!job->error.empty()) label += L" · " + job->error;
-        rows.push_back(job);
-        labels.push_back(std::move(label));
-        links.emplace_back();
+        dialog.rows.push_back({kind, job, std::move(label), {}});
     };
-    for (const auto& job : deferredUploads_) add(job, L"Saved for later");
-    for (const auto& job : failedUploads_) add(job, L"Failed");
-    add(upload_, L"Uploading");
-    for (const auto& job : pendingUploads_) add(job, L"Queued");
-    for (const auto& item : uploadHistory_) {
-        rows.emplace_back();
-        labels.push_back(std::wstring(Tr(L"Uploaded")) + L" · " + item.link);
-        links.push_back(item.link);
+    dialog.rows.clear();
+    for (const auto& job : deferredUploads_) add(job, UploadRowKind::Saved, L"Saved for later");
+    for (const auto& job : failedUploads_) add(job, UploadRowKind::Failed, L"Failed");
+    add(upload_, UploadRowKind::Active, L"Uploading");
+    for (const auto& job : pendingUploads_) add(job, UploadRowKind::Pending, L"Queued");
+    for (const auto& item : uploadHistory_)
+        dialog.rows.push_back({UploadRowKind::Complete, {}, std::wstring(Tr(L"Uploaded")) + L" · " + item.link, item.link});
+
+    const HWND list = GetDlgItem(dialog.window, IDC_QUEUE_LIST);
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    int next = std::clamp(oldRow, 0, std::max(0, int(dialog.rows.size()) - 1));
+    for (const auto& row : dialog.rows) {
+        const auto item = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.label.c_str()));
+        if ((!keepLink.empty() && row.link == keepLink) || (keepLink.empty() && keepJob && row.job == keepJob))
+            next = int(item);
     }
-    if (labels.empty()) {
-        MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_, Tr(L"No uploads in the queue or history."), Tr(L"Upload queue"), MB_OK | MB_ICONINFORMATION);
+    if (!dialog.rows.empty()) SendMessageW(list, LB_SETCURSEL, next, 0);
+    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(list, nullptr, TRUE);
+    SetDlgItemTextW(dialog.window, IDC_QUEUE_STATUS,
+        dialog.rows.empty() ? Tr(L"No uploads in the queue or history.") : L"");
+    UpdateQueueButtons(dialog);
+}
+
+void App::uploadQueueAction(HWND window, int command) {
+    const auto* row = SelectedUpload(*uploadQueueDialog_);
+    if (!row || exiting_) return;
+    const auto job = row->job;
+    if (command == IDC_QUEUE_COPY && row->kind == UploadRowKind::Complete) {
+        if (!CopyText(hwnd_, row->link)) {
+            SetDlgItemTextW(window, IDC_QUEUE_STATUS, Tr(L"Could not copy the link."));
+            return;
+        }
+        KillTimer(hwnd_, ClipboardTimer);
+        clipboard_.reset();
+        clipboardState_ = ClipboardState::Copied;
+        SetDlgItemTextW(window, IDC_QUEUE_STATUS, Tr(L"Link copied to the clipboard."));
         return;
     }
-    std::vector<InputField> fields{
-        {L"Upload", L"0", std::move(labels)},
-        {L"Action", L"0", {L"Copy link", L"Retry with BasePic", L"Retry with Kappa", L"Remove failed upload", L"Save for later", L"Send saved upload", L"Remove saved upload"}},
-    };
+    if (row->kind == UploadRowKind::Saved) {
+        if (command == IDC_QUEUE_SEND) resumeDeferredUpload(window, job);
+        if (command == IDC_QUEUE_REMOVE) {
+            if (!DeleteFileW(job->deferredPath.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+                SetDlgItemTextW(window, IDC_QUEUE_STATUS, Tr(L"Could not remove the saved upload."));
+                return;
+            }
+            const auto found = std::find(deferredUploads_.begin(), deferredUploads_.end(), job);
+            if (found != deferredUploads_.end()) deferredUploads_.erase(found);
+        }
+    } else if (row->kind == UploadRowKind::Failed) {
+        if (command == IDC_QUEUE_BASEPIC || command == IDC_QUEUE_KAPPA) {
+            retryUpload(command == IDC_QUEUE_KAPPA ? UploadProvider::Kappa : UploadProvider::BasePic, job);
+        } else if (command == IDC_QUEUE_REMOVE || command == IDC_QUEUE_DEFER) {
+            if (command == IDC_QUEUE_DEFER && !deferUpload(job)) {
+                SetDlgItemTextW(window, IDC_QUEUE_STATUS,
+                    Tr(L"Could not save for later. The queue holds up to 8 images of at most 32 MiB each."));
+                return;
+            }
+            const auto found = std::find(failedUploads_.begin(), failedUploads_.end(), job);
+            if (found != failedUploads_.end()) failedUploads_.erase(found);
+        }
+    }
+    refreshUploadQueue();
+}
+
+INT_PTR CALLBACK App::UploadQueueProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto* app = reinterpret_cast<App*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        auto& dialog = *app->uploadQueueDialog_;
+        dialog.window = window;
+        SetWindowTextW(window, Tr(L"Upload queue"));
+        for (const auto& [id, label] : QueueButtons) SetDlgItemTextW(window, id, Tr(label));
+        dialog.theme.apply(window, app->settings_.appearance, true);
+        app->refreshUploadQueue();
+        return TRUE;
+    }
+    const auto app = reinterpret_cast<App*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!app) return FALSE;
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_NCDESTROY) {
+        app->uploadQueueDialog_->window = nullptr;
+        return FALSE;
+    }
+    if (message == WM_COMMAND) {
+        if (LOWORD(wparam) == IDC_QUEUE_LIST && HIWORD(wparam) == LBN_SELCHANGE)
+            UpdateQueueButtons(*app->uploadQueueDialog_);
+        else if (HIWORD(wparam) == BN_CLICKED) app->uploadQueueAction(window, LOWORD(wparam));
+        return TRUE;
+    }
+    return app->uploadQueueDialog_->theme.handle(window, message, wparam, lparam);
+}
+
+void App::showUploadQueue() {
+    if (uploadQueueDialog_ || choosingRegion_ || exiting_) return;
+    UploadQueueDialog dialog;
+    uploadQueueDialog_ = &dialog;
     choosingRegion_ = true;
-    const bool accepted = EditFields(settingsWindow_ ? settingsWindow_ : hwnd_, settings_.appearance, L"Upload queue", fields);
+    DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_UPLOAD_QUEUE), settingsWindow_ ? settingsWindow_ : hwnd_,
+                    UploadQueueProc, reinterpret_cast<LPARAM>(this));
     choosingRegion_ = false;
-    if (!accepted || exiting_) return;
-    const auto row = FieldNumber(fields[0].value, 0, int(rows.size()) - 1, 0);
-    const int command = FieldNumber(fields[1].value, 0, 6, 0);
-    const auto& task = rows[row];
-    if (!command) {
-        if (!links[row].empty() && CopyText(hwnd_, links[row])) {
-            KillTimer(hwnd_, ClipboardTimer);
-            clipboard_.reset();
-            clipboardState_ = ClipboardState::Copied;
-            report(Tr(L"Link copied to the clipboard."));
-        } else report(Tr(L"Select a completed upload to copy its link."), true);
-    } else if (command >= 5) {
-        const auto saved = std::find(deferredUploads_.begin(), deferredUploads_.end(), task);
-        if (saved == deferredUploads_.end()) report(Tr(L"Select an upload saved for later."), true);
-        else if (command == 5) resumeDeferredUpload(task);
-        else if (DeleteFileW(task->deferredPath.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND)
-            deferredUploads_.erase(saved);
-        else report(Tr(L"Could not remove the saved upload."), true);
-    } else if (!task || std::find(failedUploads_.begin(), failedUploads_.end(), task) == failedUploads_.end()) {
-        report(Tr(L"Select a failed upload to retry or remove it."), true);
-    } else if (command == 4) {
-        if (deferUpload(task)) {
-            failedUploads_.erase(std::find(failedUploads_.begin(), failedUploads_.end(), task));
-            report(Tr(L"Screenshot saved to the deferred upload queue."));
-        } else report(Tr(L"Could not save for later. The queue holds up to 8 images of at most 32 MiB each."), true);
-    } else if (command == 3) {
-        failedUploads_.erase(std::remove(failedUploads_.begin(), failedUploads_.end(), task), failedUploads_.end());
-    } else retryUpload(command == 2 ? UploadProvider::Kappa : UploadProvider::BasePic, task);
+    uploadQueueDialog_ = nullptr;
 }
 
 void App::queueUploadDeletion(const UploadedScreenshot& image) {
@@ -2251,6 +2372,8 @@ void App::startUpload() {
 void App::completeUpload() {
     if (!upload_ || !upload_->finished.load(std::memory_order_acquire)) return;
     auto task = std::move(upload_);
+    const auto* selected = uploadQueueDialog_ && uploadQueueDialog_->window ? SelectedUpload(*uploadQueueDialog_) : nullptr;
+    const auto preferred = selected && selected->job == task ? task->result.link : std::wstring{};
     if (!task->removal.link.empty()) {
         if (task->removed) {
             uploadHistory_.erase(std::remove_if(uploadHistory_.begin(), uploadHistory_.end(),
@@ -2283,6 +2406,7 @@ void App::completeUpload() {
             if (!OpenLens(hwnd_, uploadHistory_.front().link))
                 report(Tr(L"Could not open Google Lens. The link is in Recent uploads."), true);
             startUpload();
+            refreshUploadQueue(preferred);
             return;
         }
         const bool copied = (task->explicitShare || (settings_.upload && settings_.uploadProvider == task->provider)) && task->captureNumber == captureNumber_ && !clipboard_ &&
@@ -2292,6 +2416,7 @@ void App::completeUpload() {
                              : L"Screenshot uploaded. Copy its link from the tray."));
     }
     startUpload();
+    refreshUploadQueue(preferred);
 }
 
 void App::showOutputStatus() {
@@ -2379,6 +2504,50 @@ void App::stopRecording() {
     updateTray();
 }
 
+namespace {
+struct RecordingTestDialog {
+    const Appearance& appearance;
+    const std::wstring& details;
+    const std::wstring& suggestion;
+    DialogTheme theme;
+};
+
+INT_PTR CALLBACK RecordingTestProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& dialog = *reinterpret_cast<RecordingTestDialog*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Recording test results"));
+        SetDlgItemTextW(window, IDC_RECORD_TEST_DETAILS, dialog.details.c_str());
+        SendDlgItemMessageW(window, IDC_RECORD_TEST_DETAILS, EM_SETSEL, 0, 0);
+        SetDlgItemTextW(window, IDC_RECORD_TEST_SUGGESTION, dialog.suggestion.c_str());
+        SetDlgItemTextW(window, IDC_RECORD_TEST_COPY, Tr(L"Copy results"));
+        SetDlgItemTextW(window, IDC_RECORD_TEST_APPLY, Tr(L"Apply lighter profile"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Close"));
+        ShowWindow(GetDlgItem(window, IDC_RECORD_TEST_APPLY), dialog.suggestion.empty() ? SW_HIDE : SW_SHOW);
+        dialog.theme.apply(window, dialog.appearance, true);
+        return TRUE;
+    }
+    const auto dialog = reinterpret_cast<RecordingTestDialog*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!dialog) return FALSE;
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_COMMAND) {
+        if (LOWORD(wparam) == IDC_RECORD_TEST_COPY) {
+            SetDlgItemTextW(window, IDC_RECORD_TEST_STATUS, Tr(CopyText(window, dialog->details)
+                ? L"Recording results copied." : L"Could not copy the recording results."));
+            return TRUE;
+        }
+        if (LOWORD(wparam) == IDC_RECORD_TEST_APPLY && !dialog->suggestion.empty()) {
+            EndDialog(window, IDOK);
+            return TRUE;
+        }
+    }
+    return dialog->theme.handle(window, message, wparam, lparam);
+}
+}
+
 void App::checkRecording() {
     auto result = recorder_.complete();
     if (recorder_.active()) {
@@ -2397,31 +2566,36 @@ void App::checkRecording() {
     if (recordingTrial_) {
         recordingTrial_ = false;
         if (trialCancelled_ || exiting_) return;
-        const int average = result.measuredMs ? MulDiv(result.frames, 1000, result.measuredMs) : 0;
+        const int fpsTenths = result.measuredMs ? MulDiv(result.frames, 10000, result.measuredMs) : 0;
         const int missing = std::max(0, MulDiv(recordingOptions_.fps, result.measuredMs, 1000) - result.frames);
-        auto details = std::wstring(Tr(L"Actual / configured FPS")) + L"  " +
-            std::to_wstring(average) + L" / " + std::to_wstring(recordingOptions_.fps) + L"\n" +
-            Tr(L"Estimated missing frames") + L"  " + std::to_wstring(missing) + L"\n" +
+        constexpr const wchar_t* codecs[]{L"MPEG-4 · MP4", L"Motion JPEG · MOV",
+                                          L"H.264 software · MP4", L"H.264 hardware · MP4"};
+        const auto dimensions = std::to_wstring(result.width) + L" × " + std::to_wstring(result.height);
+        auto details = std::wstring(Tr(L"Encoder")) + L"  " + Tr(codecs[recordingOptions_.codec]) + L"\r\n" +
+            Tr(L"Output resolution") + L"  " + dimensions + L"\r\n" +
+            Tr(L"Actual / configured FPS") + L"  " + std::to_wstring(fpsTenths / 10) + L"." +
+            std::to_wstring(fpsTenths % 10) + L" / " + std::to_wstring(recordingOptions_.fps) + L"\r\n" +
+            Tr(L"Estimated missing frames") + L"  " + std::to_wstring(missing) + L"\r\n" +
             Tr(L"Encoder-reported dropped frames") + L"  " + std::to_wstring(result.dropped);
-        if (!result.saved) details += L"\n\n" + std::wstring(Tr(L"The encoder could not finish the test."));
-        if (result.saved && result.dropped == 0 && average * 10 >= recordingOptions_.fps * 9) {
-            MessageBoxW(hwnd_, details.c_str(), Tr(L"Recording test results"), MB_OK | MB_ICONINFORMATION);
-            return;
-        }
+        if (!result.saved) details += L"\r\n" + std::wstring(Tr(L"The encoder could not finish the test."));
         auto lighter = settings_;
         auto& video = lighter.video;
-        video.codec = 0;
-        video.width = std::min(854, video.width ? video.width : 854);
-        video.height = std::min(480, video.height ? video.height : 480);
-        video.fps = std::max(1, std::min({10, video.fps, average > 0 ? std::max(1, average * 4 / 5) : 8}));
-        video.bitrate = std::min(1600, video.bitrate);
-        video.threads = 1;
-        details += L"\n\n" + std::wstring(Tr(L"Apply the lighter profile?")) + L"\nMPEG-4 · " +
-            std::to_wstring(video.width) + L" × " + std::to_wstring(video.height) + L" · " +
-            std::to_wstring(video.fps) + L" FPS";
+        std::wstring suggestion;
+        if (!result.saved || result.dropped || fpsTenths < recordingOptions_.fps * 9) {
+            video.codec = 0;
+            video.width = std::min(854, video.width ? video.width : 854);
+            video.height = std::min(480, video.height ? video.height : 480);
+            video.fps = std::max(1, std::min({10, video.fps, fpsTenths > 0 ? fpsTenths * 4 / 50 : 8}));
+            video.bitrate = std::min(1600, video.bitrate);
+            video.threads = 1;
+            suggestion = std::wstring(Tr(L"Apply the lighter profile?")) + L"\r\nMPEG-4 · " +
+                std::to_wstring(video.width) + L" × " + std::to_wstring(video.height) + L" · " +
+                std::to_wstring(video.fps) + L" FPS";
+        }
         choosingRecording_ = true;
-        const bool apply = MessageBoxW(hwnd_, details.c_str(), Tr(L"Recording test results"),
-                                      MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) == IDYES;
+        RecordingTestDialog dialog{settings_.appearance, details, suggestion, {}};
+        const bool apply = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_RECORD_TEST), hwnd_, RecordingTestProc,
+                                           reinterpret_cast<LPARAM>(&dialog)) == IDOK;
         choosingRecording_ = false;
         if (apply && !exiting_) {
             if (writeSettings(lighter)) settings_.video = lighter.video;
@@ -3012,14 +3186,24 @@ std::wstring CurrentDisplayLayout() {
     return result;
 }
 
-constexpr int WindowRegionUnits = 100000;
+BOOL CALLBACK CollectDisplayBounds(HMONITOR, HDC, LPRECT bounds, LPARAM data) {
+    reinterpret_cast<std::vector<RECT>*>(data)->push_back(*bounds);
+    return TRUE;
+}
+
+bool RegionIsDisplayed(const RECT& region) {
+    std::vector<RECT> displays;
+    if (!EnumDisplayMonitors(nullptr, nullptr, CollectDisplayBounds, reinterpret_cast<LPARAM>(&displays))) return false;
+    return DisplaysCoverRegion(region, displays);
+}
 
 RECT ScreenClient(HWND window) {
     RECT bounds{};
     if (!window || !IsWindowVisible(window) || IsIconic(window) || !GetClientRect(window, &bounds)) return {};
-    POINT top{bounds.left, bounds.top}, bottom{bounds.right, bounds.bottom};
-    if (!ClientToScreen(window, &top) || !ClientToScreen(window, &bottom)) return {};
-    return {top.x, top.y, bottom.x, bottom.y};
+    SetLastError(ERROR_SUCCESS);
+    if (!MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&bounds), 2) && GetLastError() != ERROR_SUCCESS)
+        return {};
+    return bounds;
 }
 
 void App::bindRegion(HWND foreground) {
@@ -3055,6 +3239,10 @@ void App::finishBoundRegion(RECT region) {
         report(Tr(L"The target window moved. Select the region again."), true);
         return;
     }
+    if (!RegionIsDisplayed(region)) {
+        report(Tr(L"Part of the saved region is outside the active displays. Move the window and try again."), true);
+        return;
+    }
     const auto path = WindowProcessPath(window);
     if (path.empty()) {
         report(Tr(L"Could not identify the target application."), true);
@@ -3079,12 +3267,8 @@ void App::finishBoundRegion(RECT region) {
         choosingRegion_ = false;
         if (!replace || exiting_) return;
     }
-    const RECT normalized{MulDiv(region.left - client.left, WindowRegionUnits, Width(client)),
-                          MulDiv(region.top - client.top, WindowRegionUnits, Height(client)),
-                          MulDiv(region.right - client.left, WindowRegionUnits, Width(client)),
-                          MulDiv(region.bottom - client.top, WindowRegionUnits, Height(client))};
     auto update = settings_;
-    update.regions[slot] = {normalized, Trim(fields[1].value).substr(0, 48), {}, path};
+    update.regions[slot] = {WindowRelativeRegion(region, client), Trim(fields[1].value).substr(0, 48), {}, path};
     if (writeSettings(update)) {
         settings_.regions[slot] = std::move(update.regions[slot]);
         report(Tr(L"Window-bound region saved."));
@@ -3106,14 +3290,13 @@ void App::exactCapture(int slot, HWND foreground) {
                 report(Tr(L"Activate the matching application to capture this saved region."), true);
                 return;
             }
-            const auto& r = saved.area;
-            const RECT bounds{client.left + MulDiv(r.left, Width(client), WindowRegionUnits),
-                              client.top + MulDiv(r.top, Height(client), WindowRegionUnits),
-                              client.left + MulDiv(r.right, Width(client), WindowRegionUnits),
-                              client.top + MulDiv(r.bottom, Height(client), WindowRegionUnits)};
-            RECT visible{};
-            if (!IntersectRect(&visible, &bounds, &desktop) || !EqualRect(&visible, &bounds)) {
-                report(Tr(L"Move the saved region fully onto the desktop."), true);
+            const RECT bounds = WindowScreenRegion(saved.area, client);
+            if (IsRectEmpty(&bounds)) {
+                report(Tr(L"The saved region is too small. Enlarge the window and try again."), true);
+                return;
+            }
+            if (!RegionIsDisplayed(bounds)) {
+                report(Tr(L"Part of the saved region is outside the active displays. Move the window and try again."), true);
                 return;
             }
             auto image = Image::Capture(bounds, settings_.advanced.cursor);
@@ -3316,7 +3499,7 @@ void App::recordShortcut(HWND owner) {
         profiles.push_back(name.empty() ? ProfileNames[i] : name);
     }
     std::vector<InputField> fields{
-        {L"Capture action", L"0", actions},
+        {L"Capture action", std::to_wstring(std::max(0, invalidHotkeyAction_)), actions},
         {L"Shortcut", L"", {}, true},
         {L"Capture profile", L"0", profiles},
         {L"Existing shortcuts", L"0", {L"Keep and add", L"Replace for this action"}},
@@ -3351,16 +3534,18 @@ void App::recordShortcut(HWND owner) {
         });
         constexpr int probeId = 74;
         if (!registered && !RegisterHotKey(hwnd_, probeId, probe.mods | MOD_NOREPEAT, probe.key))
-            problem = std::wstring(Tr(Actions[action].title)) + Tr(L" — the shortcut is already in use or unavailable.");
+            problem = std::wstring(Tr(Actions[action].title)) + Tr(L" — Windows could not register this shortcut. It may be in use or reserved.");
         else if (!registered) UnregisterHotKey(hwnd_, probeId);
         if (problem.empty()) {
             advancedKeysDraft_ = std::move(update.keys);
+            highlightHotkey(owner, -1, false);
             if (GetDlgItem(owner, Actions[action].control))
                 SetDlgItemTextW(owner, Actions[action].control, advancedKeysDraft_[action].c_str());
             return;
         }
     }
     MessageBoxW(owner, problem.c_str(), Tr(L"Hotkeys · Vyriz"), MB_OK | MB_ICONWARNING);
+    highlightHotkey(owner, action, true);
 }
 
 void App::fillRecentMenu(TrayPopup& popup) {
@@ -4631,6 +4816,20 @@ bool App::settingsChanged(HWND window) const {
     return invalid || SettingsText(draft) != SettingsText(settings_);
 }
 
+void App::highlightHotkey(HWND window, int action, bool focus) {
+    if (const HWND old = GetDlgItem(window, invalidHotkey_)) InvalidateRect(old, nullptr, TRUE);
+    invalidHotkeyAction_ = action;
+    invalidHotkey_ = action < 0 ? 0 : Actions[action].control ? Actions[action].control : IDC_RECORD_SHORTCUT;
+    if (!invalidHotkey_) return;
+    const auto field = GetDlgItem(window, invalidHotkey_);
+    InvalidateRect(field, nullptr, TRUE);
+    if (!focus) return;
+    settingsPage_ = IDC_PAGE_HOTKEYS;
+    ShowSettingsPage(window, settingsPage_);
+    SetFocus(field);
+    if (invalidHotkey_ != IDC_RECORD_SHORTCUT) SendMessageW(field, EM_SETSEL, 0, -1);
+}
+
 bool App::saveSettingsWindow(HWND window, bool showErrors) {
     if (IsEditorOpen()) {
         if (showErrors) FocusEditor();
@@ -4654,11 +4853,14 @@ bool App::saveSettingsWindow(HWND window, bool showErrors) {
     std::wstring problem;
     const auto oldLanguage = settings_.language;
     const bool changed = SettingsText(update) != SettingsText(settings_);
-    if (changed && !applySettings(update, problem)) {
-        SetDlgItemTextW(window, IDC_SETTINGS_STATUS, Tr(L"Unsaved changes"));
+    int invalidAction = -1;
+    if (changed && !applySettings(update, problem, &invalidAction)) {
+        SetDlgItemTextW(window, IDC_SETTINGS_STATUS, Tr(invalidAction < 0 ? L"Unsaved changes" : L"Check the highlighted shortcut"));
         if (showErrors) MessageBoxW(window, problem.c_str(), Tr(L"Settings · Vyriz"), MB_OK | MB_ICONWARNING);
+        highlightHotkey(window, invalidAction, showErrors);
         return false;
     }
+    highlightHotkey(window, -1, false);
     advancedDraft_ = settings_.advanced;
     appearanceDraft_ = settings_.appearance;
     advancedKeysDraft_ = settings_.keys;
@@ -4852,11 +5054,16 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
             control == IDC_SETTINGS_FONT_FACE || control == IDC_TRAY_FONT_FACE ||
             control == IDC_TOOLBAR_FACE || control == IDC_TEXT_FACE || !IsWindowEnabled(reinterpret_cast<HWND>(lparam));
         SetBkColor(dc, background);
-        SetTextColor(dc, subdued ? app->settingsPalette_.muted : app->settingsPalette_.text);
+        const auto warning = GetRValue(background) + GetGValue(background) + GetBValue(background) < 384
+            ? RGB(255, 158, 156) : RGB(153, 20, 30);
+        SetTextColor(dc, control == app->invalidHotkey_ && control ? warning :
+                     subdued ? app->settingsPalette_.muted : app->settingsPalette_.text);
         return reinterpret_cast<INT_PTR>(rail ? app->settingsRailBrush_ : app->settingsBrush_);
     }
     case WM_COMMAND:
         if (HIWORD(wparam) == BN_CLICKED && ShowSettingHelp(window, LOWORD(wparam))) return TRUE;
+        if (HIWORD(wparam) == EN_CHANGE && LOWORD(wparam) == app->invalidHotkey_)
+            app->highlightHotkey(window, -1, false);
         if (const auto id = LOWORD(wparam); id != IDOK && id != IDCANCEL &&
             std::none_of(std::begin(SettingsPages), std::end(SettingsPages),
                          [id](const auto& page) { return page.first == id; }) &&
@@ -5026,6 +5233,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         app->releaseSettingsFonts();
         app->settingsFontResource_.load({});
         app->settingsWindow_ = nullptr;
+        app->invalidHotkey_ = 0;
+        app->invalidHotkeyAction_ = -1;
         break;
     default: break;
     }

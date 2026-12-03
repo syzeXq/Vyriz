@@ -1,4 +1,4 @@
-# Vyriz 4.14.0 user guide
+# Vyriz 4.14.1 user guide
 
 ## Install and set up
 
@@ -245,8 +245,10 @@ Open **Tray → Recent captures → Capture history**. Select up to 16 captures 
 
 ## Recording test, deferred uploads and window-bound regions
 
-- **Test recording.** Open **Tray → Tools → Test recording (10 seconds)** and select the area you want to record. Move or scroll as you would in a real recording. The results show the measured and configured FPS, estimated missing frames and drops reported by the encoder. If offered, apply the lighter profile and retest. The test discards the temporary video.
-- **Upload later.** Use **Tray → Tools → Capture to upload later** to store a screenshot locally, even with automatic uploads enabled. In **Tools → Upload queue** or **Settings → Upload → Upload queue**, select a saved item and choose **Send saved upload** or **Remove saved upload**. Confirm the host when you send it. You can also select a failed upload and choose **Save for later**. The local queue survives a restart and holds eight images of up to 32 MiB each. If a saved upload fails, it returns to the deferred queue.
-- **Follow a window.** Activate the target window, then open **Capture modes → Bind region to active window**. Draw a region inside the window, choose one of the three saved slots and optionally name it. To reuse it, activate a window from the same application and run the saved region command from the tray or its assigned hotkey. Vyriz uses the same relative position and size inside the window after it moves or resizes. Keep the selected area visible on the desktop.
+- **Test recording.** Open **Tray → Tools → Test recording (10 seconds)** and select the area you want to record. Move or scroll as you would in a real recording. The results show the measured and configured FPS, estimated missing frames and drops reported by the encoder. If offered, apply the lighter profile and retest. Click **Copy results** to copy the actual output resolution, encoder, FPS and frame counts. The test discards the temporary video.
+- **Upload later.** Use **Tray → Tools → Capture to upload later** to store a screenshot locally, even with automatic uploads enabled. In **Tools → Upload queue** or **Settings → Upload → Upload queue**, select a saved item and choose **Send** or **Remove from queue**. Confirm the host when you send it. You can also select a failed upload and choose **Save for later**. The local queue survives a restart and holds eight images of up to 32 MiB each. If a saved upload fails, it returns to the deferred queue.
+- **Follow a window.** Activate the target window, then open **Capture modes → Bind region to active window**. Draw a region inside the window, choose one of the three saved slots and optionally name it. To reuse it, activate a window from the same application and run the saved region command from the tray or its assigned hotkey. Vyriz uses the same relative position and size inside the window after it moves or resizes. If part of the region falls outside active displays or in a gap between them, move the window and try again. The saved slot remains available.
 - **Filter history.** In **Capture history**, choose an application and a period. These filters combine with favorites, filename and OCR text search. Older captures with the standard filename format may already show an app. For other older files, use **Unknown application**. Date filters use the file's last-modified date.
 - **Settings help.** Select **?** next to a setting for an explanation of how to use it and what it affects. Look for it in Capture, Image, Appearance, Highlight, Upload, Displays and Advanced.
+
+When a shortcut conflicts, Vyriz names the commands or reports that Windows could not register the key. Settings select the affected field. Shortcuts edited through **Record shortcut** open with the affected command selected.

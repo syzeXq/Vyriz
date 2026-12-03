@@ -178,6 +178,8 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     temporary_=stem+L".recording";
     log_=stem+L".log";
     trial_ = trial;
+    width_ = w;
+    height_ = h;
     progress_ = trial ? stem + L".progress" : std::wstring{};
     const auto n=[](int i){return std::to_wstring(i);};
     std::vector<std::wstring> args{encoder,L"-hide_banner",L"-loglevel",L"error",L"-n",L"-stdin",
@@ -271,6 +273,8 @@ RecordingResult Recorder::complete(bool shuttingDown) {
     WIN32_FILE_ATTRIBUTE_DATA data{};
     if (trial_) {
         RecordingResult result;
+        result.width = width_;
+        result.height = height_;
         const auto end = stoppedAt_ ? stoppedAt_ : GetTickCount64();
         result.measuredMs = static_cast<int>(std::clamp<ULONGLONG>(end - startedAt_, 1, 10000));
         if (FILE* file = _wfopen(progress_.c_str(), L"rb")) {
