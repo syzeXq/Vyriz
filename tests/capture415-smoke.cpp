@@ -360,12 +360,19 @@ int wmain(int argc, wchar_t** argv) {
     Drag(selector, {188, 222}, {351, 345});
     auto disk = Window(L"#32770", L"Recording disk space");
     Check(disk != nullptr, "warn about available space before starting the recorder");
+    // MB_YESNO has no Cancel action: WM_CLOSE is ignored. Decline via No.
+    const auto videosBeforeDecline = CountFiles(folder, L"*.mp4");
     const auto decline = GetDlgItem(disk, IDNO);
     Check(decline != nullptr, "find the No button in the native disk-space warning");
     PostMessageW(decline, BM_CLICK, 0, 0);
-    Check(Wait([&] { return !IsWindow(disk); }) && CountFiles(folder, L"*.recording") == 0,
-          "cancel a low-space recording without creating a video");
+    Check(Wait([&] { return !IsWindow(disk); }), "No dismisses the low-space warning");
+    // Graceful shutdown waits for the app to finish handling the dialog result.
+    // Check afterward so a recorder started by mistake cannot race this assertion.
     CloseApp(tray);
+    Check(CountFiles(folder, L"*.recording") == 0,
+          "declining a low-space recording leaves no temporary video");
+    Check(CountFiles(folder, L"*.mp4") == videosBeforeDecline,
+          "declining a low-space recording creates no finalized video");
 
     Write(ini, config + L"VideoSeconds=1\r\n");
     tray = Launch(argv[1]);
