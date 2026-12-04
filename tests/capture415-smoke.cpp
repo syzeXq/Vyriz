@@ -10,7 +10,7 @@
 
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1;
-constexpr WPARAM Quick = 112, Light = 496, Ocr = 508, VideoHistory = 520;
+constexpr WPARAM Quick = 112, Light = 496, Ocr = 508, VideoHistory = 520, Record = 208;
 HANDLE app = nullptr;
 COLORREF background = RGB(255, 255, 255);
 bool showText = false;
@@ -69,6 +69,25 @@ void CloseApp(HWND tray) {
     Check(WaitForSingleObject(app, 5000) == WAIT_OBJECT_0, "app exits cleanly");
     CloseHandle(app);
     app = nullptr;
+}
+
+void CrashApp() {
+    Check(TerminateProcess(app, 23) && WaitForSingleObject(app, 5000) == WAIT_OBJECT_0,
+          "simulate a crash before closing the failed-save queue");
+    CloseHandle(app);
+    app = nullptr;
+}
+
+int CountFiles(const std::wstring& folder, const wchar_t* pattern) {
+    WIN32_FIND_DATAW data{};
+    const auto find = FindFirstFileW((folder + L"\\" + pattern).c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return 0;
+    int count = 0;
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) ++count;
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return count;
 }
 
 SIZE_T PrivateBytes() {
@@ -205,6 +224,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto stored = folder + L"\\Vyriz_Recorded-test.mp4";
     Check(CopyFileW(argv[3], stored.c_str(), FALSE), "create an existing recording fixture");
     const auto ini = profile + L"\\settings.ini";
+    const auto recovery = profile + L"\\SaveRecovery";
     const auto config = std::wstring(L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nUpdateCheck=0\r\nCopy=1\r\n") +
         L"Notify=0\r\nUpload=0\r\nFolderLayout=0\r\nSave=0\r\nLightRegion=Ctrl+Shift+F3\r\nReadTextCopy=Ctrl+Shift+F4\r\n"
         L"Quick=Ctrl+Shift+F5\r\nVideoHistory=Ctrl+Shift+F6\r\nOcrLanguage=en-US\r\nVideoFolder=" + folder + L"\r\n";
@@ -285,12 +305,18 @@ int wmain(int argc, wchar_t** argv) {
           std::wstring(name).find(L".png") != std::wstring::npos, "the save notification opens retry for the named image");
     PostMessageW(notice, WM_CLOSE, 0, 0);
     Check(Wait([&] { return !IsWindow(notice); }), "cancel the retry opened from the notification");
+    Check(CountFiles(recovery, L"*.vsave") == 2, "publish both recovery copies before a crash");
+    CrashApp();
+    const auto incomplete = recovery + L"\\save-0123456789abcdef0123456789abcdef.vpart";
+    Write(incomplete, L"interrupted save");
+    tray = Launch(argv[1]);
+    Check(CountFiles(recovery, L"*.vpart") == 0, "clean an unfinished recovery file at startup");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.15.0");
+    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.15.1");
     Check(settings != nullptr, "open settings");
     PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
     auto queue = Window(L"#32770", L"Unsaved screenshots");
-    Check(queue && SendDlgItemMessageW(queue, IDC_SAVE_QUEUE_LIST, LB_GETCOUNT, 0, 0) == 2, "keep both failed screenshots");
+    Check(queue && SendDlgItemMessageW(queue, IDC_SAVE_QUEUE_LIST, LB_GETCOUNT, 0, 0) == 2, "restore both failed screenshots after a crash");
     wchar_t error[256]{};
     GetDlgItemTextW(queue, IDC_SAVE_QUEUE_ERROR, error, std::size(error));
     Check(std::wstring(error) == L"The destination folder is unavailable.", "name the actual save failure");
@@ -312,7 +338,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto match = FindFirstFileW((folder + L"\\*.png").c_str(), &data);
         if (match == INVALID_HANDLE_VALUE) return false;
         FindClose(match);
-        return true;
+        return CountFiles(recovery, L"*.vsave") == 1;
     });
     Check(written, "retry writes the screenshot to the replacement folder");
     PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
@@ -321,8 +347,37 @@ int wmain(int argc, wchar_t** argv) {
           "retry removes only the recovered screenshot");
     PostMessageW(queue, WM_CLOSE, 0, 0);
     Check(Wait([&] { return !IsWindow(queue); }), "close the failed queue");
-    PostMessageW(tray, WM_ENDSESSION, TRUE, 0);
-    Check(WaitForSingleObject(app, 6000) == WAIT_OBJECT_0, "close the isolated test session");
-    CloseHandle(app);
+    CloseApp(tray);
+    Check(CountFiles(recovery, L"*.vsave") == 1, "normal exit retains the remaining recovery file");
+    Write(ini, config + L"VideoBitrate=100000\r\nVideoSeconds=86400\r\n");
+    tray = Launch(argv[1]);
+    PostMessageW(tray, WM_HOTKEY, Record, 0);
+    auto source = Window(L"#32770", L"Start screen recording");
+    Check(source != nullptr, "open recording source with a large disk-space requirement");
+    PostMessageW(source, WM_COMMAND, IDOK, 0);
+    selector = Window(L"Kadr.Editor");
+    Check(selector != nullptr, "select a recording region");
+    Drag(selector, {188, 222}, {351, 345});
+    auto disk = Window(L"#32770", L"Recording disk space");
+    Check(disk != nullptr, "warn about available space before starting the recorder");
+    const auto decline = GetDlgItem(disk, IDNO);
+    Check(decline != nullptr, "find the No button in the native disk-space warning");
+    PostMessageW(decline, BM_CLICK, 0, 0);
+    Check(Wait([&] { return !IsWindow(disk); }) && CountFiles(folder, L"*.recording") == 0,
+          "cancel a low-space recording without creating a video");
+    CloseApp(tray);
+
+    Write(ini, config + L"VideoSeconds=1\r\n");
+    tray = Launch(argv[1]);
+    PostMessageW(tray, WM_HOTKEY, Record, 0);
+    source = Window(L"#32770", L"Start screen recording");
+    Check(source != nullptr, "open a short recording source");
+    PostMessageW(source, WM_COMMAND, IDOK, 0);
+    selector = Window(L"Kadr.Editor");
+    Check(selector != nullptr, "select a region for the short recording");
+    Drag(selector, {188, 222}, {351, 345});
+    Check(Wait([&] { return CountFiles(folder, L"*.mp4") == 2; }, 14000),
+          "record normally when the destination has enough room");
+    CloseApp(tray);
     return 0;
 }

@@ -10,6 +10,15 @@ struct VideoSettings {
     std::wstring folder;
     std::wstring audio;
 };
+inline std::uint64_t RecordingSpaceNeeded(const VideoSettings& settings) {
+    constexpr std::uint64_t minimum = 256ull * 1024 * 1024;
+    if (settings.limitSeconds <= 0 || settings.codec == 1) return minimum;
+    const std::uint64_t rate = settings.bitrate + (settings.audio.empty() ? 0 : 96);
+    const auto estimate = rate * 125 * settings.limitSeconds;
+    const auto recommended = estimate + estimate / 10;
+    return recommended > minimum ? recommended : minimum;
+}
+
 bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings);
 bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& settings);
 struct RecordingResult {

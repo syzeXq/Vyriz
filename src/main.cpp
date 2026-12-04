@@ -13,6 +13,7 @@
 #include "window_region.h"
 #include "light_capture.h"
 #include "video_history.h"
+#include "save_recovery.h"
 #include <atomic>
 
 #include <bcrypt.h>
@@ -230,6 +231,9 @@ enum class ClipboardState { Idle, Pending, Copied, Failed };
 struct SaveJob {
     Image image;
     std::wstring folder, name, path, savedPath, uploadPath, sourcePath, captureKey, application;
+    std::wstring recoveryDirectory, recoveryFile;
+    std::uint64_t recoveryBytes = 0;
+    bool recoveryCleanupFailed = false;
     std::size_t decodeBudget = 0;
     ExportOptions options;
     std::shared_ptr<Image> shared;
@@ -651,23 +655,47 @@ bool SaveJobImage(SaveJob& job, bool prepareUpload = true) {
         const auto options = BrowserImage(job.options.format) ? job.options : ExportOptions{};
         return SaveTemporaryImage(job.source(), options, job.savedPath);
     }
+    Image recovered;
+    if (!job.source() && !job.recoveryFile.empty()) {
+        recovered = LoadRecoveryImage(job.recoveryFile);
+        if (!recovered) {
+            SetLastError(ERROR_CRC);
+            return false;
+        }
+    }
+    const auto& image = recovered ? recovered : job.source();
     if (job.path.empty()) {
-        if (!SaveImage(job.source(), job.folder, job.name, job.options, &job.savedPath)) return false;
+        if (!SaveImage(image, job.folder, job.name, job.options, &job.savedPath)) return false;
     } else {
-        if (!SaveImageAs(job.source(), job.path, job.options)) return false;
+        if (!SaveImageAs(image, job.path, job.options)) return false;
         job.savedPath = job.path;
     }
     if (prepareUpload && job.uploadEpoch) {
         job.captureKey = CaptureUploadKey(job.savedPath);
-        if (!BrowserImage(job.options.format)) SaveTemporaryImage(job.source(), {}, job.uploadPath);
+        if (!BrowserImage(job.options.format)) SaveTemporaryImage(image, {}, job.uploadPath);
     }
     return true;
 }
 
+void PreserveFailedSave(SaveJob& job) {
+    if (job.uploadOnly || !job.recoveryFile.empty()) return;
+    RecoverySave record{{}, job.name, job.folder, job.path, job.application, job.options, job.error};
+    if (WriteRecoverySave(job.recoveryDirectory, record, job.source())) {
+        job.recoveryFile = std::move(record.file);
+        job.recoveryBytes = record.bytes;
+    }
+}
+
+void RunSave(SaveJob& job, bool prepareUpload = true) {
+    job.saved = SaveJobImage(job, prepareUpload);
+    job.error = job.saved ? 0 : GetLastError();
+    if (job.saved) job.recoveryCleanupFailed = !DeleteRecoverySave(job.recoveryFile);
+    else PreserveFailedSave(job);
+}
+
 unsigned __stdcall SaveWorker(void* data) {
     auto& job = *static_cast<SaveJob*>(data);
-    job.saved = SaveJobImage(job);
-    job.error = job.saved ? 0 : GetLastError();
+    RunSave(job);
     PostMessageW(job.notify, SaveMessage, job.sequence, 0);
     return 0;
 }
@@ -721,6 +749,10 @@ private:
     std::deque<std::unique_ptr<SaveJob>> pending_;
     std::unique_ptr<SaveJob> saving_;
     std::deque<std::unique_ptr<SaveJob>> failedSaves_;
+    std::wstring recoveryDirectory_;
+    void loadFailedSaves();
+    bool trimFailedSaves();
+    bool hasVolatileSaves() const;
     UINT_PTR retryNotice_ = 0;
     std::wstring lastSaved_;
     UINT_PTR uploadEpoch_ = 1;
@@ -979,6 +1011,7 @@ void App::readSettings() {
             settingsFile_ = JoinPath(configFolder, L"settings.ini");
             uploadHistoryFile_ = JoinPath(configFolder, L"uploads.tsv");
             draftFile_ = JoinPath(configFolder, L"editor-draft.vyriz");
+            recoveryDirectory_ = JoinPath(configFolder, L"SaveRecovery");
         }
     }
     welcomeNeeded_ = !GetPrivateProfileIntW(LegacyProfile, L"Onboarded", 0, settingsFile_.c_str()) &&
@@ -992,6 +1025,7 @@ void App::readSettings() {
         videos_.setPath(settingsFile_ + L".videos");
     }
     UiLanguage = settings_.language;
+    loadFailedSaves();
 }
 
 Settings App::loadSettings(const std::wstring& path) const {
@@ -2003,12 +2037,14 @@ void App::tryClipboard() {
 }
 
 void App::enqueue(std::unique_ptr<SaveJob> job) {
+    if (!job->uploadOnly) job->recoveryDirectory = recoveryDirectory_;
     job->sequence = ++nextSequence_;
     std::size_t queuedBytes = job->source().bytes();
     if (saving_) queuedBytes += saving_->source().bytes();
     for (const auto& queued : pending_) queuedBytes += queued->source().bytes();
     if ((saving_ || !pending_.empty()) && (queuedBytes > 96u * 1024 * 1024 || pending_.size() >= 6)) {
         job->error = ERROR_BUSY;
+        PreserveFailedSave(*job);
         saveOutcome(std::move(job), true);
         return;
     }
@@ -2022,8 +2058,7 @@ void App::startSave() {
         pending_.pop_front();
         worker_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, SaveWorker, saving_.get(), 0, nullptr));
         if (worker_) return;
-        saving_->saved = SaveJobImage(*saving_);
-        saving_->error = saving_->saved ? 0 : GetLastError();
+        RunSave(*saving_);
         completeSave(true);
     }
 }
@@ -2039,7 +2074,6 @@ void App::completeSave(bool notify) {
 }
 
 namespace {
-constexpr std::size_t FailedSaveLimit = 8;
 constexpr std::size_t FailedSaveBytes = 96u * 1024u * 1024u;
 
 std::wstring SaveJobName(const SaveJob& job) {
@@ -2049,12 +2083,59 @@ std::wstring SaveJobName(const SaveJob& job) {
 
 const wchar_t* SaveFailure(DWORD error) {
     if (error == ERROR_BUSY) return Tr(L"The save queue is busy.");
+    if (error == ERROR_CRC) return Tr(L"The recovery copy is missing or damaged.");
     if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) return Tr(L"The disk is full.");
     if (error == ERROR_ACCESS_DENIED || error == ERROR_WRITE_PROTECT) return Tr(L"The destination is not writable.");
     if (error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY || error == ERROR_INVALID_DRIVE ||
         error == ERROR_BAD_NETPATH || error == ERROR_NOT_READY) return Tr(L"The destination folder is unavailable.");
     return Tr(L"Could not write the screenshot.");
 }
+}
+
+void App::loadFailedSaves() {
+    for (auto& entry : ReadRecoverySaves(recoveryDirectory_)) {
+        auto job = std::make_unique<SaveJob>();
+        job->recoveryFile = std::move(entry.file);
+        job->recoveryBytes = entry.bytes;
+        job->name = std::move(entry.name);
+        job->folder = std::move(entry.folder);
+        job->path = std::move(entry.path);
+        job->application = std::move(entry.application);
+        job->options = entry.options;
+        job->error = entry.error;
+        job->sequence = ++nextSequence_;
+        job->notify = hwnd_;
+        failedSaves_.push_front(std::move(job));
+    }
+    trimFailedSaves();
+}
+
+bool App::trimFailedSaves() {
+    std::uint64_t disk = 0;
+    std::size_t memory = 0;
+    for (const auto& entry : failedSaves_) {
+        disk += entry->recoveryBytes;
+        memory += entry->source().bytes();
+    }
+    bool removed = false;
+    while (failedSaves_.size() > RecoverySaveLimit || disk > RecoverySaveBytes || memory > FailedSaveBytes) {
+        const auto oldest = std::find_if(failedSaves_.rbegin(), failedSaves_.rend(), [&](const auto& item) {
+            if (item == failedSaves_.front()) return false;
+            return failedSaves_.size() > RecoverySaveLimit || (disk > RecoverySaveBytes && item->recoveryBytes) ||
+                   (memory > FailedSaveBytes && item->source().bytes());
+        });
+        if (oldest == failedSaves_.rend() || !DeleteRecoverySave((*oldest)->recoveryFile)) break;
+        disk -= (*oldest)->recoveryBytes;
+        memory -= (*oldest)->source().bytes();
+        failedSaves_.erase(std::prev(oldest.base()));
+        removed = true;
+    }
+    return removed;
+}
+
+bool App::hasVolatileSaves() const {
+    return std::any_of(failedSaves_.begin(), failedSaves_.end(),
+                       [](const auto& job) { return job->recoveryFile.empty(); });
 }
 
 void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
@@ -2068,28 +2149,28 @@ void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
     lastSaveError_ = result->error;
     saveFailed_ = !result->saved;
     if (saveFailed_) {
-        std::size_t bytes = result->source().bytes();
-        for (const auto& item : failedSaves_) bytes += item->source().bytes();
-        bool removed = false;
-        while (!failedSaves_.empty() && (failedSaves_.size() >= FailedSaveLimit || bytes > FailedSaveBytes)) {
-            bytes -= failedSaves_.back()->source().bytes();
-            failedSaves_.pop_back();
-            removed = true;
-        }
         const auto sequence = result->sequence;
+        const bool persisted = !result->recoveryFile.empty();
+        if (persisted) {
+            result->image = {};
+            result->shared.reset();
+        }
+        failedSaves_.push_front(std::move(result));
+        const bool removed = trimFailedSaves();
         if (notify) {
-            auto name = SaveJobName(*result);
+            const auto& item = *failedSaves_.front();
+            auto name = SaveJobName(item);
             if (name.size() > 72) name = name.substr(0, 69) + L"…";
-            auto message = name + L"\n" + SaveFailure(result->error) + L" " +
+            auto message = name + L"\n" + SaveFailure(item.error) + L" " +
                 Tr(L"Click to choose another folder.");
-            if (removed) message += L"\n" + std::wstring(Tr(L"The oldest unsaved item was removed to free memory."));
-            failedSaves_.push_front(std::move(result));
+            if (!persisted) message += L"\n" + std::wstring(Tr(L"The recovery copy could not be saved. Keep Vyriz open."));
+            if (removed) message += L"\n" + std::wstring(Tr(L"The oldest screenshot was removed from the full save queue."));
             report(message.c_str(), true, sequence);
-        } else {
-            failedSaves_.push_front(std::move(result));
         }
         return;
     }
+    if (notify && result->recoveryCleanupFailed)
+        report(Tr(L"The screenshot saved, but the recovery copy could not be removed."), true);
     lastSaved_ = result->savedPath;
     if (result->captureNumber && result->captureNumber == captureNumber_) {
         lastCapturePath_ = lastSaved_;
@@ -2651,7 +2732,10 @@ void App::showFailedSaves() {
     if (dialog.discard) {
         const auto found = std::find_if(failedSaves_.begin(), failedSaves_.end(),
             [&](const auto& job) { return job->sequence == dialog.selected; });
-        if (found != failedSaves_.end()) failedSaves_.erase(found);
+        if (found != failedSaves_.end()) {
+            if (DeleteRecoverySave((*found)->recoveryFile)) failedSaves_.erase(found);
+            else report(Tr(L"Could not remove the recovery copy."), true);
+        }
     } else retrySave(dialog.selected);
 }
 
@@ -2744,7 +2828,7 @@ void App::retrySave(UINT_PTR sequence) {
 }
 
 bool App::confirmUnsavedExit() {
-    return failedSaves_.empty() || MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_,
+    return !hasVolatileSaves() || MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_,
         Tr(L"Some screenshots are still unsaved and will be lost when you exit. Exit Vyriz?"),
         Title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
@@ -2761,6 +2845,22 @@ void App::beginRecording(RECT area) {
             return;
         }
         folder = temporary;
+    }
+    if (!recordingTrial_ && EnsureFolder(folder)) {
+        ULARGE_INTEGER available{};
+        const auto recommended = RecordingSpaceNeeded(recordingOptions_);
+        if (GetDiskFreeSpaceExW(folder.c_str(), &available, nullptr, nullptr) && available.QuadPart < recommended) {
+            constexpr std::uint64_t MiB = 1024 * 1024;
+            const auto message = std::wstring(Tr(L"The recording folder is low on free space.")) + L"\n\n" + folder +
+                L"\n" + Tr(L"Available") + L"  " + std::to_wstring(available.QuadPart / MiB) + L" MiB\n" +
+                Tr(L"Recommended") + L"  " + std::to_wstring((recommended + MiB - 1) / MiB) + L" MiB\n\n" +
+                Tr(L"Start recording anyway?");
+            choosingRecording_ = true;
+            const bool proceed = MessageBoxW(hwnd_, message.c_str(), Tr(L"Recording disk space"),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+            choosingRecording_ = false;
+            if (!proceed || exiting_) return;
+        }
     }
     DwmFlush();
     if (!recorder_.start(area, recordingOptions_, folder, error, recordingTrial_)) {
@@ -4845,7 +4945,7 @@ bool App::updateBusy() const {
     return !IsWindowEnabled(hwnd_) || welcomeNeeded_ || choosingUpdates_ || choosingRegion_ || choosingRecording_ || reviewingOcr_ ||
         IsEditorOpen() || IsLightCaptureOpen() || quickOcrWorker_ || (settingsWindow_ && !IsWindowEnabled(settingsWindow_)) ||
         hotkeyRecording_ || trayPopup_ || scroll_ || recorder_.active() || delayed_ ||
-        saving_ || !pending_.empty() || !failedSaves_.empty() || clipboard_ || upload_ || !pendingUploads_.empty() || utility_;
+        saving_ || !pending_.empty() || hasVolatileSaves() || clipboard_ || upload_ || !pendingUploads_.empty() || utility_;
 }
 
 void App::checkUpdate(bool manual) {
@@ -5587,9 +5687,11 @@ void App::shutdown() {
             continue;
         }
         if (item->uploadOnly) continue;
-        if (!SaveJobImage(*item, false))
+        RunSave(*item, false);
+        if (!item->saved && item->recoveryFile.empty())
             report(Tr(L"Could not save one of the last screenshots."), true);
-        else if (!item->path.empty() || !item->application.empty()) history_.remember(item->savedPath, item->application);
+        else if (item->saved && (!item->path.empty() || !item->application.empty()))
+            history_.remember(item->savedPath, item->application);
     }
     history_.flush();
     videos_.flush();

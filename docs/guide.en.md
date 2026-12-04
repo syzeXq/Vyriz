@@ -1,4 +1,4 @@
-# Vyriz 4.15.0 user guide
+# Vyriz 4.15.1 user guide
 
 ## Install and set up
 
@@ -258,4 +258,6 @@ When a shortcut conflicts, Vyriz names the commands or reports that Windows coul
 - Open **Tray → Capture modes → Lightweight region**, then drag with the left mouse button. Vyriz shows an outline over your live desktop and reads only the selected pixels after release. Press **Esc** or right-click to cancel. Use **Region with editor** when you need a frozen frame and annotation tools.
 - Open **Tray → Tools → Copy text from region (OCR)** and drag over the text. Vyriz uses the language selected in the standard OCR window and copies the result when recognition finishes. If another app changes the clipboard in the meantime, Vyriz keeps the newer clipboard contents. Use **Settings → Hotkeys → Record shortcut** to bind either command.
 - Open **Tray → Tools → Recording history** to see up to 100 recent recordings. It includes Vyriz recordings in your configured video or screenshots folder and the recordings and trims made since installing this version. Select a row to see file size, duration and resolution when Windows can read them. Use **Open**, **Show in Explorer** or **Trim recording**.
-- If a screenshot fails to save, click its notification to choose another folder. You can also open **Save queue** in the tray or in **Settings → Capture**, select the screenshot by filename and review the reason. The queue keeps up to eight recoverable screenshots in memory, with a 96 MiB budget for multiple items. Vyriz warns before you exit with unsaved items.
+- If a screenshot fails to save, click its notification to choose another folder. You can also open **Save queue** in the tray or in **Settings → Capture**, select the screenshot by filename and review the reason. Vyriz stores up to eight failed saves in a local recovery queue with a 256 MiB disk budget. Open the queue after restarting to recover them. If the recovery drive is also unavailable, Vyriz keeps the image in memory and warns before exit.
+
+Before starting a recording, Vyriz compares free space on the destination drive with a 256 MiB minimum. With a duration limit and a bitrate-based encoder, it also estimates the video and audio size. The estimate adds 10% for overhead and bitrate variation. You can cancel or continue from the warning.
