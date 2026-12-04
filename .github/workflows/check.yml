@@ -37,6 +37,13 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      # Reuse the other probes and fixture from the reported failing run.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: c55642fce039254434c4ad2293c434a046c0aaa2
+          path: baseline
+          sparse-checkout: .github/smoke
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: capture415-smoke
@@ -50,24 +57,24 @@ jobs:
           $settings = Join-Path $profile 'settings.ini'
           @('[Kadr]', 'Onboarded=1', 'Language=0', 'UpdateCheck=0', 'Save=0', 'Upload=0', 'Quick=Ctrl+F9@4', 'Draft=Ctrl+Alt+F10', 'Profile4Name=Workflow', 'Profile4Copy=1', 'Profile4Save=0', 'Profile4Sharing=1', 'MonitorScope=1', 'HighlightBorder=255', 'HighlightBorderAlternate=16711680', 'HighlightBorderOpacity=100') | Set-Content -Encoding Unicode $settings
           $exe = Join-Path $package 'Vyriz-${{ matrix.arch }}.exe'
-          & ./.github/smoke/capture-workflow-smoke.exe $exe
+          & ./baseline/.github/smoke/capture-workflow-smoke.exe $exe
           if ($LASTEXITCODE) { throw "Workflow check returned $LASTEXITCODE" }
           @('[Kadr]', 'Onboarded=1', 'Language=0', 'UpdateCheck=0') | Set-Content -Encoding Unicode $settings
-          & ./.github/smoke/lens-check.exe $exe
+          & ./baseline/.github/smoke/lens-check.exe $exe
           if ($LASTEXITCODE) { throw "Lens check returned $LASTEXITCODE" }
           $fixtures = Join-Path $env:RUNNER_TEMP 'vyriz415-fixtures'
-          & ./.github/smoke/share-workflow-smoke.exe $exe $fixtures
+          & ./baseline/.github/smoke/share-workflow-smoke.exe $exe $fixtures
           if ($LASTEXITCODE) { throw "Share workflow check returned $LASTEXITCODE" }
           $videoProbe = Join-Path $package 'video-tools-smoke.exe'
-          Copy-Item '.github/smoke/video-tools-smoke-${{ matrix.arch }}.exe' $videoProbe
-          & $videoProbe (Resolve-Path '.github/smoke/video-fixture.mp4').Path (Join-Path $env:RUNNER_TEMP 'vyriz415-video')
+          Copy-Item 'baseline/.github/smoke/video-tools-smoke-${{ matrix.arch }}.exe' $videoProbe
+          & $videoProbe (Resolve-Path 'baseline/.github/smoke/video-fixture.mp4').Path (Join-Path $env:RUNNER_TEMP 'vyriz415-video')
           if ($LASTEXITCODE) { throw "Video tools check returned $LASTEXITCODE" }
           $ocr = @'
           $null = [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]
           [bool]([Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Where-Object LanguageTag -eq 'en-US')
           '@
           $captureOutput = Join-Path $env:RUNNER_TEMP 'vyriz415-new-captures'
-          $videoSource = (Resolve-Path '.github/smoke/video-fixture.mp4').Path
+          $videoSource = (Resolve-Path 'baseline/.github/smoke/video-fixture.mp4').Path
           $hasCaptureEnglish = (powershell.exe -NoProfile -Command $ocr) -contains 'True'
           if ($hasCaptureEnglish) {
             & ./build/capture415-smoke.exe $exe $captureOutput $videoSource
@@ -79,10 +86,10 @@ jobs:
           $historyOutput = Join-Path $env:RUNNER_TEMP 'vyriz415-history'
           $hasEnglish = (powershell.exe -NoProfile -Command $ocr) -contains 'True'
           if ($hasEnglish) {
-            & ./.github/smoke/history-tools-smoke.exe $exe $historyOutput
+            & ./baseline/.github/smoke/history-tools-smoke.exe $exe $historyOutput
           } else {
             Write-Host 'Native OCR unavailable for en-US on this runner. Running the Recycle Bin test.'
-            & ./.github/smoke/history-tools-smoke.exe $exe $historyOutput --without-ocr
+            & ./baseline/.github/smoke/history-tools-smoke.exe $exe $historyOutput --without-ocr
           }
           if ($LASTEXITCODE) { throw "History tools check returned $LASTEXITCODE" }
           $recycle = (New-Object -ComObject Shell.Application).NameSpace(10)
