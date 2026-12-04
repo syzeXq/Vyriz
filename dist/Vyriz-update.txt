@@ -1,11 +1,11 @@
 VYRIZ-UPDATE-1
-4.14.1
-x86 @app Vyriz-x86.exe 1094656 2e30ce5d66ee3d29ff3d5a0faec09954611a32bc5bd3ef237b99a92d58682f12
+4.15.0
+x86 @app Vyriz-x86.exe 1125376 ec1dd841233a7e034dcb43d13ff23a9e22c042a8e7648305d617be60333efa96
 x86 recorder-x86.exe recorder-x86.exe 3722254 a8944075acc6afa87e1fbe4d8f39f04d82be66c1f3fbf636605268c6a8c2f77c
-x64 @app Vyriz-x64.exe 998912 f093a3df712b902f275911aa03d38943e51c4592fc3ff2bb05435ec5b9114dd8
+x64 @app Vyriz-x64.exe 1032704 524bd52d83fdfa447aee1a0f4eac19241aedee4073bc0e3b2ebe18d7022dd7d3
 x64 recorder-x64.exe recorder-x64.exe 3794944 94fadc64794f3f4f614a84f65fd4d9dccfbc8de7940104107a467ed3b3517262
 
-- Open the upload queue to send, remove, retry, or copy a link with a dedicated button. The list refreshes as uploads finish.
-- Shortcut conflicts name the Vyriz commands involved. If Windows refuses a shortcut, Settings highlights the affected field.
-- Copy a recording test report with the actual output resolution, codec, measured FPS, and frame counts.
-- Window-bound captures check the active displays, including gaps between monitors. Move the window back into view to reuse the saved region.
+- Use Lightweight region to draw over the live desktop and read only the selected pixels.
+- Copy recognized text directly to the clipboard with the new region OCR command.
+- Find recordings in Recording history and open, reveal, or trim them from the list.
+- Recover multiple failed screenshot saves by choosing another folder from the notification or save queue.

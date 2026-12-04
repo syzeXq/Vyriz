@@ -1,4 +1,4 @@
-# Vyriz 4.14.1 user guide
+# Vyriz 4.15.0 user guide
 
 ## Install and set up
 
@@ -211,7 +211,7 @@ The ZIP includes the recorder for each architecture. Keep the matching recorder 
 
 ### Capture status and editing during a display change
 
-**Tools → Capture status** in the tray reports clipboard and file results separately. It shows the latest saved screenshot and any files still in the queue. If a file cannot be saved, **Retry last save** keeps one failed screenshot in memory and lets you choose a new folder. **Recent captures → Show last screenshot in Explorer** selects the newest file saved in the current session.
+**Tools → Capture status** in the tray reports clipboard and file results separately. It shows the latest saved screenshot and any files still in the queue. If a file cannot be saved, **Save queue** lets you choose another folder and retry. **Recent captures → Show last screenshot in Explorer** selects the newest file saved in the current session.
 
 During a display change, an editor with annotations or an already selected editing region moves into a normal window. The original canvas, layers and history remain available. Use the scrollbars to reach edges outside the window. An unfinished capture selection can be restarted on the new display layout.
 
@@ -252,3 +252,10 @@ Open **Tray → Recent captures → Capture history**. Select up to 16 captures 
 - **Settings help.** Select **?** next to a setting for an explanation of how to use it and what it affects. Look for it in Capture, Image, Appearance, Highlight, Upload, Displays and Advanced.
 
 When a shortcut conflicts, Vyriz names the commands or reports that Windows could not register the key. Settings select the affected field. Shortcuts edited through **Record shortcut** open with the affected command selected.
+
+## Lightweight capture, direct OCR, and recording history
+
+- Open **Tray → Capture modes → Lightweight region**, then drag with the left mouse button. Vyriz shows an outline over your live desktop and reads only the selected pixels after release. Press **Esc** or right-click to cancel. Use **Region with editor** when you need a frozen frame and annotation tools.
+- Open **Tray → Tools → Copy text from region (OCR)** and drag over the text. Vyriz uses the language selected in the standard OCR window and copies the result when recognition finishes. If another app changes the clipboard in the meantime, Vyriz keeps the newer clipboard contents. Use **Settings → Hotkeys → Record shortcut** to bind either command.
+- Open **Tray → Tools → Recording history** to see up to 100 recent recordings. It includes Vyriz recordings in your configured video or screenshots folder and the recordings and trims made since installing this version. Select a row to see file size, duration and resolution when Windows can read them. Use **Open**, **Show in Explorer** or **Trim recording**.
+- If a screenshot fails to save, click its notification to choose another folder. You can also open **Save queue** in the tray or in **Settings → Capture**, select the screenshot by filename and review the reason. The queue keeps up to eight recoverable screenshots in memory, with a 96 MiB budget for multiple items. Vyriz warns before you exit with unsaved items.

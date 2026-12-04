@@ -1,0 +1,328 @@
+#include <windows.h>
+#include <psapi.h>
+#include <shlobj.h>
+#include <cstdio>
+#include <string>
+#include <algorithm>
+#include <iterator>
+
+#include "../src/resource.h"
+
+namespace {
+constexpr UINT TrayMessage = WM_APP + 1;
+constexpr WPARAM Quick = 112, Light = 496, Ocr = 508, VideoHistory = 520;
+HANDLE app = nullptr;
+COLORREF background = RGB(255, 255, 255);
+bool showText = false;
+
+void Check(bool passed, const char* action) {
+    std::printf("%s %s\n", passed ? "PASS" : "FAIL", action);
+    std::fflush(stdout);
+    if (passed) return;
+    if (app) TerminateProcess(app, 1);
+    ExitProcess(1);
+}
+
+template<class Predicate>
+bool Wait(Predicate ready, DWORD timeout = 8000) {
+    const auto end = GetTickCount64() + timeout;
+    do {
+        MSG event{};
+        while (PeekMessageW(&event, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&event);
+        if (ready()) return true;
+        Sleep(5);
+    } while (GetTickCount64() < end);
+    return false;
+}
+
+HWND Window(const wchar_t* type, const wchar_t* title = nullptr, bool visible = true) {
+    HWND result = nullptr;
+    return Wait([&] {
+        result = FindWindowW(type, title);
+        return result && (!visible || IsWindowVisible(result));
+    }) ? result : nullptr;
+}
+
+void Write(const std::wstring& path, const std::wstring& text) {
+    const auto file = _wfopen(path.c_str(), L"wb");
+    Check(file != nullptr, "open fixture");
+    Check(std::fwrite(text.data(), sizeof(wchar_t), text.size(), file) == text.size(), "write fixture");
+    std::fclose(file);
+}
+
+HWND Launch(const wchar_t* executable) {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    Check(CreateProcessW(executable, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process),
+          "launch packaged app");
+    CloseHandle(process.hThread);
+    app = process.hProcess;
+    const auto tray = Window(L"Kadr.Tray", nullptr, false);
+    Check(tray != nullptr, "tray initializes");
+    Sleep(250);
+    return tray;
+}
+
+void CloseApp(HWND tray) {
+    PostMessageW(tray, WM_CLOSE, 0, 0);
+    Check(WaitForSingleObject(app, 5000) == WAIT_OBJECT_0, "app exits cleanly");
+    CloseHandle(app);
+    app = nullptr;
+}
+
+SIZE_T PrivateBytes() {
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    const auto read = GetProcessMemoryInfo(app, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters));
+    return read ? (counters.PrivateUsage ? counters.PrivateUsage : counters.WorkingSetSize) : 0;
+}
+
+HWND Select(HWND tray, WPARAM command, const wchar_t* cls = L"Vyriz.LightCapture") {
+    PostMessageW(tray, WM_HOTKEY, command, 0);
+    const auto editor = Window(cls);
+    Check(editor != nullptr, "open the requested capture selector");
+    return editor;
+}
+
+void Drag(HWND editor, POINT start, POINT end) {
+    RECT origin{};
+    GetWindowRect(editor, &origin);
+    const auto pt = [&](POINT p) { return MAKELPARAM(p.x - origin.left, p.y - origin.top); };
+    SendMessageW(editor, WM_LBUTTONDOWN, MK_LBUTTON, pt(start));
+    SendMessageW(editor, WM_MOUSEMOVE, MK_LBUTTON, pt(end));
+    PostMessageW(editor, WM_LBUTTONUP, 0, pt(end));
+}
+
+void MouseDrag(POINT start, POINT end) {
+    INPUT button{};
+    button.type = INPUT_MOUSE;
+    SetCursorPos(start.x, start.y);
+    button.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    Check(SendInput(1, &button, sizeof(button)) == 1, "deliver a left click through Windows");
+    Sleep(50);
+    SetCursorPos(end.x, end.y);
+    Sleep(40);
+    button.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    Check(SendInput(1, &button, sizeof(button)) == 1, "release the pointer through Windows");
+}
+
+LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message != WM_PAINT) return DefWindowProcW(window, message, wparam, lparam);
+    PAINTSTRUCT paint{};
+    const auto dc = BeginPaint(window, &paint);
+    SetDCBrushColor(dc, background);
+    RECT rect{};
+    GetClientRect(window, &rect);
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (showText) {
+        const auto font = CreateFontW(-65, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+        const auto previous = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, 0);
+        TextOutW(dc, 30, 35, L"PROJECT NOTES", 13);
+        SelectObject(dc, previous);
+        DeleteObject(font);
+    }
+    EndPaint(window, &paint);
+    return 0;
+}
+
+bool ClipboardPixel(int width, int height, DWORD expected) {
+    if (!OpenClipboard(nullptr)) return false;
+    const auto data = GetClipboardData(CF_DIB);
+    const auto header = data ? static_cast<const BITMAPINFOHEADER*>(GlobalLock(data)) : nullptr;
+    const bool match = header && header->biWidth == width && header->biHeight == height &&
+        (*reinterpret_cast<const DWORD*>(reinterpret_cast<const BYTE*>(header) + header->biSize) & 0xffffff) == expected;
+    if (header) {
+        if (!match) {
+            static bool printed = false;
+            if (!printed) {
+                std::printf("Actual clipboard bitmap %ld × %ld pixel %06lx\n", header->biWidth, header->biHeight,
+                    static_cast<unsigned long>(*reinterpret_cast<const DWORD*>(reinterpret_cast<const BYTE*>(header) + header->biSize) & 0xffffff));
+                if (header->biWidth >= 138 && header->biHeight >= 69) {
+                    const auto starts = reinterpret_cast<const DWORD*>(reinterpret_cast<const BYTE*>(header) + header->biSize);
+                    std::printf("Actual center bitmap pixel %06lx\n", static_cast<unsigned long>(starts[34 * header->biWidth + 69] & 0xffffff));
+                }
+                printed = true;
+            }
+        }
+        GlobalUnlock(data);
+    }
+    CloseClipboard();
+    return match;
+}
+
+bool RecognizedText() {
+    if (!OpenClipboard(nullptr)) return false;
+    const auto data = GetClipboardData(CF_UNICODETEXT);
+    const auto text = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
+    const bool found = text && wcsstr(text, L"PROJECT NOTES");
+    if (text) GlobalUnlock(data);
+    CloseClipboard();
+    return found;
+}
+
+void CompareSelectors(HWND tray) {
+    // Warm both paths once before timing, then compare their process memory use.
+    for (const auto command : {Quick, Light}) {
+        const auto selection = Select(tray, command, command == Light ? L"Vyriz.LightCapture" : L"Kadr.Editor");
+        SendMessageW(selection, WM_KEYDOWN, VK_ESCAPE, 0);
+    }
+    ULONGLONG elapsed[2]{};
+    SIZE_T peak[2]{};
+    for (int run = 0; run < 3; ++run) {
+        for (int kind = 0; kind < 2; ++kind) {
+            Sleep(30);
+            const auto baseline = PrivateBytes();
+            const auto start = GetTickCount64();
+            const auto selection = Select(tray, kind ? Light : Quick, kind ? L"Vyriz.LightCapture" : L"Kadr.Editor");
+            elapsed[kind] += GetTickCount64() - start;
+            const auto allocated = PrivateBytes();
+            if (allocated > baseline) peak[kind] = (std::max)(peak[kind], allocated - baseline);
+            SendMessageW(selection, WM_KEYDOWN, VK_ESCAPE, 0);
+        }
+    }
+    std::printf("SELECTOR %ld × %ld | frozen %llu ms, %llu KiB | live %llu ms, %llu KiB\n",
+        GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        elapsed[0] / 3, static_cast<ULONGLONG>(peak[0] / 1024), elapsed[1] / 3,
+        static_cast<ULONGLONG>(peak[1] / 1024));
+}
+}
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc != 4 && argc != 5) return 2;
+    const bool ocr = argc == 4;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    PWSTR local = nullptr;
+    Check(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)), "locate application profile");
+    const std::wstring profile = std::wstring(local) + L"\\Kadr";
+    CoTaskMemFree(local);
+    CreateDirectoryW(profile.c_str(), nullptr);
+    const std::wstring folder = argv[2];
+    CreateDirectoryW(folder.c_str(), nullptr);
+    const auto broken = folder + L"\\blocked";
+    Write(broken, L"blocked");
+    const auto stored = folder + L"\\Vyriz_Recorded-test.mp4";
+    Check(CopyFileW(argv[3], stored.c_str(), FALSE), "create an existing recording fixture");
+    const auto ini = profile + L"\\settings.ini";
+    const auto config = std::wstring(L"\ufeff[Kadr]\r\nOnboarded=1\r\nLanguage=0\r\nUpdateCheck=0\r\nCopy=1\r\n") +
+        L"Notify=0\r\nUpload=0\r\nFolderLayout=0\r\nSave=0\r\nLightRegion=Ctrl+Shift+F3\r\nReadTextCopy=Ctrl+Shift+F4\r\n"
+        L"Quick=Ctrl+Shift+F5\r\nVideoHistory=Ctrl+Shift+F6\r\nOcrLanguage=en-US\r\nVideoFolder=" + folder + L"\r\n";
+    Write(ini, config);
+    auto tray = Launch(argv[1]);
+    CompareSelectors(tray);
+
+    WNDCLASSW type{};
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpfnWndProc = TargetProc;
+    type.lpszClassName = L"Vyriz415.TestTarget";
+    RegisterClassW(&type);
+    const auto target = CreateWindowExW(WS_EX_TOPMOST, type.lpszClassName, nullptr, WS_POPUP | WS_VISIBLE,
+        120, 180, 600, 155, nullptr, nullptr, type.hInstance, nullptr);
+    Check(target != nullptr, "open live target");
+    UpdateWindow(target);
+    Sleep(150);
+    auto selector = Select(tray, Light);
+    const auto sequence = GetClipboardSequenceNumber();
+    background = RGB(255, 0, 0);
+    RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    Sleep(150);
+    const auto screen = GetDC(nullptr);
+    std::printf("Before release desktop pixel %06lx\n", static_cast<unsigned long>(GetPixel(screen, 220, 256)));
+    ReleaseDC(nullptr, screen);
+    MouseDrag({188, 222}, {325, 290});
+    const auto copied = Wait([&] { return GetClipboardSequenceNumber() != sequence && ClipboardPixel(138, 69, 0xff0000); });
+    if (!copied) {
+        const auto dc = GetDC(nullptr);
+        std::printf("After release: selector visible %d, sequence %lu → %lu, desktop pixel %06lx\n",
+            IsWindow(selector), static_cast<unsigned long>(sequence), static_cast<unsigned long>(GetClipboardSequenceNumber()),
+            static_cast<unsigned long>(GetPixel(dc, 188, 290)));
+        ReleaseDC(nullptr, dc);
+    }
+    Check(copied,
+          "capture the live color change without including the outline");
+
+    if (ocr) {
+        background = RGB(255, 255, 255);
+        showText = true;
+        RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        selector = Select(tray, Ocr);
+        Drag(selector, {125, 190}, {703, 318});
+        Check(Wait(RecognizedText, 55000), "Windows OCR copies recognized text without an editor");
+    }
+    DestroyWindow(target);
+
+    PostMessageW(tray, WM_HOTKEY, VideoHistory, 0);
+    const auto video = Window(L"#32770", L"Recording history");
+    Check(video && SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_LIST, LB_GETCOUNT, 0, 0) > 0, "show existing recordings");
+    wchar_t listed[MAX_PATH]{};
+    Check(GetDlgItemTextW(video, IDC_VIDEO_HISTORY_PATH, listed, MAX_PATH) && std::wstring(listed) == stored,
+          "select the recording found in the configured folder");
+    wchar_t details[512]{};
+    GetDlgItemTextW(video, IDC_VIDEO_HISTORY_DETAILS, details, std::size(details));
+    std::printf("VIDEO DETAILS %ls\n", details);
+    PostMessageW(video, WM_COMMAND, IDC_VIDEO_HISTORY_TRIM, 0);
+    const auto trim = Window(L"#32770", L"Trim recording…");
+    Check(trim && GetDlgItem(trim, 100), "history trims the selected source directly");
+    PostMessageW(trim, WM_CLOSE, 0, 0);
+    Check(Wait([&] { return !IsWindow(trim); }), "close the trim dialog");
+    CloseApp(tray);
+
+    Write(ini, config + L"Folder=" + broken + L"\r\n");
+    // Set the existing entry so the test uses the same settings parser as the app.
+    Check(WritePrivateProfileStringW(L"Kadr", L"Save", L"1", ini.c_str()), "enable saving to the blocked folder");
+    tray = Launch(argv[1]);
+    for (int i = 0; i < 2; ++i) {
+        selector = Select(tray, Light);
+        Drag(selector, {188, 222}, {325, 290});
+        Check(Wait([&] { return !IsWindow(selector); }), "finish a screenshot with a failed destination");
+        Sleep(180);
+    }
+    PostMessageW(tray, TrayMessage, 0, WM_USER + 5);  // NIN_BALLOONUSERCLICK
+    const auto notice = Window(L"#32770", L"Retry saving screenshot");
+    wchar_t name[256]{};
+    Check(notice && GetDlgItemTextW(notice, IDC_RETRY_NAME, name, std::size(name)) &&
+          std::wstring(name).find(L".png") != std::wstring::npos, "the save notification opens retry for the named image");
+    PostMessageW(notice, WM_CLOSE, 0, 0);
+    Check(Wait([&] { return !IsWindow(notice); }), "cancel the retry opened from the notification");
+    PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
+    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.15.0");
+    Check(settings != nullptr, "open settings");
+    PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
+    auto queue = Window(L"#32770", L"Unsaved screenshots");
+    Check(queue && SendDlgItemMessageW(queue, IDC_SAVE_QUEUE_LIST, LB_GETCOUNT, 0, 0) == 2, "keep both failed screenshots");
+    wchar_t error[256]{};
+    GetDlgItemTextW(queue, IDC_SAVE_QUEUE_ERROR, error, std::size(error));
+    Check(std::wstring(error) == L"The destination folder is unavailable.", "name the actual save failure");
+    PostMessageW(queue, WM_COMMAND, IDC_SAVE_QUEUE_RETRY, 0);
+    const auto picker = Window(L"#32770", L"Retry saving screenshot");
+    Check(picker != nullptr, "open another folder from the failed queue entry");
+    PostMessageW(picker, WM_CLOSE, 0, 0);
+    Check(Wait([&] { return !IsWindow(picker); }), "cancel the replacement folder");
+    PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
+    queue = Window(L"#32770", L"Unsaved screenshots");
+    Check(queue && SendDlgItemMessageW(queue, IDC_SAVE_QUEUE_LIST, LB_GETCOUNT, 0, 0) == 2, "cancelling retains both failed captures");
+    PostMessageW(queue, WM_COMMAND, IDC_SAVE_QUEUE_RETRY, 0);
+    const auto retry = Window(L"#32770", L"Retry saving screenshot");
+    Check(retry && GetDlgItem(retry, IDC_RETRY_FOLDER) != nullptr, "open the replacement folder field");
+    SendDlgItemMessageW(retry, IDC_RETRY_FOLDER, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(folder.c_str()));
+    PostMessageW(retry, WM_COMMAND, IDOK, 0);
+    const auto written = Wait([&] {
+        WIN32_FIND_DATAW data{};
+        const auto match = FindFirstFileW((folder + L"\\*.png").c_str(), &data);
+        if (match == INVALID_HANDLE_VALUE) return false;
+        FindClose(match);
+        return true;
+    });
+    Check(written, "retry writes the screenshot to the replacement folder");
+    PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
+    queue = Window(L"#32770", L"Unsaved screenshots");
+    Check(queue && SendDlgItemMessageW(queue, IDC_SAVE_QUEUE_LIST, LB_GETCOUNT, 0, 0) == 1,
+          "retry removes only the recovered screenshot");
+    PostMessageW(queue, WM_CLOSE, 0, 0);
+    Check(Wait([&] { return !IsWindow(queue); }), "close the failed queue");
+    PostMessageW(tray, WM_ENDSESSION, TRUE, 0);
+    Check(WaitForSingleObject(app, 6000) == WAIT_OBJECT_0, "close the isolated test session");
+    CloseHandle(app);
+    return 0;
+}

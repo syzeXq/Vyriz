@@ -23,4 +23,5 @@ struct OcrResult {
 };
 
 OcrResult RecognizeImage(const Image& image, HANDLE cancel, const std::wstring& language);
-HANDLE StartOcr(HWND window, std::shared_ptr<const Image> image, HANDLE cancel, const std::wstring& language);
+HANDLE StartOcr(HWND window, std::shared_ptr<const Image> image, HANDLE cancel, const std::wstring& language,
+                UINT completion = OcrCompleteMessage);

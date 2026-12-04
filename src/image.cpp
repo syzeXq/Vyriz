@@ -316,11 +316,24 @@ bool CopyImage(HWND owner, const Image& image) {
 }
 
 bool EnsureFolder(const std::wstring& folder) {
-    if (folder.empty()) return false;
+    if (folder.empty()) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return false;
+    }
     DWORD attributes = GetFileAttributesW(folder.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    const int result = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
-    return result == ERROR_SUCCESS || result == ERROR_ALREADY_EXISTS || result == ERROR_FILE_EXISTS;
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const int result = SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+        if (result == ERROR_SUCCESS) return true;
+        if (result != ERROR_ALREADY_EXISTS && result != ERROR_FILE_EXISTS) {
+            SetLastError(result);
+            return false;
+        }
+        attributes = GetFileAttributesW(folder.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) return false;
+    }
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return true;
+    SetLastError(ERROR_DIRECTORY);
+    return false;
 }
 
 std::wstring JoinPath(const std::wstring& folder, const std::wstring& name) {
@@ -387,7 +400,11 @@ std::wstring DroppedPicture(HDROP drop, POINT* point) {
 
 bool SaveImage(const Image& image, const std::wstring& folder, const std::wstring& name, ExportOptions options, std::wstring* savedPath) {
     const auto index = static_cast<unsigned>(options.format);
-    if (!image || index >= std::size(ImageFormats) || !EnsureFolder(folder)) return false;
+    if (!image || index >= std::size(ImageFormats)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if (!EnsureFolder(folder)) return false;
     const auto extension = ImageFormats[index].extension;
     wchar_t temp[MAX_PATH]{};
     if (!GetTempFileNameW(folder.c_str(), L"Kdr", 0, temp)) return false;
@@ -396,6 +413,7 @@ bool SaveImage(const Image& image, const std::wstring& folder, const std::wstrin
         ? EncodeImage(image, temp, options) : initialized;
     if (SUCCEEDED(initialized)) CoUninitialize();
 
+    DWORD failure = HRESULT_FACILITY(saved) == FACILITY_WIN32 ? HRESULT_CODE(saved) : ERROR_WRITE_FAULT;
     if (SUCCEEDED(saved)) {
         for (int index = 0; index < 100; ++index) {
             const std::wstring suffix = index ? L"-" + std::to_wstring(index) : L"";
@@ -404,11 +422,12 @@ bool SaveImage(const Image& image, const std::wstring& folder, const std::wstrin
                 if (savedPath) *savedPath = path;
                 return true;
             }
-            const DWORD error = GetLastError();
-            if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
+            failure = GetLastError();
+            if (failure != ERROR_ALREADY_EXISTS && failure != ERROR_FILE_EXISTS) break;
         }
     }
     DeleteFileW(temp);
+    SetLastError(failure);
     return false;
 }
 
@@ -496,7 +515,12 @@ bool SaveImageAs(const Image& image, const std::wstring& path, ExportOptions opt
     if (SUCCEEDED(initialized)) CoUninitialize();
     const bool replaced = SUCCEEDED(saved) &&
         MoveFileExW(temp, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    if (!replaced) DeleteFileW(temp);
+    if (!replaced) {
+        const DWORD failure = SUCCEEDED(saved) ? GetLastError() :
+            HRESULT_FACILITY(saved) == FACILITY_WIN32 ? HRESULT_CODE(saved) : ERROR_WRITE_FAULT;
+        DeleteFileW(temp);
+        SetLastError(failure);
+    }
     return replaced;
 }
 

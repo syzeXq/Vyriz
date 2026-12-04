@@ -11,6 +11,8 @@
 #include "history.h"
 #include "upload.h"
 #include "window_region.h"
+#include "light_capture.h"
+#include "video_history.h"
 #include <atomic>
 
 #include <bcrypt.h>
@@ -43,6 +45,7 @@ constexpr UINT WelcomeMessage = WM_APP + 6;
 constexpr UINT UpdateMessage = WM_APP + 7;
 constexpr UINT UploadMessage = WM_APP + 9;
 constexpr UINT UtilityMessage = WM_APP + 12;
+constexpr UINT QuickOcrMessage = WM_APP + 13;
 constexpr UINT UpdateStartupTimer = 6, UpdatePollTimer = 7, HistoryTimer = 8;
 constexpr int TrayId = 1;
 constexpr UINT ScrollTimer = 1;
@@ -62,7 +65,7 @@ constexpr std::size_t UnsavedLimit = 64u * 1024 * 1024;
 constexpr std::size_t UploadHistoryLimit = 20;
 constexpr const wchar_t* ProfileNames[]{L"Chat", L"Documents", L"Work"};
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, SharePreview, ShareNow, PinRegion, RestorePins, CompareSlider, RecordingMarker, RecordTrial, BindRegion, DeferShare, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, SharePreview, ShareNow, PinRegion, RestorePins, CompareSlider, RecordingMarker, RecordTrial, BindRegion, DeferShare, LightRegion, ReadTextCopy, VideoHistory, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -104,6 +107,9 @@ constexpr ActionInfo Actions[]{
     {L"Test recording (10 seconds)…", L"RecordTrial", L"", 0},
     {L"Bind region to active window…", L"BindRegion", L"", 0},
     {L"Capture to upload later…", L"DeferShare", L"", 0},
+    {L"Lightweight region", L"LightRegion", L"", 0},
+    {L"Copy text from region (OCR)", L"ReadTextCopy", L"", 0},
+    {L"Recording history…", L"VideoHistory", L"", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -713,7 +719,9 @@ private:
     std::vector<Binding> bindings_;
     std::optional<ScrollSession> scroll_;
     std::deque<std::unique_ptr<SaveJob>> pending_;
-    std::unique_ptr<SaveJob> saving_, failedSave_;
+    std::unique_ptr<SaveJob> saving_;
+    std::deque<std::unique_ptr<SaveJob>> failedSaves_;
+    UINT_PTR retryNotice_ = 0;
     std::wstring lastSaved_;
     UINT_PTR uploadEpoch_ = 1;
     std::shared_ptr<UploadJob> upload_;
@@ -745,12 +753,14 @@ private:
     Recorder recorder_;
     VideoSettings recordingOptions_;
     std::wstring lastVideo_;
+    HistoryIndex videos_;
     bool recordingMarkerKey_ = false, recordingTrial_ = false, trialCancelled_ = false;
     std::shared_ptr<UtilityTask> utility_;
     void startUtility(std::shared_ptr<UtilityTask> task);
     void completeUtility();
     void exportCaptures(std::vector<std::wstring> sources, bool bugReport);
-    void trimVideo();
+    void trimVideo(std::wstring source = {});
+    void openVideoHistory();
     bool choosingRecording_ = false, choosingRegion_ = false, hotkeyRecording_ = false;
     int exactSlot_ = -1;
     std::wstring exactName_, exactLayout_;
@@ -768,6 +778,11 @@ private:
     bool exiting_ = false;
     bool reviewingOcr_ = false;
     DWORD lastOcrError_ = 0;
+    HANDLE quickOcrWorker_ = nullptr, quickOcrCancel_ = nullptr;
+    DWORD quickOcrClipboard_ = 0;
+    void startQuickOcr(Image image);
+    void closeQuickOcr(bool cancel);
+    void completeQuickOcr(const OcrResult& result);
     int activeProfile_ = 0;
     bool automaticProfile_ = false;
     Action lastAction_ = Action::Inline;
@@ -848,7 +863,9 @@ private:
     void completeSave(bool notify);
     void saveOutcome(std::unique_ptr<SaveJob> result, bool notify);
     void showOutputStatus();
-    void retrySave();
+    void retrySave(UINT_PTR sequence);
+    void showFailedSaves();
+    bool confirmUnsavedExit();
     void beginRecording(RECT area);
     void checkRecording();
     void stopRecording();
@@ -867,7 +884,7 @@ private:
     void updateTray();
     void menu();
     void fillRecentMenu(TrayPopup& popup);
-    void report(const wchar_t* text, bool error = false);
+    void report(const wchar_t* text, bool error = false, UINT_PTR retry = 0);
     void beginScroll(RECT bounds);
     void sampleScroll();
     void endScroll(bool save, const wchar_t* note = nullptr);
@@ -970,7 +987,10 @@ void App::readSettings() {
     loadUploadHistory();
     loadDeferredUploads();
     SetEditorDraftPath(draftFile_);
-    if (!settingsFile_.empty()) history_.setPath(settingsFile_ + L".history");
+    if (!settingsFile_.empty()) {
+        history_.setPath(settingsFile_ + L".history");
+        videos_.setPath(settingsFile_ + L".videos");
+    }
     UiLanguage = settings_.language;
 }
 
@@ -1374,7 +1394,8 @@ void App::updateTray() {
     Shell_NotifyIconW(NIM_MODIFY, &icon);
 }
 
-void App::report(const wchar_t* text, bool error) {
+void App::report(const wchar_t* text, bool error, UINT_PTR retry) {
+    retryNotice_ = retry;
     if (!trayReady_) {
         if (error) MessageBoxW(hwnd_, text, Title, MB_OK | MB_ICONWARNING);
         return;
@@ -1450,7 +1471,7 @@ void App::EditorComplete(EditorResult result, Image image, RECT area) {
     if (result == EditorResult::Captured || result == EditorResult::LocalCapture || result == EditorResult::Share ||
         result == EditorResult::DeferShare || result == EditorResult::Copy || result == EditorResult::Save ||
         result == EditorResult::SaveAs || result == EditorResult::Pin || result == EditorResult::Ocr ||
-        result == EditorResult::ReviewSensitive || result == EditorResult::Lens) {
+        result == EditorResult::ReviewSensitive || result == EditorResult::Lens || result == EditorResult::OcrCopy) {
         if (result == EditorResult::Captured && !IsRectEmpty(&area)) {
             active->lastRegion_ = area;
             active->finishExact(area);
@@ -1493,7 +1514,7 @@ bool IsStillCapture(Action action) {
     switch (action) {
     case Action::Inline: case Action::Quick: case Action::After: case Action::Window: case Action::Screen:
     case Action::Scroll: case Action::PickWindow: case Action::Monitor: case Action::Repeat: case Action::Exact:
-    case Action::Area1: case Action::Area2: case Action::Area3: case Action::BindRegion: case Action::PinRegion: case Action::Lens: case Action::Share: case Action::SharePreview: case Action::ShareNow: case Action::DeferShare:
+    case Action::Area1: case Action::Area2: case Action::Area3: case Action::BindRegion: case Action::PinRegion: case Action::Lens: case Action::Share: case Action::SharePreview: case Action::ShareNow: case Action::DeferShare: case Action::LightRegion: case Action::ReadTextCopy:
         return true;
     default: return false;
     }
@@ -1527,11 +1548,12 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (action == Action::RestorePins) { RestorePinnedClicks(); return; }
     if (action == Action::RecordingMarker) return;
     if (settingsWindow_ && !IsStillCapture(action)) { SetForegroundWindow(settingsWindow_); return; }
+    if (IsLightCaptureOpen()) { FocusLightCapture(); return; }
     if (IsEditorOpen()) { FocusEditor(); return; }
     if (!foreground) foreground = GetForegroundWindow();
     cancelDelay();
     if (settings_.advanced.delay && !delayed && action != Action::Record && action != Action::RecordTrial && action != Action::BindRegion && action != Action::OpenImage &&
-        action != Action::ReadText && action != Action::RedactText && action != Action::Lens && action != Action::EditLast && action != Action::Draft &&
+        action != Action::ReadText && action != Action::ReadTextCopy && action != Action::VideoHistory && action != Action::RedactText && action != Action::Lens && action != Action::EditLast && action != Action::Draft &&
         action != Action::OpenClipboard && action != Action::DropImage && action != Action::History && action != Action::CompareSlider) {
         if (!SetTimer(hwnd_, DelayTimer, 100, nullptr)) {
             report(Tr(L"Could not start the capture timer."), true);
@@ -1562,7 +1584,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     lastAction_ = action;
     windowTitle_.clear();
     windowApp_.clear();
-    const bool matchProfile = !profile && IsStillCapture(action) && action < Action::OpenImage &&
+    const bool matchProfile = !profile && (action == Action::LightRegion || (IsStillCapture(action) && action < Action::OpenImage)) &&
         std::any_of(settings_.advanced.profiles.begin(), settings_.advanced.profiles.end(),
                     [](const auto& item) { return !item.applications.empty(); });
     if (IsStillCapture(action) && foreground && foreground != hwnd_) {
@@ -1609,11 +1631,26 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
     case Action::OpenClipboard: openClipboardImage(); break;
     case Action::DropImage: openDropWindow(); break;
     case Action::History: openHistory(); break;
+    case Action::VideoHistory: openVideoHistory(); break;
     case Action::Draft: recoverDraft(); break;
     case Action::DeferShare: open(Mode::DeferShare); break;
     case Action::Share: case Action::SharePreview: case Action::ShareNow: case Action::PinRegion: open(Mode::Quick); break;
     case Action::CompareSlider: compare(true); break;
     case Action::EditLast: editLastCapture(); break;
+    case Action::LightRegion:
+    case Action::ReadTextCopy: {
+        const bool copyText = action == Action::ReadTextCopy;
+        if (copyText && quickOcrWorker_) {
+            report(Tr(L"Text recognition is already running."), true);
+            break;
+        }
+        auto options = settings_.advanced;
+        if (copyText) options.cursor = false;
+        if (!OpenLightCapture(instance_, CaptureBounds(settings_.monitorScope, foreground), options,
+                              copyText ? EditorResult::OcrCopy : EditorResult::Captured, EditorComplete))
+            report(Tr(L"Could not open the lightweight region selector."), true);
+        break;
+    }
     case Action::ReadText: open(Mode::ReadText); break;
     case Action::RedactText: open(Mode::ReviewSensitive); break;
     case Action::Lens: {
@@ -1784,8 +1821,64 @@ void App::editLastCapture() {
                settings_.advanced, EditorComplete, input, std::move(document));
 }
 
+void App::startQuickOcr(Image image) {
+    if (quickOcrWorker_ || exiting_) return;
+    quickOcrClipboard_ = GetClipboardSequenceNumber();
+    quickOcrCancel_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (quickOcrCancel_)
+        quickOcrWorker_ = StartOcr(hwnd_, std::make_shared<Image>(std::move(image)), quickOcrCancel_,
+                                   settings_.ocrLanguage, QuickOcrMessage);
+    if (quickOcrWorker_) return;
+    closeQuickOcr(false);
+    report(Tr(L"Could not start text recognition."), true);
+}
+
+void App::closeQuickOcr(bool cancel) {
+    if (quickOcrWorker_) {
+        if (cancel) SetEvent(quickOcrCancel_);
+        WaitForSingleObject(quickOcrWorker_, INFINITE);
+        CloseHandle(quickOcrWorker_);
+        quickOcrWorker_ = nullptr;
+    }
+    if (quickOcrCancel_) {
+        CloseHandle(quickOcrCancel_);
+        quickOcrCancel_ = nullptr;
+    }
+    if (cancel) {
+        MSG message{};
+        while (PeekMessageW(&message, hwnd_, QuickOcrMessage, QuickOcrMessage, PM_REMOVE))
+            delete reinterpret_cast<OcrResult*>(message.lParam);
+    }
+}
+
+void App::completeQuickOcr(const OcrResult& result) {
+    closeQuickOcr(false);
+    lastOcrError_ = result.status;
+    if (exiting_) return;
+    if (result.status != ERROR_SUCCESS) {
+        report(Tr(result.status == ERROR_RESOURCE_LANG_NOT_FOUND
+            ? L"This OCR language is unavailable. Choose an installed language and try again."
+            : L"Could not recognize text. Check the Windows OCR language settings."), true);
+        return;
+    }
+    if (Trim(result.text).empty()) {
+        report(Tr(L"No text was found in the selected region."), true);
+        return;
+    }
+    if (clipboard_ || (quickOcrClipboard_ && quickOcrClipboard_ != GetClipboardSequenceNumber())) {
+        report(Tr(L"The clipboard changed during recognition. The new clipboard contents were kept."), true);
+        return;
+    }
+    if (!CopyText(hwnd_, result.text)) {
+        report(Tr(L"Could not copy the recognized text."), true);
+        return;
+    }
+    report(Tr(L"Recognized text copied to the clipboard."));
+}
+
 void App::output(Image image, EditorResult result) {
     if (!image) { report(Tr(L"Could not capture the screen."), true); return; }
+    if (result == EditorResult::OcrCopy) { startQuickOcr(std::move(image)); return; }
     if (result == EditorResult::Pin) { PinImage(instance_, std::move(image)); return; }
     if (result == EditorResult::Captured && captureProfile().ocr && !shareCapture_) result = EditorResult::Ocr;
     if (result == EditorResult::Ocr || result == EditorResult::ReviewSensitive) {
@@ -1910,6 +2003,7 @@ void App::tryClipboard() {
 }
 
 void App::enqueue(std::unique_ptr<SaveJob> job) {
+    job->sequence = ++nextSequence_;
     std::size_t queuedBytes = job->source().bytes();
     if (saving_) queuedBytes += saving_->source().bytes();
     for (const auto& queued : pending_) queuedBytes += queued->source().bytes();
@@ -1918,7 +2012,6 @@ void App::enqueue(std::unique_ptr<SaveJob> job) {
         saveOutcome(std::move(job), true);
         return;
     }
-    job->sequence = ++nextSequence_;
     pending_.push_back(std::move(job));
     startSave();
 }
@@ -1945,6 +2038,25 @@ void App::completeSave(bool notify) {
     saveOutcome(std::move(saving_), notify);
 }
 
+namespace {
+constexpr std::size_t FailedSaveLimit = 8;
+constexpr std::size_t FailedSaveBytes = 96u * 1024u * 1024u;
+
+std::wstring SaveJobName(const SaveJob& job) {
+    if (!job.path.empty()) return job.path.substr(job.path.find_last_of(L"\\/") + 1);
+    return job.name + ImageFormats[static_cast<unsigned>(job.options.format)].extension;
+}
+
+const wchar_t* SaveFailure(DWORD error) {
+    if (error == ERROR_BUSY) return Tr(L"The save queue is busy.");
+    if (error == ERROR_DISK_FULL || error == ERROR_HANDLE_DISK_FULL) return Tr(L"The disk is full.");
+    if (error == ERROR_ACCESS_DENIED || error == ERROR_WRITE_PROTECT) return Tr(L"The destination is not writable.");
+    if (error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY || error == ERROR_INVALID_DRIVE ||
+        error == ERROR_BAD_NETPATH || error == ERROR_NOT_READY) return Tr(L"The destination folder is unavailable.");
+    return Tr(L"Could not write the screenshot.");
+}
+}
+
 void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
     if (result->uploadOnly) {
         if (result->deferShare || (notify && (result->lens || result->explicitShare || (settings_.upload && result->uploadEpoch == uploadEpoch_)))) {
@@ -1956,10 +2068,26 @@ void App::saveOutcome(std::unique_ptr<SaveJob> result, bool notify) {
     lastSaveError_ = result->error;
     saveFailed_ = !result->saved;
     if (saveFailed_) {
-        const bool busy = result->error == ERROR_BUSY;
-        failedSave_ = std::move(result);
-        report(Tr(busy ? L"Save queue is full. Retry the last screenshot from the tray."
-                       : L"Save failed. Use Retry last save in the tray to recover the screenshot."), true);
+        std::size_t bytes = result->source().bytes();
+        for (const auto& item : failedSaves_) bytes += item->source().bytes();
+        bool removed = false;
+        while (!failedSaves_.empty() && (failedSaves_.size() >= FailedSaveLimit || bytes > FailedSaveBytes)) {
+            bytes -= failedSaves_.back()->source().bytes();
+            failedSaves_.pop_back();
+            removed = true;
+        }
+        const auto sequence = result->sequence;
+        if (notify) {
+            auto name = SaveJobName(*result);
+            if (name.size() > 72) name = name.substr(0, 69) + L"…";
+            auto message = name + L"\n" + SaveFailure(result->error) + L" " +
+                Tr(L"Click to choose another folder.");
+            if (removed) message += L"\n" + std::wstring(Tr(L"The oldest unsaved item was removed to free memory."));
+            failedSaves_.push_front(std::move(result));
+            report(message.c_str(), true, sequence);
+        } else {
+            failedSaves_.push_front(std::move(result));
+        }
         return;
     }
     lastSaved_ = result->savedPath;
@@ -2435,7 +2563,8 @@ void App::showOutputStatus() {
     else if (!lastSaved_.empty()) status += Tr(L"Screenshot saved.");
     else status += Tr(L"No screenshot saved this session.");
     if (!lastSaved_.empty()) status += L"\n" + lastSaved_;
-    if (failedSave_) status += L"\n\n" + std::wstring(Tr(L"Retry last save is available in the tray."));
+    if (!failedSaves_.empty())
+        status += L"\n\n" + std::wstring(Tr(L"Unsaved screenshots")) + L"  " + std::to_wstring(failedSaves_.size());
     if (!lastVideo_.empty()) status += L"\n\n" + std::wstring(Tr(L"Video saved")) + L"\n" + lastVideo_;
     if (upload_ || !pendingUploads_.empty()) {
         status += L"\n\n" + std::wstring(Tr(L"Screenshots waiting for upload"));
@@ -2445,19 +2574,179 @@ void App::showOutputStatus() {
     MessageBoxW(hwnd_, status.c_str(), Tr(L"Capture status"), MB_OK | MB_ICONINFORMATION);
 }
 
-void App::retrySave() {
-    if (!failedSave_) return;
-    // Claim this job before invoking the folder picker, which runs a nested message loop.
-    auto job = std::move(failedSave_);
-    const auto folder = SelectFolder(hwnd_, job->folder);
-    if (folder.empty()) {
-        if (!failedSave_) failedSave_ = std::move(job);
+namespace {
+struct FailedSaveRow {
+    UINT_PTR sequence;
+    std::wstring name, path;
+    DWORD error;
+};
+
+struct FailedSaveDialog {
+    const Appearance& appearance;
+    const std::vector<FailedSaveRow>& rows;
+    DialogTheme theme;
+    UINT_PTR selected = 0;
+    bool discard = false;
+};
+
+INT_PTR CALLBACK FailedSaveProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& dialog = *reinterpret_cast<FailedSaveDialog*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Unsaved screenshots"));
+        SetDlgItemTextW(window, IDC_SAVE_QUEUE_RETRY, Tr(L"Choose folder and retry…"));
+        SetDlgItemTextW(window, IDC_SAVE_QUEUE_DISCARD, Tr(L"Discard"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Close"));
+        for (const auto& entry : dialog.rows)
+            SendDlgItemMessageW(window, IDC_SAVE_QUEUE_LIST, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(entry.name.c_str()));
+        SendDlgItemMessageW(window, IDC_SAVE_QUEUE_LIST, LB_SETCURSEL, 0, 0);
+        dialog.theme.apply(window, dialog.appearance, true);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(IDC_SAVE_QUEUE_LIST, LBN_SELCHANGE), 0);
+        return TRUE;
+    }
+    const auto dialog = reinterpret_cast<FailedSaveDialog*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!dialog) return FALSE;
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_COMMAND) {
+        const auto index = SendDlgItemMessageW(window, IDC_SAVE_QUEUE_LIST, LB_GETCURSEL, 0, 0);
+        if (index < 0 || std::size_t(index) >= dialog->rows.size()) return TRUE;
+        const auto& row = dialog->rows[index];
+        const auto id = LOWORD(wparam);
+        if (id == IDC_SAVE_QUEUE_LIST) {
+            SetDlgItemTextW(window, IDC_SAVE_QUEUE_ERROR, SaveFailure(row.error));
+            SetDlgItemTextW(window, IDC_SAVE_QUEUE_PATH, row.path.c_str());
+        } else if (id == IDC_SAVE_QUEUE_RETRY || id == IDC_SAVE_QUEUE_DISCARD) {
+            if (id == IDC_SAVE_QUEUE_DISCARD && MessageBoxW(window, Tr(L"Discard this unsaved screenshot?"),
+                 Tr(L"Unsaved screenshots"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return TRUE;
+            dialog->selected = row.sequence;
+            dialog->discard = id == IDC_SAVE_QUEUE_DISCARD;
+            EndDialog(window, IDOK);
+        }
+        return TRUE;
+    }
+    return dialog->theme.handle(window, message, wparam, lparam);
+}
+}
+
+void App::showFailedSaves() {
+    if (choosingRegion_ || exiting_) return;
+    if (failedSaves_.empty()) {
+        MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_, Tr(L"No unsaved screenshots."),
+                    Tr(L"Unsaved screenshots"), MB_OK | MB_ICONINFORMATION);
         return;
     }
-    job->folder = folder;
+    std::vector<FailedSaveRow> rows;
+    for (const auto& job : failedSaves_)
+        rows.push_back({job->sequence, SaveJobName(*job),
+                        job->path.empty() ? JoinPath(job->folder, SaveJobName(*job)) : job->path, job->error});
+    FailedSaveDialog dialog{settings_.appearance, rows, {}, 0, false};
+    choosingRegion_ = true;
+    DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_SAVE_QUEUE), settingsWindow_ ? settingsWindow_ : hwnd_,
+                    FailedSaveProc, reinterpret_cast<LPARAM>(&dialog));
+    choosingRegion_ = false;
+    if (!dialog.selected || exiting_) return;
+    if (dialog.discard) {
+        const auto found = std::find_if(failedSaves_.begin(), failedSaves_.end(),
+            [&](const auto& job) { return job->sequence == dialog.selected; });
+        if (found != failedSaves_.end()) failedSaves_.erase(found);
+    } else retrySave(dialog.selected);
+}
+
+namespace {
+struct RetryFolderDialog {
+    const Appearance& appearance;
+    std::wstring name, folder;
+    DialogTheme theme;
+};
+
+INT_PTR CALLBACK RetryFolderProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_INITDIALOG) {
+        auto& dialog = *reinterpret_cast<RetryFolderDialog*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Retry saving screenshot"));
+        SetDlgItemTextW(window, IDC_RETRY_NAME, dialog.name.c_str());
+        SetDlgItemTextW(window, IDC_RETRY_FOLDER, dialog.folder.c_str());
+        SetDlgItemTextW(window, IDC_RETRY_BROWSE, Tr(L"Choose folder…"));
+        SetDlgItemTextW(window, IDOK, Tr(L"Retry save"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Cancel"));
+        dialog.theme.apply(window, dialog.appearance, true);
+        return TRUE;
+    }
+    const auto dialog = reinterpret_cast<RetryFolderDialog*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (!dialog) return FALSE;
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDC_RETRY_BROWSE) {
+        const auto folder = SelectFolder(window, Trim(DialogText(window, IDC_RETRY_FOLDER)));
+        if (!folder.empty()) SetDlgItemTextW(window, IDC_RETRY_FOLDER, folder.c_str());
+        return TRUE;
+    }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDOK) {
+        auto folder = Trim(DialogText(window, IDC_RETRY_FOLDER));
+        if (folder.empty() || PathIsRelativeW(folder.c_str())) {
+            MessageBoxW(window, Tr(L"Choose a save folder or enter its full path."),
+                        Tr(L"Retry saving screenshot"), MB_OK | MB_ICONINFORMATION);
+            SetFocus(GetDlgItem(window, IDC_RETRY_FOLDER));
+            return TRUE;
+        }
+        dialog->folder = std::move(folder);
+        EndDialog(window, IDOK);
+        return TRUE;
+    }
+    return dialog->theme.handle(window, message, wparam, lparam);
+}
+}
+
+void App::retrySave(UINT_PTR sequence) {
+    if (!sequence || choosingRegion_ || IsLightCaptureOpen() || IsEditorOpen() || exiting_) return;
+    const auto find = [&] {
+        return std::find_if(failedSaves_.begin(), failedSaves_.end(), [&](const auto& job) { return job->sequence == sequence; });
+    };
+    const auto before = find();
+    if (before == failedSaves_.end()) return;
+    const auto& original = **before;
+    auto suggested = original.path.empty() ? original.folder : original.path.substr(0, original.path.find_last_of(L"\\/") + 1);
+    while (!suggested.empty()) {
+        const DWORD attributes = GetFileAttributesW(suggested.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) break;
+        if (!PathRemoveFileSpecW(suggested.data())) {
+            suggested.clear();
+            break;
+        }
+        suggested.resize(std::wcslen(suggested.c_str()));
+    }
+    RetryFolderDialog dialog{settings_.appearance, SaveJobName(original), std::move(suggested), {}};
+    choosingRegion_ = true;
+    const auto accepted = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_RETRY_FOLDER),
+        settingsWindow_ ? settingsWindow_ : hwnd_, RetryFolderProc, reinterpret_cast<LPARAM>(&dialog)) == IDOK;
+    choosingRegion_ = false;
+    if (!accepted || exiting_) return;
+    const auto after = find();
+    if (after == failedSaves_.end()) {
+        report(Tr(L"This screenshot is no longer in the save queue."), true);
+        return;
+    }
+    auto job = std::move(*after);
+    failedSaves_.erase(after);
+    if (!job->path.empty()) {
+        const auto name = SaveJobName(*job);
+        job->name = name.substr(0, name.find_last_of(L'.'));
+    }
+    job->folder = std::move(dialog.folder);
     job->path.clear();
     job->error = 0;
     enqueue(std::move(job));
+}
+
+bool App::confirmUnsavedExit() {
+    return failedSaves_.empty() || MessageBoxW(settingsWindow_ ? settingsWindow_ : hwnd_,
+        Tr(L"Some screenshots are still unsaved and will be lost when you exit. Exit Vyriz?"),
+        Title, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 
 void App::beginRecording(RECT area) {
@@ -2605,6 +2894,8 @@ void App::checkRecording() {
     }
     if (result.saved) {
         lastVideo_ = result.file;
+        videos_.remember(lastVideo_);
+        videos_.flush();
         if (result.markerError) report(Tr(L"Could not save recording markers."), true);
         const auto message = std::wstring(Tr(L"Video saved")) + L"\n" + result.file;
         report(message.c_str());
@@ -2944,7 +3235,11 @@ void App::completeUtility() {
         return;
     }
     if (work->kind == UtilityKind::Report) report(Tr(L"Bug report saved."));
-    else report(Tr(L"Trimmed video saved."));
+    else {
+        videos_.remember(work->destination);
+        videos_.flush();
+        report(Tr(L"Trimmed video saved."));
+    }
     revealCapture(work->destination);
 }
 
@@ -3016,12 +3311,33 @@ int Milliseconds(std::wstring value, int empty) {
     return seconds * 1000 + ReadNumber(fraction + std::wstring(3 - fraction.size(), L'0'), 0, 0, 999);
 }
 
-void App::trimVideo() {
+void App::openVideoHistory() {
+    const auto folder = settings_.video.folder.empty() ? settings_.folder : settings_.video.folder;
+    choosingRegion_ = true;
+    auto result = ShowVideoHistory(hwnd_, settings_.appearance, {folder, settings_.folder}, videos_.saved(), !utility_);
+    choosingRegion_ = false;
+    if (exiting_ || result.action == VideoHistoryAction::None) return;
+    if (GetFileAttributesW(result.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        report(Tr(L"The recording is no longer available."), true);
+        return;
+    }
+    switch (result.action) {
+    case VideoHistoryAction::Open:
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", result.path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+            report(Tr(L"Could not open the recording."), true);
+        break;
+    case VideoHistoryAction::Reveal: revealCapture(result.path); break;
+    case VideoHistoryAction::Trim: trimVideo(std::move(result.path)); break;
+    default: break;
+    }
+}
+
+void App::trimVideo(std::wstring source) {
     if (utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
     choosingRegion_ = true;
     struct EndChoice { bool& flag; ~EndChoice() { flag = false; } } endChoice{choosingRegion_};
     constexpr wchar_t videos[] = L"Videos (*.mp4;*.mov)\0*.mp4;*.mov\0";
-    const auto source = PickPath(hwnd_, false, videos, nullptr);
+    if (source.empty()) source = PickPath(hwnd_, false, videos, nullptr);
     if (source.empty() || exiting_) return;
     std::vector<InputField> fields{{L"Start (seconds)", L"0", {}}, {L"End (seconds, blank uses full length)", L"", {}},
         {L"Trimming mode", L"0", {L"Fast (nearest keyframe)", L"Precise (re-encode)"}}};
@@ -3575,13 +3891,13 @@ void App::fillRecentMenu(TrayPopup& popup) {
 }
 
 void App::menu() {
-    if (reviewingOcr_ || trayPopup_) return;
+    if (reviewingOcr_ || trayPopup_ || IsLightCaptureOpen()) return;
     const HWND foreground = GetForegroundWindow();
     TrayPopup popup(settings_.appearance);
     const HMENU root = popup.menu.root();
     if (!root) return;
-    constexpr int settingsItem = 60, exitItem = 62, finishItem = 63, cancelItem = 34;
-    constexpr int undoItem = 35, resumeItem = 36, delayItem = 37, projectItem = 38, compareItem = 39;
+    constexpr int settingsItem = 60, exitItem = 62, finishItem = 63, cancelItem = 64;
+    constexpr int undoItem = 65, resumeItem = 66, delayItem = 37, projectItem = 38, compareItem = 39;
     constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
     constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
     constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
@@ -3633,8 +3949,8 @@ void App::menu() {
         if (scroll_->paused) add(root, resumeItem, L"Resume scrolling capture\tF6");
     } else {
         if (delayed_) add(root, delayItem, L"Cancel delayed capture");
-        if (failedSave_) add(root, retryItem, L"Retry last save…");
-        if (delayed_ || failedSave_) separator(root);
+        if (!failedSaves_.empty()) add(root, retryItem, L"Save queue…");
+        if (delayed_ || !failedSaves_.empty()) separator(root);
         const auto pinned = [&](Action item) {
             return std::find(settings_.trayCommands.begin(), settings_.trayCommands.end(), item) != settings_.trayCommands.end();
         };
@@ -3652,6 +3968,7 @@ void App::menu() {
                                 Action::Screen, Action::Scroll, Action::Exact, Action::Repeat,
                                 Action::Area1, Action::Area2, Action::Area3}) if (!pinned(item)) action(modes, item);
         if (!pinned(Action::Inline)) action(modes, Action::Inline);
+        if (!pinned(Action::LightRegion)) action(modes, Action::LightRegion);
         if (!pinned(Action::BindRegion)) action(modes, Action::BindRegion);
         if (!compact) for (std::size_t i = 1; i < settings_.trayCommands.size(); ++i) favorite(settings_.trayCommands[i]);
         separator(groups);
@@ -3684,6 +4001,8 @@ void App::menu() {
         if (!pinned(Action::Record)) action(tools, Action::Record);
         if (!pinned(Action::RecordTrial)) action(tools, Action::RecordTrial);
         if (!pinned(Action::ReadText)) action(tools, Action::ReadText, L"Recognize text (OCR)");
+        if (!pinned(Action::ReadTextCopy)) action(tools, Action::ReadTextCopy);
+        if (!pinned(Action::VideoHistory)) action(tools, Action::VideoHistory);
         separator(tools);
         add(tools, statusItem, L"Capture status");
         add(tools, uploadSettingsItem, L"Upload settings…");
@@ -3763,7 +4082,7 @@ void App::menu() {
         }
     }
     else if (choice == updateItem) checkUpdate(true);
-    else if (choice == retryItem) retrySave();
+    else if (choice == retryItem) showFailedSaves();
     else if (choice == ShowLastVideo || choice == ShowLastScreenshot) {
         const auto& path = choice == ShowLastVideo ? lastVideo_ : lastSaved_;
         revealCapture(path);
@@ -3781,7 +4100,7 @@ void App::menu() {
     else if (choice == compareItem) compare();
     else if (choice == importItem || choice == exportItem) settingsTransfer(choice == exportItem);
     else if (choice == diagnosticItem) diagnostic();
-    else if (choice == exitItem) { if (finishSettingsEdits(false)) shutdown(); }
+    else if (choice == exitItem) { if (finishSettingsEdits(false) && confirmUnsavedExit()) shutdown(); }
     else if (choice >= RecentBase && std::size_t((choice - RecentBase) / RecentCommands) < popup.recent.size()) {
         const auto& path = popup.recent[(choice - RecentBase) / RecentCommands];
         const int command = (choice - RecentBase) % RecentCommands;
@@ -3809,7 +4128,7 @@ void App::menu() {
 }
 
 constexpr int CaptureFields[] = {
-    IDC_SECTION_OUTPUT, IDC_COPY, IDC_SAVE, IDC_LABEL_FOLDER, IDC_FOLDER, IDC_BROWSE,
+    IDC_SECTION_OUTPUT, IDC_COPY, IDC_SAVE, IDC_LABEL_FOLDER, IDC_FOLDER, IDC_BROWSE, IDC_OPEN_SAVE_QUEUE,
     IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP, IDC_HELP_RIGHT_DRAG,
 };
 constexpr int HotkeyFields[] = {
@@ -4524,9 +4843,9 @@ void App::updateLaunched(std::wstring notes, bool restored) {
 
 bool App::updateBusy() const {
     return !IsWindowEnabled(hwnd_) || welcomeNeeded_ || choosingUpdates_ || choosingRegion_ || choosingRecording_ || reviewingOcr_ ||
-        IsEditorOpen() || (settingsWindow_ && !IsWindowEnabled(settingsWindow_)) ||
+        IsEditorOpen() || IsLightCaptureOpen() || quickOcrWorker_ || (settingsWindow_ && !IsWindowEnabled(settingsWindow_)) ||
         hotkeyRecording_ || trayPopup_ || scroll_ || recorder_.active() || delayed_ ||
-        saving_ || !pending_.empty() || failedSave_ || clipboard_ || upload_ || !pendingUploads_.empty() || utility_;
+        saving_ || !pending_.empty() || !failedSaves_.empty() || clipboard_ || upload_ || !pendingUploads_.empty() || utility_;
 }
 
 void App::checkUpdate(bool manual) {
@@ -4831,8 +5150,11 @@ void App::highlightHotkey(HWND window, int action, bool focus) {
 }
 
 bool App::saveSettingsWindow(HWND window, bool showErrors) {
-    if (IsEditorOpen()) {
-        if (showErrors) FocusEditor();
+    if (IsEditorOpen() || IsLightCaptureOpen()) {
+        if (showErrors) {
+            if (IsLightCaptureOpen()) FocusLightCapture();
+            else FocusEditor();
+        }
         return false;
     }
     int invalid = 0;
@@ -5078,6 +5400,9 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         case IDC_PAGE_HIGHLIGHT: case IDC_PAGE_UPLOAD: case IDC_PAGE_MONITORS:
             app->navigateSettings(window, LOWORD(wparam));
             return TRUE;
+        case IDC_OPEN_SAVE_QUEUE:
+            app->showFailedSaves();
+            return TRUE;
         case IDC_OPEN_UPLOAD_QUEUE:
             app->showUploadQueue();
             return TRUE;
@@ -5250,6 +5575,8 @@ void App::shutdown() {
     cancelDelay();
     recorder_.complete(true);
     CloseEditor();
+    CloseLightCapture();
+    closeQuickOcr(true);
     endScroll(false);
     if (settingsWindow_) DestroyWindow(settingsWindow_);
     pendingUploads_.clear();
@@ -5265,6 +5592,7 @@ void App::shutdown() {
         else if (!item->path.empty() || !item->application.empty()) history_.remember(item->savedPath, item->application);
     }
     history_.flush();
+    videos_.flush();
     pending_.clear();
     if (clipboard_) tryClipboard();
     clipboard_.reset();
@@ -5315,7 +5643,10 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         if (trayPopup_ && trayPopup_->menu.draw(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam))) return TRUE;
         break;
     case TrayMessage:
-        if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+        if (lparam == NIN_BALLOONUSERCLICK && retryNotice_) {
+            const auto sequence = std::exchange(retryNotice_, 0);
+            retrySave(sequence);
+        } else if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
             KillTimer(hwnd_, TrayClickTimer);
             menu();
         } else if (lparam == WM_LBUTTONDBLCLK) {
@@ -5383,10 +5714,16 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         cancelDelay();
         if (recorder_.active()) stopRecording();
         RefreshEditorDisplay();
+        CloseLightCapture();
         endScroll(false);
         lastRegion_ = {};
         exactSlot_ = -1;
         return 0;
+    case QuickOcrMessage: {
+        const std::unique_ptr<OcrResult> result(reinterpret_cast<OcrResult*>(lparam));
+        if (result) completeQuickOcr(*result);
+        return 0;
+    }
     case UtilityMessage: completeUtility(); return 0;
     case UploadMessage:
         completeUpload();
@@ -5398,7 +5735,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     case WM_CLOSE:
-        shutdown();
+        if (confirmUnsavedExit()) shutdown();
         return 0;
     case WM_ENDSESSION:
         if (wparam) shutdown();

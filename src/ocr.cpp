@@ -16,6 +16,7 @@ struct Job {
     HWND notify;
     HANDLE cancel;
     std::wstring language;
+    UINT completion;
 };
 
 std::wstring QuoteScript(std::wstring path) {
@@ -233,15 +234,15 @@ namespace {
 unsigned __stdcall Run(void* data) {
     std::unique_ptr<Job> job(static_cast<Job*>(data));
     auto result = std::make_unique<OcrResult>(RecognizeImage(*job->image, job->cancel, job->language));
-    if (PostMessageW(job->notify, OcrCompleteMessage, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
+    if (PostMessageW(job->notify, job->completion, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
     return 0;
 }
 }
 
-HANDLE StartOcr(HWND window, std::shared_ptr<const Image> image, HANDLE cancel, const std::wstring& language) {
+HANDLE StartOcr(HWND window, std::shared_ptr<const Image> image, HANDLE cancel, const std::wstring& language, UINT completion) {
     if (!image || !*image || !cancel) return nullptr;
     GdiFlush();
-    auto job = std::make_unique<Job>(Job{std::move(image), window, cancel, language});
+    auto job = std::make_unique<Job>(Job{std::move(image), window, cancel, language, completion});
     const auto thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, Run, job.get(), CREATE_SUSPENDED, nullptr));
     if (!thread) return nullptr;
     job.release();

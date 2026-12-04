@@ -18,5 +18,5 @@ if [ -z "$resource_compiler" ]; then resource_compiler=$triplet-windres; fi
 "$compiler" -std=c++17 -DUNICODE -D_UNICODE -DWINVER=0x0A00 -D_WIN32_WINNT=0x0A00 \
     -Os "$architecture" -mtune=generic -Wall -Wextra -Wpedantic \
     -ffunction-sections -fdata-sections -municode -mwindows -static -s -Wl,--gc-sections \
-    src/main.cpp src/upload.cpp src/highlight.cpp src/history.cpp src/history_tools.cpp src/updater.cpp src/tray_menu.cpp src/editor.cpp src/image.cpp src/appearance.cpp src/i18n.cpp src/ocr.cpp src/ocr_review.cpp src/redaction.cpp src/form.cpp src/recording.cpp "build/resource-$1.o" -o "build/Vyriz-$1.exe" \
+    src/main.cpp src/upload.cpp src/highlight.cpp src/history.cpp src/history_tools.cpp src/updater.cpp src/tray_menu.cpp src/editor.cpp src/light_capture.cpp src/video_history.cpp src/image.cpp src/appearance.cpp src/i18n.cpp src/ocr.cpp src/ocr_review.cpp src/redaction.cpp src/form.cpp src/recording.cpp "build/resource-$1.o" -o "build/Vyriz-$1.exe" \
     -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -lshlwapi -ldwmapi -lwindowscodecs -lole32 -luuid -lstrmiids -loleaut32 -lwinhttp -lbcrypt -lmsimg32

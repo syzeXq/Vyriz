@@ -5,7 +5,7 @@
 #include <memory>
 
 enum class Mode { Inline, Quick, After, Scroll, Recording, WindowPick, Exact, ReadText, ReviewSensitive, Lens, DeferShare };
-enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record, ReviewSensitive, Lens, SharePreview, Share, LocalCapture, BindRegion, DeferShare };
+enum class EditorResult { Cancelled, Captured, Scroll, Failed, Copy, Save, SaveAs, Pin, Ocr, Record, ReviewSensitive, Lens, SharePreview, Share, LocalCapture, BindRegion, DeferShare, OcrCopy };
 struct EditorInput {
     std::wstring file;
     bool picture = false;
