@@ -1,4 +1,4 @@
-# Vyriz 4.15.1 user guide
+# Vyriz 4.16.0 user guide
 
 ## Install and set up
 
@@ -261,3 +261,11 @@ When a shortcut conflicts, Vyriz names the commands or reports that Windows coul
 - If a screenshot fails to save, click its notification to choose another folder. You can also open **Save queue** in the tray or in **Settings → Capture**, select the screenshot by filename and review the reason. Vyriz stores up to eight failed saves in a local recovery queue with a 256 MiB disk budget. Open the queue after restarting to recover them. If the recovery drive is also unavailable, Vyriz keeps the image in memory and warns before exit.
 
 Before starting a recording, Vyriz compares free space on the destination drive with a 256 MiB minimum. With a duration limit and a bitrate-based encoder, it also estimates the video and audio size. The estimate adds 10% for overhead and bitrate variation. You can cancel or continue from the warning.
+
+## Long recordings
+
+Open **Tray → Tools → Recording settings → Split recordings** and pick 10, 20 or 30 minutes. The default is **Off**. Vyriz keeps one encoder running and starts the next part at a video keyframe near the chosen interval. Completed parts are separate MP4 or MOV files. A crash can leave the part that was still being written incomplete.
+
+**Recording history** groups the parts into one session. Select the session, then pick a part to open, locate in Explorer or trim. Keep the small `.parts` index beside the videos so Vyriz can identify completed files after an interruption. Recording markers use the elapsed time of the entire session.
+
+While recording, Vyriz periodically checks free space on the destination drive. If it drops below the reserve needed to finish writing, Vyriz asks the encoder to stop normally and shows the reason. A drive that fills suddenly can still leave the current part incomplete.

@@ -4,6 +4,7 @@
 #include <cwchar>
 #include <cstdio>
 #include <memory>
+#include <set>
 #include <objbase.h>
 #include <dshow.h>
 #include <shlwapi.h>
@@ -71,12 +72,64 @@ std::vector<std::wstring> AudioDevices() {
 }
 }
 
+std::wstring RecordingSessionStem(const std::wstring& file) {
+    const auto dot = file.rfind(L'.');
+    const auto marker = file.rfind(L"-part-");
+    const auto name = file.find_last_of(L"\\/") + 1;
+    if (dot == file.npos || marker == file.npos || marker < name || dot < marker + 10 ||
+        file.compare(name, 6, L"Vyriz_") != 0 ||
+        (_wcsicmp(file.c_str() + dot, L".mp4") && _wcsicmp(file.c_str() + dot, L".mov"))) return {};
+    const auto number = file.substr(marker + 6, dot - marker - 6);
+    if (number.size() > 9 || number.find_first_not_of(L"0123456789") != file.npos) return {};
+    return file.substr(0, marker);
+}
+
+std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file) {
+    const auto stem = RecordingSessionStem(file);
+    if (stem.empty()) return {};
+    const auto slash = stem.find_last_of(L"\\/");
+    const auto prefix = stem.substr(slash + 1);
+    const auto extension = file.substr(file.rfind(L'.'));
+    std::set<std::wstring> completed;
+    bool hasList = false;
+    if (FILE* list = _wfopen((stem + L".parts").c_str(), L"rb")) {
+        hasList = true;
+        char line[256]{};
+        while (completed.size() < 65536 && std::fgets(line, sizeof(line), list)) {
+            std::string row(line);
+            if (row.empty() || row.back() != '\n') continue;
+            row.pop_back();
+            if (!row.empty() && row.back() == '\r') row.pop_back();
+            std::wstring name(row.begin(), row.end());
+            if (RecordingSessionStem(name) == prefix) completed.insert(std::move(name));
+        }
+        std::fclose(list);
+    }
+    std::vector<std::wstring> parts;
+    WIN32_FIND_DATAW info{};
+    const auto search = FindFirstFileW((stem + L"-part-*" + extension).c_str(), &info);
+    if (search == INVALID_HANDLE_VALUE) return parts;
+    do {
+        const std::wstring name = info.cFileName;
+        if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (info.nFileSizeHigh || info.nFileSizeLow > 256) &&
+            RecordingSessionStem(name) == prefix && (!hasList || completed.count(name)))
+            parts.push_back(stem.substr(0, slash + 1) + name);
+    } while (FindNextFileW(search, &info));
+    FindClose(search);
+    std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) {
+        return a.size() != b.size() ? a.size() < b.size() : a < b;
+    });
+    return parts;
+}
+
 bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings) {
     const auto devices = AudioDevices();
     std::vector<std::wstring> audio{L"Off"};
     audio.insert(audio.end(), devices.begin(), devices.end());
     const auto savedDevice = std::find(devices.begin(), devices.end(), settings.audio);
     const auto deviceIndex = savedDevice == devices.end() ? 0 : 1 + (savedDevice - devices.begin());
+    const auto split = std::find(std::begin(RecordingSplitIntervals), std::end(RecordingSplitIntervals), settings.segmentSeconds);
+    const auto splitIndex = split == std::end(RecordingSplitIntervals) ? 0 : split - std::begin(RecordingSplitIntervals);
     std::vector<InputField> fields{
         {L"Encoder", std::to_wstring(settings.codec),
          {L"MPEG-4 · MP4", L"Motion JPEG · MOV", L"H.264 software · MP4", L"H.264 hardware · MP4"}},
@@ -89,7 +142,8 @@ bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settin
         {L"Time limit in seconds (0 = off)", std::to_wstring(settings.limitSeconds), {}},
         {L"Include pointer", settings.cursor ? L"1" : L"0", {L"Off", L"On"}},
         {L"Audio input", std::to_wstring(deviceIndex), audio},
-        {L"Video folder (blank = screenshots)", settings.folder, {}}
+        {L"Video folder (blank = screenshots)", settings.folder, {}},
+        {L"Split recordings", std::to_wstring(splitIndex), {L"Off", L"10 minutes", L"20 minutes", L"30 minutes"}}
     };
     while (EditFields(owner, appearance, L"Recording settings", fields)) {
         VideoSettings value = settings;
@@ -105,6 +159,7 @@ bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settin
         const int selection = FieldNumber(fields[9].value, 0, static_cast<int>(devices.size()), 0);
         value.audio = selection ? devices[selection - 1] : L"";
         value.folder = fields[10].value;
+        value.segmentSeconds = RecordingSplitIntervals[FieldNumber(fields[11].value, 0, 3, 0)];
         if (value.width < 0 || value.width == 1 || value.height < 0 || value.height == 1 ||
             value.fps < 0 || value.bitrate < 0 || value.quality < 0 || value.threads < 0 ||
             value.limitSeconds < 0 || (!value.folder.empty() && PathIsRelativeW(value.folder.c_str()))) {
@@ -174,13 +229,22 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     swprintf(prefix,80,L"Vyriz_%04u-%02u-%02u_%02u-%02u-%02u_",time.wYear,time.wMonth,time.wDay,
              time.wHour,time.wMinute,time.wSecond);
     const auto stem=JoinPath(folder,std::wstring(prefix)+std::wstring(id+1,8));
-    destination_=stem+(s.codec==1?L".mov":L".mp4");
+    const std::wstring format = s.codec == 1 ? L"mov" : L"mp4";
+    const auto extension = L"." + format;
+    const bool split = !trial && s.segmentSeconds > 0;
+    firstPart_ = split ? stem + L"-part-0001" + extension : std::wstring{};
+    destination_ = split ? firstPart_ : stem + extension;
     temporary_=stem+L".recording";
     log_=stem+L".log";
     trial_ = trial;
     width_ = w;
     height_ = h;
     progress_ = trial ? stem + L".progress" : std::wstring{};
+    lowSpace_ = false;
+    constexpr std::uint64_t MiB = 1024 * 1024;
+    const auto expected = s.codec == 1 ? std::uint64_t(w) * h * s.fps * 3 :
+        std::uint64_t(s.bitrate + (s.audio.empty() ? 0 : 96)) * 125 * 8;
+    diskReserve_ = std::max(s.codec == 1 ? 128 * MiB : 64 * MiB, expected);
     const auto n=[](int i){return std::to_wstring(i);};
     std::vector<std::wstring> args{encoder,L"-hide_banner",L"-loglevel",L"error",L"-n",L"-stdin",
         L"-filter_threads",L"1",L"-thread_queue_size",L"2",L"-f",L"gdigrab",L"-draw_mouse",s.cursor?L"1":L"0",
@@ -197,8 +261,20 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     if(s.codec==3) args.insert(args.end(),{L"-hw_encoding",L"1"});
     if (trial) args.insert(args.end(), {L"-progress", progress_, L"-stats_period", L"0.5"});
     if (trial || s.limitSeconds) args.insert(args.end(), {L"-t", n(trial ? 10 : s.limitSeconds)});
-    args.insert(args.end(),{L"-g",n(s.fps*2),L"-movflags",L"+frag_keyframe+empty_moov+default_base_moof",
-        L"-f",s.codec==1?L"mov":L"mp4",temporary_});
+    constexpr wchar_t fragmented[] = L"+frag_keyframe+empty_moov+default_base_moof";
+    args.insert(args.end(), {L"-g", n(s.fps * 2)});
+    if (split) {
+        std::wstring pattern;
+        for (const auto ch : stem) {
+            pattern += ch;
+            if (ch == L'%') pattern += ch;
+        }
+        pattern += L"-part-%04d" + extension;
+        args.insert(args.end(), {L"-f", L"segment", L"-segment_format", format,
+            L"-segment_format_options", std::wstring(L"movflags=") + fragmented,
+            L"-segment_time", n(s.segmentSeconds), L"-segment_start_number", L"1",
+            L"-reset_timestamps", L"1", L"-segment_list", stem + L".parts", L"-segment_list_type", L"flat", pattern});
+    } else args.insert(args.end(), {L"-movflags", fragmented, L"-f", format, temporary_});
     std::wstring command;
     for(const auto& arg:args) { if(!command.empty()) command+=L' '; command+=Quote(arg); }
     SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
@@ -246,10 +322,38 @@ void Recorder::requestStop() {
     CloseHandle(input_);
     input_=nullptr;
 }
+bool Recorder::stopIfLowSpace(std::uint64_t available) {
+    if (!active() || trial_ || stopping() || finished() || available >= diskReserve_) return false;
+    lowSpace_ = true;
+    requestStop();
+    return true;
+}
+
 bool Recorder::mark() {
     if (!active() || stopping() || finished() || markers_.size() >= 1024) return false;
     markers_.push_back(GetTickCount64() - startedAt_);
     return true;
+}
+
+bool Recorder::writeMarkers(const std::wstring& destination) const {
+    if (markers_.empty()) return true;
+    const auto markerFile = destination + L".markers.txt";
+    const auto file = CreateFileW(markerFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    std::string text;
+    for (std::size_t i = 0; i < markers_.size(); ++i) {
+        const auto ms = markers_[i];
+        char row[80]{};
+        std::snprintf(row, sizeof(row), "%02llu:%02llu:%02llu.%03llu  #%zu\r\n",
+            ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, i + 1);
+        text += row;
+    }
+    DWORD written = 0;
+    const bool ok = WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) && written == text.size();
+    CloseHandle(file);
+    if (!ok) DeleteFileW(markerFile.c_str());
+    return ok;
 }
 
 RecordingResult Recorder::complete(bool shuttingDown) {
@@ -292,31 +396,27 @@ RecordingResult Recorder::complete(bool shuttingDown) {
         DeleteFileW(log_.c_str());
         return result;
     }
+    if (!firstPart_.empty()) {
+        const auto parts = CompletedRecordingParts(firstPart_);
+        RecordingResult result;
+        result.partCount = parts.size();
+        result.lowSpace = lowSpace_;
+        result.saved = !parts.empty();
+        if (result.saved) {
+            result.file = parts.front();
+            result.markerError = !writeMarkers(result.file);
+        }
+        if (result.saved && !status) DeleteFileW(log_.c_str());
+        else result.details = log_;
+        return result;
+    }
     const bool hasData = GetFileAttributesExW(temporary_.c_str(), GetFileExInfoStandard, &data) &&
                          (data.nFileSizeHigh || data.nFileSizeLow > 256);
     if (!status && hasData && MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(log_.c_str());
-        bool markerError = false;
-        if (!markers_.empty()) {
-            const auto markerFile = destination_ + L".markers.txt";
-            auto file = CreateFileW(markerFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE) markerError = true;
-            else {
-                std::string text;
-                for (std::size_t i = 0; i < markers_.size(); ++i) {
-                    const auto ms = markers_[i];
-                    char row[80]{};
-                    std::snprintf(row, sizeof(row), "%02llu:%02llu:%02llu.%03llu  #%zu\r\n",
-                        ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000, i + 1);
-                    text += row;
-                }
-                DWORD written = 0;
-                markerError = !WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) || written != text.size();
-                CloseHandle(file);
-                if (markerError) DeleteFileW(markerFile.c_str());
-            }
-        }
-        return {destination_, {}, true, markerError};
+        RecordingResult result{destination_, {}, true, !writeMarkers(destination_)};
+        result.lowSpace = lowSpace_;
+        return result;
     }
 
     std::wstring partial;
@@ -326,7 +426,9 @@ RecordingResult Recorder::complete(bool shuttingDown) {
         partial = MoveFileExW(temporary_.c_str(), recovered.c_str(), MOVEFILE_WRITE_THROUGH)
             ? recovered : temporary_;
     } else DeleteFileW(temporary_.c_str());
-    return {partial, log_, false};
+    RecordingResult result{partial, log_, false};
+    result.lowSpace = lowSpace_;
+    return result;
 }
 
 Recorder::~Recorder() {

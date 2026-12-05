@@ -228,6 +228,25 @@ struct Binding {
 
 enum class ClipboardState { Idle, Pending, Copied, Failed };
 
+struct RecordingSpaceProbe {
+    std::wstring folder;
+    unsigned session = 0;
+    std::atomic<bool> ready{false};
+    bool found = false;
+    std::uint64_t available = 0;
+};
+
+unsigned __stdcall CheckRecordingDisk(void* payload) {
+    const std::unique_ptr<std::shared_ptr<RecordingSpaceProbe>> owner(
+        static_cast<std::shared_ptr<RecordingSpaceProbe>*>(payload));
+    auto& probe = **owner;
+    ULARGE_INTEGER available{};
+    probe.found = GetDiskFreeSpaceExW(probe.folder.c_str(), &available, nullptr, nullptr) != FALSE;
+    probe.available = available.QuadPart;
+    probe.ready.store(true, std::memory_order_release);
+    return 0;
+}
+
 struct SaveJob {
     Image image;
     std::wstring folder, name, path, savedPath, uploadPath, sourcePath, captureKey, application;
@@ -784,7 +803,10 @@ private:
     ClipboardState clipboardState_ = ClipboardState::Idle;
     Recorder recorder_;
     VideoSettings recordingOptions_;
-    std::wstring lastVideo_;
+    std::wstring lastVideo_, recordingFolder_;
+    std::shared_ptr<RecordingSpaceProbe> recordingSpaceProbe_;
+    ULONGLONG nextRecordingSpaceCheck_ = 0;
+    unsigned recordingSpaceSession_ = 0;
     HistoryIndex videos_;
     bool recordingMarkerKey_ = false, recordingTrial_ = false, trialCancelled_ = false;
     std::shared_ptr<UtilityTask> utility_;
@@ -900,6 +922,7 @@ private:
     bool confirmUnsavedExit();
     void beginRecording(RECT area);
     void checkRecording();
+    void checkRecordingSpace();
     void stopRecording();
     void configureRecording();
     void tryClipboard();
@@ -1154,6 +1177,9 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.video.bitrate = ReadNumber(setting(L"VideoBitrate", L""), 1600, 64, 100000);
     candidate.video.threads = ReadNumber(setting(L"VideoThreads", L""), 1, 1, 4);
     candidate.video.limitSeconds = ReadNumber(setting(L"VideoSeconds", L""), 0, 0, 86400);
+    const int segmentSeconds = ReadNumber(setting(L"VideoSegmentSeconds", L""), 0, 0, 1800);
+    if (std::find(std::begin(RecordingSplitIntervals), std::end(RecordingSplitIntervals), segmentSeconds) !=
+        std::end(RecordingSplitIntervals)) candidate.video.segmentSeconds = segmentSeconds;
     candidate.video.quality = ReadNumber(setting(L"VideoQuality", L""), 7, 2, 31);
     candidate.video.cursor = ReadNumber(setting(L"VideoCursor", L""), 1, 0, 1);
     candidate.video.source = ReadNumber(setting(L"VideoSource", L""), 0, 0, 2);
@@ -1197,6 +1223,7 @@ std::wstring SettingsText(const Settings& settings) {
     add(L"VideoBitrate", std::to_wstring(settings.video.bitrate));
     add(L"VideoThreads", std::to_wstring(settings.video.threads));
     add(L"VideoSeconds", std::to_wstring(settings.video.limitSeconds));
+    add(L"VideoSegmentSeconds", std::to_wstring(settings.video.segmentSeconds));
     add(L"VideoQuality", std::to_wstring(settings.video.quality));
     add(L"VideoCursor", std::to_wstring(settings.video.cursor));
     add(L"VideoSource", std::to_wstring(settings.video.source));
@@ -2868,6 +2895,13 @@ void App::beginRecording(RECT area) {
         return;
     }
     lastRecordingSecond_ = 0;
+    recordingFolder_ = folder;
+    ++recordingSpaceSession_;
+    nextRecordingSpaceCheck_ = GetTickCount64() + 1000;
+    if (!recorder_.firstPart().empty()) {
+        videos_.remember(recorder_.firstPart());
+        videos_.flush();
+    }
     if (!SetTimer(hwnd_, RecordingTimer, 250, nullptr)) {
         auto result = recorder_.complete(true);
         const wchar_t* reason = Tr(L"Could not monitor the recording.");
@@ -2937,9 +2971,35 @@ INT_PTR CALLBACK RecordingTestProc(HWND window, UINT message, WPARAM wparam, LPA
 }
 }
 
+void App::checkRecordingSpace() {
+    if (recordingTrial_ || recorder_.stopping() || recordingFolder_.empty()) return;
+    if (recordingSpaceProbe_) {
+        if (!recordingSpaceProbe_->ready.load(std::memory_order_acquire)) return;
+        const auto sample = std::move(recordingSpaceProbe_);
+        if (sample->session == recordingSpaceSession_ && sample->found &&
+            recorder_.stopIfLowSpace(sample->available)) {
+            report(Tr(L"Low disk space. Finishing the recording…"), true);
+            updateTray();
+            return;
+        }
+    }
+    const auto now = GetTickCount64();
+    if (now < nextRecordingSpaceCheck_) return;
+    nextRecordingSpaceCheck_ = now + 3000;
+    auto probe = std::make_shared<RecordingSpaceProbe>();
+    probe->folder = recordingFolder_;
+    probe->session = recordingSpaceSession_;
+    auto* payload = new std::shared_ptr<RecordingSpaceProbe>(probe);
+    const auto thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, CheckRecordingDisk, payload, 0, nullptr));
+    if (!thread) { delete payload; return; }
+    CloseHandle(thread);
+    recordingSpaceProbe_ = std::move(probe);
+}
+
 void App::checkRecording() {
     auto result = recorder_.complete();
     if (recorder_.active()) {
+        checkRecordingSpace();
         const auto seconds = recorder_.elapsed();
         if (recordingTrial_ && seconds >= 10 && !recorder_.stopping()) recorder_.requestStop();
         if (lastRecordingSecond_ != seconds) {
@@ -2949,6 +3009,7 @@ void App::checkRecording() {
         return;
     }
     KillTimer(hwnd_, RecordingTimer);
+    recordingFolder_.clear();
     if (recordingMarkerKey_) UnregisterHotKey(hwnd_, RecordingMarkerKey);
     recordingMarkerKey_ = false;
     updateTray();
@@ -2997,10 +3058,19 @@ void App::checkRecording() {
         videos_.remember(lastVideo_);
         videos_.flush();
         if (result.markerError) report(Tr(L"Could not save recording markers."), true);
-        const auto message = std::wstring(Tr(L"Video saved")) + L"\n" + result.file;
-        report(message.c_str());
+        auto message = std::wstring(Tr(result.lowSpace ? L"Recording stopped to protect the remaining disk space."
+                                                        : L"Video saved"));
+        if (result.partCount) message += L"  ·  " + std::wstring(Tr(L"Parts saved")) + L"  " + std::to_wstring(result.partCount);
+        if (!result.details.empty()) {
+            message += L"\n" + std::wstring(Tr(L"Completed parts are available. Encoder log")) + L"\n" + result.details;
+            MessageBoxW(hwnd_, message.c_str(), Tr(L"Recording"), MB_OK | MB_ICONWARNING);
+        } else {
+            message += L"\n" + result.file;
+            report(message.c_str());
+        }
     } else if (!result.details.empty()) {
         auto message = std::wstring(Tr(L"Recording failed. Encoder log")) + L"\n" + result.details;
+        if (result.lowSpace) message = std::wstring(Tr(L"Recording stopped to protect the remaining disk space.")) + L"\n\n" + message;
         if (!result.file.empty()) message += L"\n\n" + std::wstring(Tr(L"Partial video")) + L"\n" + result.file;
         MessageBoxW(hwnd_, message.c_str(), Tr(L"Recording"), MB_OK | MB_ICONWARNING);
     }

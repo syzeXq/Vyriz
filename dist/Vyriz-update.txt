@@ -1,9 +1,8 @@
 VYRIZ-UPDATE-1
-4.15.1
-x86 @app Vyriz-x86.exe 1141760 c96d26442d1b61ce5b02d5dabbeb8f8b8c79e136bdebc0ec8b4f251d4408bd38
-x86 recorder-x86.exe recorder-x86.exe 3722254 a8944075acc6afa87e1fbe4d8f39f04d82be66c1f3fbf636605268c6a8c2f77c
-x64 @app Vyriz-x64.exe 1048576 e5c35462c809c33314897026a43df81a2727cf24f109f7726f21628686a99534
-x64 recorder-x64.exe recorder-x64.exe 3794944 94fadc64794f3f4f614a84f65fd4d9dccfbc8de7940104107a467ed3b3517262
+4.16.0
+x86 @app Vyriz-x86.exe 1157632 fbe4e895d4f3da04124c4af9c960710696a2ec868b8378fffc4bbdf637547766
+x86 recorder-x86.exe recorder-x86.exe 3738638 32776785284ba91ab5ceab6bbc7e3070fba59fc6656c5d0734738e36c13909bd
+x64 @app Vyriz-x64.exe 1062912 01223f4ad8b461a088ee2ba1bbd49f046868861cfa78349a275804e768b69a7c
+x64 recorder-x64.exe recorder-x64.exe 3810816 f3b52d357cb4d257dc2904acb90b43b80010b9a9c8e799108aaf7df825c2f62c
 
-- Failed screenshot saves are stored in a bounded local recovery queue and restored after restart. Retry or discard each image from the save queue.
-- Vyriz checks free disk space before starting a recording. The warning shows available and recommended space and lets you cancel or continue.
+Split screen recordings into 10-, 20-, or 30-minute parts from Recording Settings. Video History groups the parts into one session and lets you open each part independently. Vyriz also checks free space while recording and requests a graceful stop when the reserve gets too low.

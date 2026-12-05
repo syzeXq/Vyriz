@@ -14,8 +14,65 @@ bool Check(bool ok, const char* message) {
 }
 }
 
+namespace {
+bool WaitForParts(const std::wstring& first, std::size_t count) {
+    const auto deadline = GetTickCount64() + 14000;
+    do {
+        if (CompletedRecordingParts(first).size() >= count) return true;
+        Sleep(100);
+    } while (GetTickCount64() < deadline);
+    return false;
+}
+
+std::wstring FirstPartIn(const std::wstring& folder) {
+    WIN32_FIND_DATAW data{};
+    const auto search = FindFirstFileW(JoinPath(folder, L"Vyriz_*-part-0001.mp4").c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return {};
+    FindClose(search);
+    return JoinPath(folder, data.cFileName);
+}
+
+bool CheckCrash(const wchar_t* executable, const std::wstring& folder, const std::atomic<bool>& cancelled) {
+    if (!EnsureFolder(folder)) return false;
+    auto command = L"\"" + std::wstring(executable) + L"\" --crash-probe \"" + folder + L"\"";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    if (!CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) return false;
+    CloseHandle(child.hThread);
+    std::wstring first;
+    const auto deadline = GetTickCount64() + 8000;
+    do {
+        first = FirstPartIn(folder);
+        if (!first.empty()) break;
+        Sleep(100);
+    } while (GetTickCount64() < deadline && WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT);
+    const bool published = !first.empty() && WaitForParts(first, 2);
+    const bool killed = TerminateProcess(child.hProcess, 7) && WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0;
+    CloseHandle(child.hProcess);
+    if (!published || !killed) return false;
+    const auto parts = CompletedRecordingParts(first);
+    const auto recovered = JoinPath(folder, L"recovered.mp4");
+    return parts.size() >= 2 && TrimVideoFile(parts[1], recovered, 0, 500, false, cancelled) && HasFile(recovered);
+}
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 3) return 2;
+    if (!wcscmp(argv[1], L"--crash-probe")) {
+        Recorder recording;
+        VideoSettings settings;
+        settings.width = settings.height = 96;
+        settings.fps = 8;
+        settings.segmentSeconds = 2;
+        settings.cursor = false;
+        const auto desktop = DesktopBounds();
+        const RECT region{desktop.left + 8, desktop.top + 8, desktop.left + 104, desktop.top + 104};
+        std::wstring error;
+        if (!recording.start(region, settings, argv[2], error)) return 3;
+        Sleep(30000);
+        return 4;
+    }
     const std::wstring folder = argv[2];
     if (!EnsureFolder(folder)) return 2;
     const auto fast = JoinPath(folder, L"fast.mp4");
@@ -62,5 +119,38 @@ int wmain(int argc, wchar_t** argv) {
     const auto trial = recording.complete();
     if (!Check(trial.saved && trial.frames > 0 && trial.measuredMs >= 8000 && trial.measuredMs <= 10000,
                "parse measured frames and elapsed time from the trial")) return 1;
-    return Check(RemoveDirectoryW(trialFolder.c_str()), "trial deletes its video, progress and log files") ? 0 : 1;
+    if (!Check(RemoveDirectoryW(trialFolder.c_str()), "trial deletes its video, progress and log files")) return 1;
+    const auto split = JoinPath(folder, L"split % folder");
+    settings.segmentSeconds = 2;
+    if (!Check(recording.start(region, settings, split, error), "start a segmented desktop recording")) return 1;
+    if (!Check(!recording.stopIfLowSpace(8ull * 1024 * 1024 * 1024), "space protection leaves a healthy recording running"))
+        return 1;
+    const auto first = recording.firstPart();
+    if (!Check(WaitForParts(first, 2) && recording.active(), "two finished parts are available while recording continues"))
+        return 1;
+    if (!Check(recording.stopIfLowSpace(32ull * 1024 * 1024), "a low-space sample requests a graceful stop")) return 1;
+    const auto stopped = recording.complete(true);
+    const auto parts = CompletedRecordingParts(first);
+    if (!Check(stopped.saved && stopped.lowSpace && stopped.partCount == parts.size() && parts.size() >= 3,
+        "finish the current part and retain the earlier parts")) return 1;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const auto playable = JoinPath(folder, L"part-check-" + std::to_wstring(i) + L".mp4");
+        if (!Check(TrimVideoFile(parts[i], playable, 0, 400, false, cancelled) && HasFile(playable),
+                   "each finished part decodes on its own")) return 1;
+    }
+    const auto motionJpeg = JoinPath(folder, L"motion-jpeg");
+    settings.codec = 1;
+    settings.limitSeconds = 1;
+    if (!Check(recording.start(region, settings, motionJpeg, error), "start a segmented Motion JPEG recording")) return 1;
+    const auto mjpegDeadline = GetTickCount64() + 8000;
+    while (!recording.finished() && GetTickCount64() < mjpegDeadline) Sleep(100);
+    if (!Check(recording.finished(), "finish the Motion JPEG recording")) return 1;
+    const auto mov = recording.complete();
+    const auto decodedMov = JoinPath(folder, L"mov-check.mp4");
+    if (!Check(mov.saved && mov.partCount == 1 && mov.file.size() >= 4 &&
+               mov.file.substr(mov.file.size() - 4) == L".mov" &&
+               TrimVideoFile(mov.file, decodedMov, 0, 400, false, cancelled) && HasFile(decodedMov),
+               "decode a completed MOV part")) return 1;
+    return Check(CheckCrash(argv[0], JoinPath(folder, L"crash"), cancelled),
+        "finished parts are still playable after a forced end to Vyriz") ? 0 : 1;
 }

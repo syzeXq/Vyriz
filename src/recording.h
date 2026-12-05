@@ -7,6 +7,7 @@ struct VideoSettings {
     int codec = 0, width = 854, height = 480, fps = 10, bitrate = 1600;
     int threads = 1, limitSeconds = 0, quality = 7, source = 0;
     bool cursor = true;
+    int segmentSeconds = 0;
     std::wstring folder;
     std::wstring audio;
 };
@@ -19,6 +20,10 @@ inline std::uint64_t RecordingSpaceNeeded(const VideoSettings& settings) {
     return recommended > minimum ? recommended : minimum;
 }
 
+inline constexpr int RecordingSplitIntervals[]{0, 600, 1200, 1800};
+std::wstring RecordingSessionStem(const std::wstring& file);
+std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file);
+
 bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings);
 bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& settings);
 struct RecordingResult {
@@ -27,6 +32,8 @@ struct RecordingResult {
     bool markerError = false;
     int frames = 0, dropped = 0, measuredMs = 0;
     int width = 0, height = 0;
+    std::size_t partCount = 0;
+    bool lowSpace = false;
 };
 class Recorder {
 public:
@@ -34,6 +41,8 @@ public:
     bool active() const { return process_!=nullptr; }
     bool finished() const;
     void requestStop();
+    bool stopIfLowSpace(std::uint64_t available);
+    const std::wstring& firstPart() const { return firstPart_; }
     bool mark();
     RecordingResult complete(bool shuttingDown = false);
     bool stopping() const { return stoppedAt_ != 0; }
@@ -42,7 +51,10 @@ public:
 private:
     HANDLE process_ = nullptr, input_ = nullptr, job_ = nullptr;
     ULONGLONG startedAt_ = 0, stoppedAt_ = 0;
-    std::wstring temporary_, destination_, log_, progress_;
+    std::wstring temporary_, destination_, log_, progress_, firstPart_;
+    std::uint64_t diskReserve_ = 0;
+    bool lowSpace_ = false;
+    bool writeMarkers(const std::wstring& file) const;
     bool trial_ = false;
     int width_ = 0, height_ = 0;
     std::vector<ULONGLONG> markers_;

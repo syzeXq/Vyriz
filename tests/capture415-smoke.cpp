@@ -272,12 +272,32 @@ int wmain(int argc, wchar_t** argv) {
     }
     DestroyWindow(target);
 
+    const auto session = folder + L"\\Vyriz_Segmented-test";
+    for (int part = 1; part <= 3; ++part)
+        Check(CopyFileW(argv[3], (session + L"-part-000" + std::to_wstring(part) + L".mp4").c_str(), FALSE),
+              "create a split recording part fixture");
+    // Only two complete entries were written before the third part was interrupted.
+    FILE* list = _wfopen((session + L".parts").c_str(), L"wb");
+    Check(list != nullptr, "create the completed part index");
+    std::fputs("Vyriz_Segmented-test-part-0001.mp4\nVyriz_Segmented-test-part-0002.mp4\n", list);
+    std::fclose(list);
     PostMessageW(tray, WM_HOTKEY, VideoHistory, 0);
     const auto video = Window(L"#32770", L"Recording history");
-    Check(video && SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_LIST, LB_GETCOUNT, 0, 0) > 0, "show existing recordings");
+    Check(video && SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_LIST, LB_GETCOUNT, 0, 0) == 2,
+          "group split parts into one row alongside an older video");
+    SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_LIST, LB_SETCURSEL, 1, 0);
+    SendMessageW(video, WM_COMMAND, MAKEWPARAM(IDC_VIDEO_HISTORY_LIST, LBN_SELCHANGE), 0);
+    if (SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_PART, CB_GETCOUNT, 0, 0) != 2) {
+        SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_LIST, LB_SETCURSEL, 0, 0);
+        SendMessageW(video, WM_COMMAND, MAKEWPARAM(IDC_VIDEO_HISTORY_LIST, LBN_SELCHANGE), 0);
+    }
+    Check(SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_PART, CB_GETCOUNT, 0, 0) == 2,
+          "list both completed parts and exclude the interrupted part");
+    SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_PART, CB_SETCURSEL, 1, 0);
+    SendMessageW(video, WM_COMMAND, MAKEWPARAM(IDC_VIDEO_HISTORY_PART, CBN_SELCHANGE), 0);
     wchar_t listed[MAX_PATH]{};
-    Check(GetDlgItemTextW(video, IDC_VIDEO_HISTORY_PATH, listed, MAX_PATH) && std::wstring(listed) == stored,
-          "select the recording found in the configured folder");
+    Check(GetDlgItemTextW(video, IDC_VIDEO_HISTORY_PATH, listed, MAX_PATH) &&
+          std::wstring(listed) == session + L"-part-0002.mp4", "choose an individual part within a session");
     wchar_t details[512]{};
     GetDlgItemTextW(video, IDC_VIDEO_HISTORY_DETAILS, details, std::size(details));
     std::printf("VIDEO DETAILS %ls\n", details);
@@ -312,7 +332,7 @@ int wmain(int argc, wchar_t** argv) {
     tray = Launch(argv[1]);
     Check(CountFiles(recovery, L"*.vpart") == 0, "clean an unfinished recovery file at startup");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.15.1");
+    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.16.0");
     Check(settings != nullptr, "open settings");
     PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
     auto queue = Window(L"#32770", L"Unsaved screenshots");
@@ -367,7 +387,7 @@ int wmain(int argc, wchar_t** argv) {
           "cancel a low-space recording without creating a video");
     CloseApp(tray);
 
-    Write(ini, config + L"VideoSeconds=1\r\n");
+    Write(ini, config + L"VideoSeconds=1\r\nVideoSegmentSeconds=600\r\n");
     tray = Launch(argv[1]);
     PostMessageW(tray, WM_HOTKEY, Record, 0);
     source = Window(L"#32770", L"Start screen recording");
@@ -376,8 +396,8 @@ int wmain(int argc, wchar_t** argv) {
     selector = Window(L"Kadr.Editor");
     Check(selector != nullptr, "select a region for the short recording");
     Drag(selector, {188, 222}, {351, 345});
-    Check(Wait([&] { return CountFiles(folder, L"*.mp4") == 2; }, 14000),
-          "record normally when the destination has enough room");
+    Check(Wait([&] { return CountFiles(folder, L"*.mp4") == 5 && CountFiles(folder, L"*.parts") == 2; }, 14000),
+          "start on a healthy disk and honor the saved splitting interval");
     CloseApp(tray);
     return 0;
 }
