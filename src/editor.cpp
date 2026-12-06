@@ -2,6 +2,7 @@
 #include "editor.h"
 #include "editor_icons.h"
 #include "form.h"
+#include "ocr_review.h"
 #include "resource.h"
 
 #include <windowsx.h>
@@ -24,6 +25,59 @@ constexpr UINT_PTR MeasureTimer = 1;
 constexpr UINT_PTR DraftTimer = 2;
 constexpr UINT DraftDelayMs = 2600;
 std::wstring editorDraftPath;
+struct DraftFile {
+    std::wstring path;
+    ULONGLONG bytes;
+    FILETIME modified;
+};
+
+std::vector<DraftFile> DraftFiles() {
+    const auto separator = editorDraftPath.find_last_of(L"\\/");
+    if (separator == editorDraftPath.npos) return {};
+    const auto directory = editorDraftPath.substr(0, separator + 1);
+    WIN32_FIND_DATAW data{};
+    const auto search = FindFirstFileW((directory + L"editor-draft*.vyriz").c_str(), &data);
+    std::vector<DraftFile> files;
+    if (search == INVALID_HANDLE_VALUE) return files;
+    do {
+        const std::wstring name(data.cFileName);
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        if (name != L"editor-draft.vyriz") {
+            GUID id{};
+            if (name.size() != 57 || name.compare(0, 13, L"editor-draft-") ||
+                FAILED(CLSIDFromString(name.substr(13, 38).c_str(), &id))) continue;
+        }
+        files.push_back({directory + name, (ULONGLONG(data.nFileSizeHigh) << 32) | data.nFileSizeLow, data.ftLastWriteTime});
+    } while (FindNextFileW(search, &data));
+    FindClose(search);
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return CompareFileTime(&a.modified, &b.modified) > 0; });
+    return files;
+}
+
+void PruneDraftFiles(const std::wstring& keep) {
+    constexpr ULONGLONG limit = 128ull * 1024 * 1024;
+    std::size_t count = 0;
+    ULONGLONG total = 0;
+    auto files = DraftFiles();
+    for (const auto& file : files) if (file.path == keep) { total = file.bytes; ++count; }
+    for (const auto& file : files) {
+        if (file.path == keep) continue;
+        if (count >= 5 || total > limit || file.bytes > limit - total) {
+            if (DeleteFileW(file.path.c_str())) continue;
+        }
+        total += file.bytes;
+        ++count;
+    }
+}
+
+std::wstring NewDraftPath() {
+    const auto separator = editorDraftPath.find_last_of(L"\\/");
+    wchar_t guid[40]{};
+    GUID value{};
+    if (separator == editorDraftPath.npos || FAILED(CoCreateGuid(&value)) || !StringFromGUID2(value, guid, 40)) return {};
+    return editorDraftPath.substr(0, separator + 1) + L"editor-draft-" + std::wstring(guid, 36 + 2) + L".vyriz";
+}
+
 constexpr int PixelGridZoom = 600;
 std::vector<COLORREF> recentColors;
 
@@ -795,7 +849,7 @@ struct Editor {
     RECT selectedBounds{}, previewBounds{};
     POINT gestureStart{};
     int activeHandle = -1;
-    bool manipulating = false;
+    bool manipulating = false, preferPickedLayer = false;
     std::size_t index = 0, historyBytes = 0;
     std::shared_ptr<Image> insertion;
     int importMegapixels = DefaultImportMegapixels;
@@ -809,11 +863,12 @@ struct Editor {
     std::optional<Mark> templateStyle;
     bool adjustingSelection = false, refineDrag = false;
     bool draftDirty = false, ownsDraft = false;
+    std::wstring draftPath, ocrLanguage;
     HANDLE draftThread = nullptr;
     std::unique_ptr<DraftSnapshot> draftSnapshot;
 
     void scheduleDraft() {
-        if (editorDraftPath.empty() || (mode != Mode::Inline && mode != Mode::After)) return;
+        if (draftPath.empty() || (mode != Mode::Inline && mode != Mode::After)) return;
         draftDirty = true;
         SetTimer(hwnd, DraftTimer, DraftDelayMs, nullptr);
     }
@@ -823,7 +878,10 @@ struct Editor {
         WaitForSingleObject(draftThread, INFINITE);
         CloseHandle(draftThread);
         draftThread = nullptr;
-        ownsDraft = ownsDraft || draftSnapshot->saved;
+        if (draftSnapshot->saved) {
+            ownsDraft = true;
+            PruneDraftFiles(draftPath);
+        }
         draftSnapshot.reset();
     }
 
@@ -842,11 +900,14 @@ struct Editor {
         if (original.bytes() > limit || trackedBytes(false) > limit - original.bytes()) return;
         GdiFlush();
         if (exiting) {
-            ownsDraft = SaveProject(editorDraftPath, original, baseCrop, layers) || ownsDraft;
+            if (SaveProject(draftPath, original, baseCrop, layers)) {
+                ownsDraft = true;
+                PruneDraftFiles(draftPath);
+            }
             return;
         }
         auto draft = std::make_unique<DraftSnapshot>();
-        draft->path = editorDraftPath;
+        draft->path = draftPath;
         // The source pixels are immutable while the editor is open. Wait before moving or freeing them.
         draft->original = &original;
         draft->crop = baseCrop;
@@ -1130,7 +1191,7 @@ struct Editor {
         SetTextColor(dc, palette.muted);
         wchar_t caption[260]{};
         const bool showZoom = hasTools() && (windowed || zoom != 100);
-        if (adjustingSelection) hint = Tr(L"Arrows move · Shift+arrows resize · F2 size · Enter confirms");
+        if (adjustingSelection) hint = Tr(L"Arrows move · Ctrl or Shift resizes edges · F2 sets coordinates · Enter confirms");
         else if (!outputLabel.empty()) {
             if (showZoom) std::swprintf(caption, std::size(caption), L"%ls  ·  %d%%  ·  %ls",
                                         outputLabel.c_str(), zoom, hint);
@@ -1145,7 +1206,7 @@ struct Editor {
 
     RECT meterRect() const {
         if (Width(area) < 2 || Height(area) < 2) return {};
-        const int width = std::min(original.width, scale(110));
+        const int width = std::min(original.width, scale(229));
         const int height = std::min(original.height, scale(25));
         const int gap = scale(5);
         const int x = std::clamp<int>(anchor.x + gap, 0, original.width - width);
@@ -1218,9 +1279,10 @@ struct Editor {
             invalid.left >= shownMeter.right || invalid.right <= shownMeter.left ||
             invalid.top >= shownMeter.bottom || invalid.bottom <= shownMeter.top) return;
         const RECT& meter = shownMeter;
-        wchar_t measurement[48]{};
-        const int length = std::swprintf(measurement, std::size(measurement), L"%d × %d",
-                                         int(measured.cx), int(measured.cy));
+        wchar_t measurement[96]{};
+        const int length = std::swprintf(measurement, std::size(measurement), L"%d × %d   ·   X %d   Y %d",
+                                         int(measured.cx), int(measured.cy),
+                                         int(area.left + (project ? 0 : screen.left)), int(area.top + (project ? 0 : screen.top)));
         HGDIOBJ previousFont = font ? SelectObject(dc, font) : nullptr;
         const UINT previousAlignment = SetTextAlign(dc, TA_CENTER | TA_TOP | TA_NOUPDATECP);
         SetBkColor(dc, palette.panel);
@@ -1515,7 +1577,7 @@ struct Editor {
         if (result == EditorResult::Cancelled || result == EditorResult::Failed) saveDraft(true);
         else {
             KillTimer(hwnd, DraftTimer);
-            if (ownsDraft) DeleteFileW(editorDraftPath.c_str());
+            if (ownsDraft) DeleteFileW(draftPath.c_str());
         }
         auto complete = callback;
         HWND previous = previousForeground;
@@ -1660,6 +1722,7 @@ struct Editor {
     }
 
     void selectLayer(std::size_t layer, bool toggle = false) {
+        preferPickedLayer = false;
         if (selected != NoLayer) invalidateElement(selectedBounds);
         if (!toggle) selectedLayers.clear();
         if (layer != NoLayer) {
@@ -1696,7 +1759,21 @@ struct Editor {
         }
     }
 
+    void cycleLayer(POINT point) {
+        std::vector<std::size_t> hits;
+        for (std::size_t i = layers.size(); i > 0; --i)
+            if (!layers[i - 1]->hidden && HitsMark(*layers[i - 1], point)) hits.push_back(i - 1);
+        if (hits.empty()) return;
+        const auto current = std::find(hits.begin(), hits.end(), selected);
+        selectLayer(current != hits.end() && current + 1 != hits.end() ? *(current + 1) : hits.front());
+        preferPickedLayer = true;
+    }
+
     void startManipulation(POINT point) {
+        if (GetKeyState(VK_MENU) & 0x8000) {
+            cycleLayer(point);
+            return;
+        }
         activeHandle = handleAt(point);
         if (activeHandle == -1) {
             std::size_t target = NoLayer;
@@ -1705,6 +1782,8 @@ struct Editor {
                 if (!layer.hidden && !layer.locked && HitsMark(layer, point)) { target = index - 1; break; }
             }
             const bool toggle = (GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_CONTROL) & 0x8000);
+            if (preferPickedLayer && !toggle && selected != NoLayer && HitsMark(*layers[selected], point))
+                target = selected;
             if (toggle || std::find(selectedLayers.begin(), selectedLayers.end(), target) == selectedLayers.end())
                 selectLayer(target, toggle);
             if (toggle) return;
@@ -1917,6 +1996,79 @@ struct Editor {
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
+    void reorderToEdge(bool front) {
+        if (!editable() || selectedLayers.size() != 1) return;
+        const auto target = front ? layers.size() - 1 : 0;
+        if (selected == target) return;
+        Transaction changes;
+        const int step = front ? 1 : -1;
+        for (auto i = selected; i != target;) {
+            const auto next = std::size_t(int(i) + step);
+            changes.push_back({i, layers[i], layers[next]});
+            i = next;
+        }
+        changes.push_back({target, layers[target], layers[selected]});
+        recordChanges(std::move(changes));
+        selectLayer(target);
+        rebuild();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void lockSelected() {
+        if (selected == NoLayer || selectedLayers.size() != 1) return;
+        Mark mark = *layers[selected];
+        mark.locked = !mark.locked;
+        replaceSelected(std::move(mark));
+    }
+
+    void reviewBeforeSharing() {
+        if (!previewShare || !hwnd) return;
+        const auto bounds = outputArea();
+        const auto budget = std::size_t(options.memoryMiB) * 1024 * 1024;
+        if (std::uint64_t(Width(bounds)) * Height(bounds) * 4 > budget) {
+            MessageBoxW(hwnd, Tr(L"Could not prepare the review within the memory limit."), L"Vyriz", MB_ICONWARNING);
+            return;
+        }
+        auto snapshot = image().crop(bounds);
+        if (!snapshot) return;
+        const auto result = ShowOcrReview(hwnd, appearance, std::move(snapshot), ocrLanguage, true, true);
+        if (!hwnd || result.redactions.empty()) return;
+        if (result.redactions.size() > 4096 - layers.size()) {
+            MessageBoxW(hwnd, Tr(L"Too many layers to apply these redactions."), L"Vyriz", MB_ICONWARNING);
+            return;
+        }
+        Transaction changes;
+        for (const auto& box : result.redactions) {
+            auto mark = std::make_shared<Mark>();
+            mark->tool = Tool::Redact;
+            mark->start = {bounds.left + box.left, bounds.top + box.top};
+            mark->end = {bounds.left + box.right - 1, bounds.top + box.bottom - 1};
+            changes.push_back({layers.size() + changes.size(), {}, std::move(mark)});
+        }
+        recordChanges(std::move(changes));
+        rebuild();
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    void copyFramed() {
+        const auto area = outputArea();
+        if (IsRectEmpty(&area)) return;
+        constexpr int padding = 24;
+        const int width = Width(area) + 2 * padding, height = Height(area) + 2 * padding;
+        const auto budget = std::size_t(options.memoryMiB) * 1024 * 1024;
+        if (std::uint64_t(width) * height * 4 > budget) {
+            MessageBoxW(hwnd, Tr(L"Could not add a frame within the memory limit."), L"Vyriz", MB_ICONWARNING);
+            return;
+        }
+        auto framed = Image::Allocate(width, height);
+        if (!framed) return;
+        PaintRect(framed.dc, framed.bounds(), palette.panel);
+        Frame(framed.dc, {padding - 1, padding - 1, width - padding + 1, height - padding + 1}, palette.accent);
+        if (!BitBlt(framed.dc, padding, padding, Width(area), Height(area), image().dc, area.left, area.top, SRCCOPY)) return;
+        GdiFlush();
+        callback(EditorResult::Copy, std::move(framed), {});
+    }
+
     void renumber() {
         Transaction changes;
         int number = 0;
@@ -2120,7 +2272,7 @@ struct Editor {
         enum Item {
             Copy = 1, Save, As, SaveWork, Paste, Pin, Ocr, ReviewData, Redact, Layers, Duplicate,
             Above, Below, Steps, MirrorX, MirrorY, Right, Left, Angle, Default, Guide, Contrast,
-            ZoomIn, ZoomOut, ActualSize, Fit, Grid, Original, Eyedropper, Hex, ApplyTemplate, SaveTemplate, FirstRecentColor
+            ZoomIn, ZoomOut, ActualSize, Fit, Grid, Original, Eyedropper, Hex, ApplyTemplate, SaveTemplate, Front, Back, Lock, Cycle, Privacy, FrameCopy, FirstRecentColor
         };
         const auto add = [](HMENU menu, unsigned command, const wchar_t* name, bool enabled = true) {
             AppendMenuW(menu, MF_STRING | (enabled ? 0 : MF_GRAYED), command, Tr(name));
@@ -2131,6 +2283,8 @@ struct Editor {
             return sub;
         };
         add(menu, Copy, L"Copy image\tCtrl+C");
+        add(menu, FrameCopy, L"Copy with frame\tCtrl+Shift+C");
+        if (previewShare) add(menu, Privacy, L"Check for sensitive data before upload…");
         add(menu, Save, L"Save image\tCtrl+S");
         add(menu, As, L"Save image as…\tCtrl+Shift+S");
         add(menu, SaveWork, L"Save editable project…");
@@ -2144,6 +2298,11 @@ struct Editor {
         add(menu, Duplicate, L"Duplicate selection\tCtrl+D", editable());
         add(menu, Above, L"Move layer up", editable() && selectedLayers.size() == 1);
         add(menu, Below, L"Move layer down", editable() && selectedLayers.size() == 1);
+        add(menu, Front, L"Bring layer to front", editable() && selectedLayers.size() == 1);
+        add(menu, Back, L"Send layer to back", editable() && selectedLayers.size() == 1);
+        const bool oneLayer = selected != NoLayer && selectedLayers.size() == 1;
+        add(menu, Lock, oneLayer && layers[selected]->locked ? L"Unlock layer" : L"Lock layer", oneLayer);
+        add(menu, Cycle, L"Select next layer under pointer\tAlt+Click", !layers.empty());
         add(menu, Steps, L"Renumber steps in layer order", !layers.empty());
         if (editable() && selectedLayers.size() == 1 && layers[selected]->tool == Tool::Insert) {
             HMENU transforms = section(L"Image transform");
@@ -2184,6 +2343,16 @@ struct Editor {
         if (!hwnd) return;
         switch (choice) {
         case Copy: deliver(EditorResult::Copy); break;
+        case FrameCopy: copyFramed(); break;
+        case Privacy: reviewBeforeSharing(); break;
+        case Front: reorderToEdge(true); break;
+        case Back: reorderToEdge(false); break;
+        case Lock: lockSelected(); break;
+        case Cycle:
+            ScreenToClient(hwnd, &mouse);
+            tool = Tool::Select;
+            cycleLayer(canvasPoint(mouse));
+            break;
         case Save: deliver(EditorResult::Save); break;
         case As: deliver(EditorResult::SaveAs); break;
         case SaveWork: copyProject(); break;
@@ -2468,10 +2637,14 @@ struct Editor {
 
     void adjustRegion(WPARAM key) {
         const bool resize = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool startEdge = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         const RECT before = area;
         const LONG dx = key == VK_LEFT ? -1 : key == VK_RIGHT ? 1 : 0;
         const LONG dy = key == VK_UP ? -1 : key == VK_DOWN ? 1 : 0;
-        if (resize) {
+        if (startEdge) {
+            area.left = std::clamp<LONG>(area.left + dx, 0, area.right - 2);
+            area.top = std::clamp<LONG>(area.top + dy, 0, area.bottom - 2);
+        } else if (resize) {
             area.right = std::clamp<LONG>(area.right + dx, area.left + 2, original.width);
             area.bottom = std::clamp<LONG>(area.bottom + dy, area.top + 2, original.height);
         } else OffsetRect(&area, std::clamp<LONG>(dx, -area.left, original.width - area.right),
@@ -2486,11 +2659,18 @@ struct Editor {
         std::vector<InputField> fields{
             {L"Width", std::to_wstring(Width(area)), {}},
             {L"Height", std::to_wstring(Height(area)), {}},
+            {L"Left (X)", std::to_wstring(area.left + (project ? 0 : screen.left)), {}},
+            {L"Top (Y)", std::to_wstring(area.top + (project ? 0 : screen.top)), {}},
         };
         if (!EditFields(hwnd, appearance, L"Selection size", fields) || !hwnd || !adjustingSelection) return;
         const RECT before = area;
-        area.right = area.left + FieldNumber(fields[0].value, 2, original.width - area.left, Width(area));
-        area.bottom = area.top + FieldNumber(fields[1].value, 2, original.height - area.top, Height(area));
+        const LONG x = project ? 0 : screen.left, y = project ? 0 : screen.top;
+        const int width = FieldNumber(fields[0].value, 2, original.width, Width(before));
+        const int height = FieldNumber(fields[1].value, 2, original.height, Height(before));
+        area.left = FieldNumber(fields[2].value, x, x + original.width - width, std::min<LONG>(before.left, original.width - width) + x) - x;
+        area.top = FieldNumber(fields[3].value, y, y + original.height - height, std::min<LONG>(before.top, original.height - height) + y) - y;
+        area.right = area.left + width;
+        area.bottom = area.top + height;
         anchor = {area.left, area.top};
         redrawCanvas(Unite(before, area));
         updateMeasurement();
@@ -2748,7 +2928,10 @@ LRESULT CALLBACK EditorProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
             case 'F': state->fitCanvas(); return 0;
             case VK_ADD: case VK_OEM_PLUS: state->stepZoom(true, state->center()); return 0;
             case VK_SUBTRACT: case VK_OEM_MINUS: state->stepZoom(false, state->center()); return 0;
-            case 'C': state->deliver(EditorResult::Copy); return 0;
+            case 'C':
+                if (GetKeyState(VK_SHIFT) & 0x8000) state->copyFramed();
+                else state->deliver(EditorResult::Copy);
+                return 0;
             case 'S': state->deliver((GetKeyState(VK_SHIFT) & 0x8000) ? EditorResult::SaveAs : EditorResult::Save); return 0;
             case 'V': state->paste(); return 0;
             case 'D': state->duplicate(); return 0;
@@ -2803,7 +2986,12 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
     state->options = options;
     state->appearance = appearance;
     state->project = !input.file.empty() || bool(document);
-    state->ownsDraft = !editorDraftPath.empty() && input.file == editorDraftPath;
+    if (!input.file.empty()) {
+        const auto drafts = DraftFiles();
+        state->ownsDraft = std::any_of(drafts.begin(), drafts.end(), [&](const auto& item) { return item.path == input.file; });
+    }
+    state->draftPath = state->ownsDraft ? input.file : NewDraftPath();
+    state->ocrLanguage = input.ocrLanguage;
     state->outputLabel = input.outputLabel;
     state->previewShare = input.previewShare;
     state->localOnly = input.localOnly;
@@ -2939,6 +3127,12 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
         if (GetCursorPos(&pointer) && ScreenToClient(hwnd, &pointer)) state->move(pointer);
     }
     UpdateWindow(hwnd);
+}
+
+std::vector<std::wstring> EditorDraftFiles() {
+    std::vector<std::wstring> files;
+    for (auto& entry : DraftFiles()) files.push_back(std::move(entry.path));
+    return files;
 }
 
 void SetEditorDraftPath(const std::wstring& path) { editorDraftPath = path; }

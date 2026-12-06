@@ -22,6 +22,7 @@ struct Review {
     HANDLE worker = nullptr, cancel = nullptr;
     bool redaction = false, updatingChecklist = false, exporting = false;
     std::vector<OcrWord> words;
+    bool returnRedactions = false;
 
     void status(const wchar_t* message) const {
         SetDlgItemTextW(window, IDC_OCR_STATUS, Tr(message));
@@ -43,7 +44,7 @@ struct Review {
         const bool selected = redaction && outcome.status == ERROR_SUCCESS && !selectedRects().empty();
         enabled(IDC_OCR_AGAIN, ready && !languages.empty());
         enabled(IDC_OCR_LANGUAGE, ready && !languages.empty());
-        enabled(IDC_OCR_SWITCH, ready && (redaction || outcome.status == ERROR_SUCCESS));
+        enabled(IDC_OCR_SWITCH, ready && !returnRedactions && (redaction || outcome.status == ERROR_SUCCESS));
         enabled(IDOK, ready && (redaction ? selected : GetWindowTextLengthW(GetDlgItem(window, IDC_OCR_TEXT)) > 0));
         enabled(IDC_OCR_SAVE, ready && selected);
         enabled(IDC_OCR_JOIN, ready && GetWindowTextLengthW(GetDlgItem(window, IDC_OCR_TEXT)) > 0);
@@ -57,7 +58,11 @@ struct Review {
             ShowWindow(GetDlgItem(window, id), redaction ? SW_HIDE : SW_SHOW);
         for (int id : {IDC_OCR_PREVIEW, IDC_OCR_FRAGMENTS, IDC_OCR_HINT, IDC_OCR_SAVE})
             ShowWindow(GetDlgItem(window, id), redaction ? SW_SHOW : SW_HIDE);
-        SetDlgItemTextW(window, IDOK, Tr(redaction ? L"Copy redacted image" : L"Copy text"));
+        if (returnRedactions) {
+            ShowWindow(GetDlgItem(window, IDC_OCR_SAVE), SW_HIDE);
+            ShowWindow(GetDlgItem(window, IDC_OCR_SWITCH), SW_HIDE);
+        }
+        SetDlgItemTextW(window, IDOK, Tr(returnRedactions ? L"Cover selected" : redaction ? L"Copy redacted image" : L"Copy text"));
         SetDlgItemTextW(window, IDC_OCR_SWITCH, Tr(redaction ? L"Back to text" : L"Review sensitive data…"));
         if (redaction && !thumbnail) {
             RECT preview{};
@@ -215,6 +220,11 @@ struct Review {
     void writeRedacted(bool save) {
         const auto rectangles = selectedRects();
         if (rectangles.empty() || exporting || worker || outcome.status != ERROR_SUCCESS) return;
+        if (returnRedactions) {
+            outcome.redactions = rectangles;
+            EndDialog(window, IDOK);
+            return;
+        }
         exporting = true;
         refreshActions();
         std::wstring path;
@@ -290,7 +300,7 @@ INT_PTR CALLBACK ReviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             return TRUE;
         }
         case IDC_OCR_SWITCH:
-            if (!state->worker && !state->exporting) {
+            if (!state->worker && !state->exporting && !state->returnRedactions) {
                 state->redaction = !state->redaction;
                 state->updateMode();
             }
@@ -325,9 +335,9 @@ INT_PTR CALLBACK ReviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 
 OcrReviewOutcome ShowOcrReview(HWND owner, const Appearance& appearance, Image image,
-                               const std::wstring& language, bool reviewSensitiveData) {
+                               const std::wstring& language, bool reviewSensitiveData, bool returnRedactions) {
     Review state{nullptr, appearance, {}, std::make_shared<Image>(std::move(image)), {}, {}, {}, {},
-                 {language, ERROR_CANCELLED}, nullptr, nullptr, reviewSensitiveData, false, false, {}};
+                 {language, ERROR_CANCELLED, {}}, nullptr, nullptr, reviewSensitiveData, false, false, {}, returnRedactions};
     if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_OCR_REVIEW), owner, ReviewProc,
                         reinterpret_cast<LPARAM>(&state)) == -1) state.outcome.status = GetLastError();
     return std::move(state.outcome);

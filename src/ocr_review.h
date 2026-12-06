@@ -5,7 +5,8 @@
 struct OcrReviewOutcome {
     std::wstring language;
     DWORD status = ERROR_CANCELLED;
+    std::vector<RECT> redactions;
 };
 
 OcrReviewOutcome ShowOcrReview(HWND owner, const Appearance& appearance, Image image,
-                               const std::wstring& language, bool reviewSensitiveData);
+                               const std::wstring& language, bool reviewSensitiveData, bool returnRedactions = false);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "options.h"
+#include <vector>
 #include "appearance.h"
 #include <memory>
 
@@ -11,6 +12,7 @@ struct EditorInput {
     bool picture = false;
     RECT screenRegion{};
     std::wstring outputLabel;
+    std::wstring ocrLanguage{};
     RECT captureBounds{};
     bool previewShare = false, localOnly = false, pinResult = false, bindResult = false;
 };
@@ -20,6 +22,7 @@ void OpenEditor(HINSTANCE instance, Mode mode, bool rightButton, const Appearanc
                 const AdvancedOptions& options, EditorCallback callback, const EditorInput& input = {}, Image document = {});
 void FocusEditor();
 void RefreshEditorDisplay();
+std::vector<std::wstring> EditorDraftFiles();
 void SetEditorDraftPath(const std::wstring& path);
 void CloseEditor();
 bool IsEditorOpen();

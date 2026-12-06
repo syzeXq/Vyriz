@@ -67,7 +67,7 @@ constexpr std::size_t UnsavedLimit = 64u * 1024 * 1024;
 constexpr std::size_t UploadHistoryLimit = 20;
 constexpr const wchar_t* ProfileNames[]{L"Chat", L"Documents", L"Work"};
 
-enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, SharePreview, ShareNow, PinRegion, RestorePins, CompareSlider, RecordingMarker, RecordTrial, BindRegion, DeferShare, LightRegion, ReadTextCopy, VideoHistory, Count };
+enum class Action : int { Inline, Quick, After, Window, Screen, Scroll, PickWindow, Monitor, Repeat, Record, Exact, Area1, Area2, Area3, OpenImage, ReadText, RedactText, EditLast, OpenClipboard, DropImage, History, Lens, Share, Draft, SharePreview, ShareNow, PinRegion, RestorePins, CompareSlider, RecordingMarker, RecordTrial, BindRegion, DeferShare, LightRegion, ReadTextCopy, VideoHistory, RecordPause, Count };
 
 struct ActionInfo {
     const wchar_t* title;
@@ -112,6 +112,7 @@ constexpr ActionInfo Actions[]{
     {L"Lightweight region", L"LightRegion", L"", 0},
     {L"Copy text from region (OCR)", L"ReadTextCopy", L"", 0},
     {L"Recording history…", L"VideoHistory", L"", 0},
+    {L"Pause or resume recording", L"RecordPause", L"Ctrl+Alt+P", 0},
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
@@ -938,6 +939,8 @@ private:
     void checkRecording();
     void checkRecordingSpace();
     void stopRecording();
+    void toggleRecordingPause();
+    void testMicrophone();
     void configureRecording();
     void tryClipboard();
     void readSettings();
@@ -1456,10 +1459,10 @@ void App::updateTray() {
     icon.hWnd = hwnd_;
     icon.uID = TrayId;
     icon.uFlags = NIF_TIP;
-    if (recorder_.active()) {
+    if (recorder_.busy()) {
         const auto seconds = recorder_.elapsed();
         swprintf(icon.szTip, std::size(icon.szTip), L"Vyriz · %ls · %02u:%02u",
-                 Tr(recorder_.stopping() ? L"Finishing video" : L"Recording"),
+                      Tr(recorder_.paused() ? L"Recording paused" : recorder_.stopping() ? L"Finishing video" : L"Recording"),
                  unsigned(seconds / 60), unsigned(seconds % 60));
     } else if (scroll_)
         swprintf(icon.szTip, std::size(icon.szTip), L"%ls · %zu / %d px · %ls",
@@ -1538,6 +1541,7 @@ void App::EditorComplete(EditorResult result, Image image, RECT area) {
     if (result == EditorResult::SharePreview) {
         EditorInput input;
         input.previewShare = true;
+        input.ocrLanguage = active->settings_.ocrLanguage;
         input.outputLabel = std::wstring(Tr(L"Public upload")) + L" · " + UploadProviderName(active->settings_.uploadProvider);
         OpenEditor(active->instance_, Mode::Inline, false, active->settings_.appearance, active->settings_.importMegapixels,
                    active->settings_.advanced, EditorComplete, input, std::move(image));
@@ -1610,8 +1614,9 @@ bool MatchesApplication(const std::wstring& rules, const std::wstring& executabl
 
 void App::start(Action action, HWND foreground, int profile, bool delayed) {
     if (exiting_ || choosingRecording_ || choosingRegion_ || hotkeyRecording_ || reviewingOcr_) return;
-    if (recorder_.active()) {
+    if (recorder_.busy()) {
         if (action == Action::Record) stopRecording();
+        else if (action == Action::RecordPause) toggleRecordingPause();
         else if (!recordingTrial_ && action == Action::RecordingMarker && recorder_.mark())
             report(Tr(L"Recording marker added."));
         return;
@@ -1621,7 +1626,7 @@ void App::start(Action action, HWND foreground, int profile, bool delayed) {
         return;
     }
     if (action == Action::RestorePins) { RestorePinnedClicks(); return; }
-    if (action == Action::RecordingMarker) return;
+    if (action == Action::RecordingMarker || action == Action::RecordPause) return;
     if (settingsWindow_ && !IsStillCapture(action)) { SetForegroundWindow(settingsWindow_); return; }
     if (IsLightCaptureOpen()) { FocusLightCapture(); return; }
     if (IsEditorOpen()) { FocusEditor(); return; }
@@ -1832,12 +1837,32 @@ bool App::captureUploads() const {
 }
 
 void App::recoverDraft() {
-    if (draftFile_.empty() || GetFileAttributesW(draftFile_.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const auto drafts = EditorDraftFiles();
+    if (drafts.empty()) {
         report(Tr(L"No editor draft is available."), true);
         return;
     }
+    std::vector<std::wstring> labels;
+    for (const auto& path : drafts) {
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        FILETIME local{};
+        SYSTEMTIME modified{};
+        GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data);
+        FileTimeToLocalFileTime(&data.ftLastWriteTime, &local);
+        FileTimeToSystemTime(&local, &modified);
+        wchar_t label[75]{};
+        std::swprintf(label, std::size(label), L"%zu  ·  %04u-%02u-%02u %02u:%02u:%02u",
+                      labels.size() + 1, modified.wYear, modified.wMonth, modified.wDay,
+                      modified.wHour, modified.wMinute, modified.wSecond);
+        labels.emplace_back(label);
+    }
+    std::vector<InputField> fields{{L"Editor draft", L"0", std::move(labels)}};
+    choosingRegion_ = true;
+    const bool chosen = EditFields(hwnd_, settings_.appearance, L"Recover editor draft", fields);
+    choosingRegion_ = false;
+    if (!chosen || exiting_) return;
     EditorInput input;
-    input.file = draftFile_;
+    input.file = drafts[FieldNumber(fields.front().value, 0, int(drafts.size() - 1), 0)];
     input.localOnly = true;
     OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
                settings_.advanced, EditorComplete, input);
@@ -2875,7 +2900,7 @@ bool App::confirmUnsavedExit() {
 }
 
 void App::beginRecording(RECT area) {
-    if (exiting_ || recorder_.active()) return;
+    if (exiting_ || recorder_.busy()) return;
     std::wstring error;
     auto folder = recordingOptions_.folder.empty() ? settings_.folder : recordingOptions_.folder;
     if (recordingTrial_) {
@@ -2904,7 +2929,7 @@ void App::beginRecording(RECT area) {
         }
     }
     DwmFlush();
-    if (!recorder_.start(area, recordingOptions_, folder, error, recordingTrial_)) {
+    if (!recorder_.start(area, recordingOptions_, folder, error, recordingTrial_, !recordingTrial_)) {
         MessageBoxW(hwnd_, error.c_str(), Tr(L"Recording"), MB_OK | MB_ICONWARNING);
         return;
     }
@@ -2929,7 +2954,7 @@ void App::beginRecording(RECT area) {
 }
 
 void App::configureRecording() {
-    if (recorder_.active() || choosingRecording_) return;
+    if (recorder_.busy() || choosingRecording_) return;
     choosingRecording_ = true;
     const bool confirmed = ChooseVideo(hwnd_, settings_.appearance, settings_.video);
     choosingRecording_ = false;
@@ -2938,7 +2963,36 @@ void App::configureRecording() {
 
 void App::stopRecording() {
     if (recordingTrial_) trialCancelled_ = true;
-    recorder_.requestStop();
+    const bool wasPaused = recorder_.paused();
+    recorder_.requestFinish();
+    if (wasPaused) checkRecording();
+    else updateTray();
+}
+
+void App::testMicrophone() {
+    if (recorder_.busy() || choosingRecording_ || choosingRegion_ || exiting_) return;
+    choosingRecording_ = true;
+    ShowMicrophoneCheck(hwnd_, settings_.appearance, settings_.video.audio);
+    choosingRecording_ = false;
+}
+
+void App::toggleRecordingPause() {
+    if (recordingTrial_ || !recorder_.busy()) return;
+    if (recorder_.paused()) {
+        std::wstring error;
+        if (!SetTimer(hwnd_, RecordingTimer, 250, nullptr)) {
+            report(Tr(L"Could not monitor the recording."), true);
+            return;
+        }
+        DwmFlush();
+        if (!recorder_.resume(error)) {
+            KillTimer(hwnd_, RecordingTimer);
+            report(error.c_str(), true);
+            return;
+        }
+        nextRecordingSpaceCheck_ = GetTickCount64() + 1000;
+        report(Tr(L"Recording resumed."));
+    } else if (!recorder_.requestPause()) return;
     updateTray();
 }
 
@@ -3016,6 +3070,13 @@ void App::checkRecordingSpace() {
 
 void App::checkRecording() {
     auto result = recorder_.complete();
+    if (recorder_.paused()) {
+        KillTimer(hwnd_, RecordingTimer);
+        if (result.markerError) report(Tr(L"Could not save recording markers."), true);
+        else report(Tr(L"Recording paused."));
+        updateTray();
+        return;
+    }
     if (recorder_.active()) {
         checkRecordingSpace();
         const auto seconds = recorder_.elapsed();
@@ -3496,7 +3557,7 @@ void App::openVideoHistory(const std::wstring& onlySession) {
     const auto folder = settings_.video.folder.empty() ? settings_.folder : settings_.video.folder;
     choosingRegion_ = true;
     auto result = ShowVideoHistory(hwnd_, settings_.appearance, {folder, settings_.folder}, videos_.saved(),
-                                   !utility_ && !recorder_.active(), onlySession);
+                                   !utility_ && !recorder_.busy(), onlySession);
     choosingRegion_ = false;
     if (exiting_ || result.action == VideoHistoryAction::None) return;
     if (GetFileAttributesW(result.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -3518,7 +3579,7 @@ void App::openVideoHistory(const std::wstring& onlySession) {
 }
 
 void App::videoFrame(const std::wstring& source, int initialMs) {
-    if (utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    if (utility_ || recorder_.busy() || choosingRegion_ || exiting_) return;
     choosingRegion_ = true;
     auto result = PreviewVideoFrame(hwnd_, settings_.appearance, source, initialMs,
         std::size_t(settings_.advanced.memoryMiB) * 1024 * 1024);
@@ -3558,7 +3619,7 @@ void App::videoFrame(const std::wstring& source, int initialMs) {
 }
 
 void App::joinVideos(std::vector<std::wstring> parts) {
-    if (parts.size() < 2 || utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    if (parts.size() < 2 || utility_ || recorder_.busy() || choosingRegion_ || exiting_) return;
     choosingRegion_ = true;
     const auto& first = parts.front();
     const bool mov = !_wcsicmp(first.c_str() + first.rfind(L'.'), L".mov");
@@ -3580,7 +3641,7 @@ void App::joinVideos(std::vector<std::wstring> parts) {
 }
 
 void App::openRecordingMarkers(const std::vector<std::wstring>& parts) {
-    if (utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    if (utility_ || recorder_.busy() || choosingRegion_ || exiting_) return;
     const auto markers = RecordingMarkers(parts);
     if (markers.empty()) {
         report(Tr(L"No marker times could be matched to the available video."), true);
@@ -3610,7 +3671,7 @@ void App::openRecordingMarkers(const std::vector<std::wstring>& parts) {
 }
 
 void App::trimVideo(std::wstring source) {
-    if (utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    if (utility_ || recorder_.busy() || choosingRegion_ || exiting_) return;
     choosingRegion_ = true;
     struct EndChoice { bool& flag; ~EndChoice() { flag = false; } } endChoice{choosingRegion_};
     constexpr wchar_t videos[] = L"Videos (*.mp4;*.mov)\0*.mp4;*.mov\0";
@@ -3974,7 +4035,7 @@ constexpr wchar_t ImageFilter[] =
     L"Images (*.png;*.jpg;*.bmp;*.tiff)\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0All files\0*.*\0";
 
 void App::openDocument(const std::wstring& path) {
-    if (path.empty() || exiting_ || recorder_.active() || scroll_) return;
+    if (path.empty() || exiting_ || recorder_.busy() || scroll_) return;
     if (IsEditorOpen()) { FocusEditor(); return; }
     activeProfile_ = 0;
     automaticProfile_ = false;
@@ -4180,8 +4241,10 @@ void App::menu() {
     constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
     constexpr int retryBasePic = 54, retryKappa = 55, discardDraftItem = 56, uploadQueueItem = 57;
     constexpr int videoTrimItem = 58, videoMarkersItem = 59, currentSessionItem = 67, videoFolderItem = 68;
+    constexpr int microphoneItem = 69;
     const auto uploads = uploadHistory_;
     const auto currentRecordingFolder = recordingFolder_;
+    const auto drafts = recorder_.busy() || scroll_ ? std::vector<std::wstring>{} : EditorDraftFiles();
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
     };
@@ -4209,9 +4272,13 @@ void App::menu() {
         popup.menu.add(parent, static_cast<UINT>(index + 1), std::move(title));
     };
 
-    if (recorder_.active()) {
-        add(root, stopVideoItem, recorder_.stopping() ? L"Finishing video" : recordingTrial_ ? L"Cancel recording test" : L"Stop recording", !recorder_.stopping());
-        if (!recordingTrial_ && !recorder_.stopping()) {
+    if (recorder_.busy()) {
+        const bool finalizing = recorder_.active() && recorder_.stopping();
+        add(root, stopVideoItem, finalizing ? L"Finishing video" : recordingTrial_ ? L"Cancel recording test" : L"Stop recording", !finalizing);
+        if (!recordingTrial_ && !finalizing) {
+            action(root, Action::RecordPause, recorder_.paused() ? L"Resume recording" : L"Pause recording");
+        }
+        if (!recordingTrial_ && recorder_.active() && !finalizing) {
             if (recordingMarkerKey_)
                 popup.menu.add(root, static_cast<int>(Action::RecordingMarker) + 1,
                                std::wstring(Tr(L"Add recording marker")) + L"\tCtrl+Alt+M");
@@ -4279,9 +4346,9 @@ void App::menu() {
         const auto alternateShare = settings_.shareWithPreview ? Action::ShareNow : Action::SharePreview;
         if (!pinned(alternateShare)) action(tools, alternateShare);
         if (!pinned(Action::DeferShare)) action(tools, Action::DeferShare);
-        if (!draftFile_.empty() && GetFileAttributesW(draftFile_.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!drafts.empty()) {
             if (!pinned(Action::Draft)) action(tools, Action::Draft);
-            add(tools, discardDraftItem, L"Discard editor draft…", !IsEditorOpen());
+            add(tools, discardDraftItem, L"Discard newest editor draft…", !IsEditorOpen());
         }
         if (!failedUploads_.empty()) {
             const auto retry = submenu(tools, L"Retry last upload");
@@ -4312,6 +4379,7 @@ void App::menu() {
         }
         add(tools, videoSettingsItem, L"Recording settings");
         add(tools, videoTrimItem, L"Trim recording…", !utility_);
+        add(tools, microphoneItem, L"Test microphone…");
         const auto markers = lastVideo_ + L".markers.txt";
         if (!lastVideo_.empty() && GetFileAttributesW(markers.c_str()) != INVALID_FILE_ATTRIBUTES)
             add(tools, videoMarkersItem, L"Go to last recording marker…");
@@ -4342,6 +4410,7 @@ void App::menu() {
     } else if (choice == stopVideoItem) stopRecording();
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == videoTrimItem) trimVideo();
+    else if (choice == microphoneItem) testMicrophone();
     else if (choice == videoMarkersItem) {
         auto parts = CompletedRecordingParts(lastVideo_);
         if (parts.empty()) parts.push_back(lastVideo_);
@@ -4358,9 +4427,9 @@ void App::menu() {
     else if (choice == statusItem) showOutputStatus();
     else if (choice == retryBasePic || choice == retryKappa) retryUpload(choice == retryKappa ? UploadProvider::Kappa : UploadProvider::BasePic);
     else if (choice == discardDraftItem && !IsEditorOpen()) {
-        if (MessageBoxW(hwnd_, Tr(L"Discard the local editor draft?"), Title,
+        if (!drafts.empty() && MessageBoxW(hwnd_, Tr(L"Discard the newest local editor draft?"), Title,
                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && !IsEditorOpen() &&
-            !DeleteFileW(draftFile_.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+            !DeleteFileW(drafts.front().c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
             report(Tr(L"Could not discard the editor draft."), true);
     }
     else if (choice == uploadSettingsItem) showSettings(IDC_PAGE_UPLOAD);
@@ -5231,7 +5300,7 @@ void App::updateLaunched(std::wstring notes, bool restored) {
 bool App::updateBusy() const {
     return !IsWindowEnabled(hwnd_) || welcomeNeeded_ || choosingUpdates_ || choosingRegion_ || choosingRecording_ || reviewingOcr_ ||
         IsEditorOpen() || IsLightCaptureOpen() || quickOcrWorker_ || (settingsWindow_ && !IsWindowEnabled(settingsWindow_)) ||
-        hotkeyRecording_ || trayPopup_ || scroll_ || recorder_.active() || delayed_ ||
+        hotkeyRecording_ || trayPopup_ || scroll_ || recorder_.busy() || delayed_ ||
         saving_ || !pending_.empty() || hasVolatileSaves() || clipboard_ || upload_ || !pendingUploads_.empty() || utility_;
 }
 
@@ -5620,7 +5689,7 @@ void App::navigateSettings(HWND window, int page) {
 }
 
 void App::showSettings(int page) {
-    if (scroll_ || recorder_.active() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
+    if (scroll_ || recorder_.busy() || choosingRecording_ || choosingRegion_ || reviewingOcr_) return;
     if (settingsWindow_) {
         if (page != IDC_PAGE_CAPTURE) navigateSettings(settingsWindow_, page);
         SetForegroundWindow(settingsWindow_);
@@ -6107,7 +6176,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     case WM_DISPLAYCHANGE:
         cancelDelay();
-        if (recorder_.active()) stopRecording();
+        if (recorder_.busy()) stopRecording();
         RefreshEditorDisplay();
         CloseLightCapture();
         endScroll(false);

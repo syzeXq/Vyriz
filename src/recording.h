@@ -42,16 +42,24 @@ struct RecordingResult {
 };
 class Recorder {
 public:
-    bool start(RECT region,const VideoSettings& settings,const std::wstring& folder,std::wstring& error, bool trial = false);
+    bool start(RECT region,const VideoSettings& settings,const std::wstring& folder,std::wstring& error, bool trial = false, bool pausable = false);
     bool active() const { return process_!=nullptr; }
+    bool busy() const { return active() || paused_; }
+    bool paused() const { return paused_; }
     bool finished() const;
+    bool requestPause();
+    bool resume(std::wstring& error);
     void requestStop();
+    void requestFinish();
     bool stopIfLowSpace(std::uint64_t available);
     const std::wstring& firstPart() const { return firstPart_; }
     bool mark();
     RecordingResult complete(bool shuttingDown = false);
     bool stopping() const { return stoppedAt_ != 0; }
-    ULONGLONG elapsed() const { return active() ? (GetTickCount64() - startedAt_) / 1000 : 0; }
+    ULONGLONG elapsed() const {
+        const auto current = active() ? (stoppedAt_ ? stoppedAt_ : GetTickCount64()) - startedAt_ : 0;
+        return (offsetMs_ + current) / 1000;
+    }
     ~Recorder();
 private:
     HANDLE process_ = nullptr, input_ = nullptr, job_ = nullptr;
@@ -60,7 +68,15 @@ private:
     std::uint64_t diskReserve_ = 0;
     bool lowSpace_ = false;
     bool writeMarkers(const std::wstring& file) const;
-    bool trial_ = false;
+    bool startRun(RECT region, const VideoSettings& settings, const std::wstring& folder,
+                  std::wstring& error, bool trial, bool continuing);
+    RecordingResult finishParts(DWORD status);
+    bool trial_ = false, pausable_ = false, pauseRequested_ = false, paused_ = false, resumed_ = false;
+    int offsetMs_ = 0, nextPart_ = 1, splitSeconds_ = 0;
+    RECT region_{};
+    VideoSettings settings_;
+    std::wstring folder_;
+    std::size_t phaseMarkers_ = 0;
     int width_ = 0, height_ = 0;
     std::vector<ULONGLONG> markers_;
 };
@@ -72,3 +88,5 @@ bool JoinRecordingParts(const std::vector<std::wstring>& sources, const std::wst
 Image ReadRecordingFrame(const std::wstring& source, int positionMs, std::size_t budget,
                          const std::atomic<bool>& cancelled);
 int ParseVideoTime(const std::wstring& text, int blank);
+int MicrophonePeak(const std::wstring& path);
+void ShowMicrophoneCheck(HWND owner, const Appearance& appearance, const std::wstring& preferred);

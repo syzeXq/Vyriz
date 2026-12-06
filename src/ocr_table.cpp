@@ -51,6 +51,11 @@ struct TableDialog {
 
     void fill(HWND window) {
         const auto grid = GetDlgItem(window, IDC_TABLE_GRID);
+        updating = true;
+        SendMessageW(grid, WM_SETREDRAW, FALSE, 0);
+        ListView_DeleteAllItems(grid);
+        while (ListView_DeleteColumn(grid, 0)) {}
+        SendDlgItemMessageW(window, IDC_TABLE_COLUMN, CB_RESETCONTENT, 0, 0);
         ListView_SetExtendedListViewStyle(grid, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
         RECT bounds{};
         GetClientRect(grid, &bounds);
@@ -75,6 +80,8 @@ struct TableDialog {
             for (std::size_t j = 1; j < table[i].size(); ++j)
                 ListView_SetItemText(grid, int(i), int(j), table[i][j].data());
         }
+        SendMessageW(grid, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(grid, nullptr, TRUE);
         theme.apply(window, appearance);
         if (theme.brush()) {
             const auto palette = UsePalette(appearance);
@@ -82,7 +89,42 @@ struct TableDialog {
             ListView_SetTextBkColor(grid, palette.panel);
             ListView_SetTextColor(grid, palette.text);
         }
-        select(window, 0, 0);
+        select(window, row, column);
+    }
+
+    void structure(HWND window) {
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING | (table.size() < MaxRows ? 0 : MF_GRAYED), 1, Tr(L"Insert row above"));
+        AppendMenuW(menu, MF_STRING | (table.front().size() < MaxColumns ? 0 : MF_GRAYED), 2, Tr(L"Insert column to the left"));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (table.size() > 1 ? 0 : MF_GRAYED), 3, Tr(L"Delete selected row"));
+        AppendMenuW(menu, MF_STRING | (table.front().size() > 1 ? 0 : MF_GRAYED), 4, Tr(L"Delete selected column"));
+        RECT button{};
+        GetWindowRect(GetDlgItem(window, IDC_TABLE_STRUCTURE), &button);
+        const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, button.left, button.bottom, 0, window, nullptr);
+        DestroyMenu(menu);
+        if (!command || !IsWindow(window)) return;
+        switch (command) {
+        case 1: {
+            const auto width = table.front().size();
+            table.insert(table.begin() + row, std::vector<std::wstring>(width));
+            break;
+        }
+        case 2:
+            for (auto& line : table) line.insert(line.begin() + column, std::wstring{});
+            break;
+        case 3:
+            table.erase(table.begin() + row);
+            row = std::min(row, int(table.size() - 1));
+            break;
+        case 4:
+            for (auto& line : table) line.erase(line.begin() + column);
+            column = std::min(column, int(table.front().size() - 1));
+            break;
+        }
+        SetDlgItemTextW(window, IDC_TABLE_STATUS, L"");
+        fill(window);
     }
 
     void change(HWND window) {
@@ -103,6 +145,7 @@ INT_PTR CALLBACK TableProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         SetDlgItemTextW(window, IDC_TABLE_HELP, Tr(L"Select a row and column to correct a cell before copying."));
         SetDlgItemTextW(window, IDC_TABLE_COLUMN_LABEL, Tr(L"Column"));
         SetDlgItemTextW(window, IDC_TABLE_CELL_LABEL, Tr(L"Cell text"));
+        SetDlgItemTextW(window, IDC_TABLE_STRUCTURE, Tr(L"Rows and columns…"));
         SetDlgItemTextW(window, IDOK, Tr(L"Copy table"));
         SetDlgItemTextW(window, IDCANCEL, Tr(L"Close"));
         SendDlgItemMessageW(window, IDC_TABLE_CELL, EM_SETLIMITTEXT, 4096, 0);
@@ -132,6 +175,7 @@ INT_PTR CALLBACK TableProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         case IDC_TABLE_CELL:
             if (!state->updating && HIWORD(wparam) == EN_CHANGE) state->change(window);
             return TRUE;
+        case IDC_TABLE_STRUCTURE: state->structure(window); return TRUE;
         case IDOK:
             SetDlgItemTextW(window, IDC_TABLE_STATUS, Tr(CopyText(window, OcrTableText(state->table))
                 ? L"Table copied. Paste it into your spreadsheet." : L"Could not copy the table."));

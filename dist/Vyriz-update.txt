@@ -1,8 +1,8 @@
 VYRIZ-UPDATE-1
-4.17.0
-x86 @app Vyriz-x86.exe 1222144 67f93d9df36bcc425bd0ec05ba553c4d9e331c7bd63f9c4d7efb5607d3056392
-x86 recorder-x86.exe recorder-x86.exe 3755022 ae7e997fd64abcae427b9bed52261717c0202b1892a71c31cb5b3ed59a0622de
-x64 @app Vyriz-x64.exe 1125888 41bf3fe10aa4ef85678920022c8d736f5297f438f083ad0d1ae4355786963844
-x64 recorder-x64.exe recorder-x64.exe 3825664 3032429bb1df675c30cdcf95bbdec30569d89f8d9cad5d11a8412e1625e62847
+4.18.0
+x86 @app Vyriz-x86.exe 1257984 d69e6af0261b257eb25ccae0e071d236e93cef5cf2b662a92130d8731992c912
+x86 recorder-x86.exe recorder-x86.exe 3763214 4aa7b3d902dde827c0d05aba190e4e156b5e0e1f8c10785e13d48409c703333d
+x64 @app Vyriz-x64.exe 1160192 4cf189e6a6b8f9a02592dc7ab1d6fcbf0eed76a806b099cf79e0bacfcc05fcad
+x64 recorder-x64.exe recorder-x64.exe 3833344 be9a70e4127ef1cc346e14f1fd06c42d8b029703b3f5a2a9272c9c588aec12d0
 
-Export a video frame as PNG, copy it or send it to the editor. Join a segmented recording without re-encoding, jump to markers and access finished parts from the tray. Compare capture profiles and copy editable OCR tables to spreadsheets.
+Pause and resume screen recordings with Ctrl+Alt+P, test your microphone, cycle overlapping layers, refine selection coordinates, copy a framed screenshot, recover multiple drafts, review sensitive text before sharing, and edit OCR table rows and columns.

@@ -58,7 +58,7 @@ bool CheckCrash(const wchar_t* executable, const std::wstring& folder, const std
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 3) return 2;
+    if (argc != 3 && argc != 4) return 2;
     if (!wcscmp(argv[1], L"--crash-probe")) {
         Recorder recording;
         VideoSettings settings;
@@ -170,6 +170,38 @@ int wmain(int argc, wchar_t** argv) {
     const auto joinedMov = JoinPath(folder, L"joined.mov");
     if (!Check(JoinRecordingParts(CompletedRecordingParts(mov.file), joinedMov, cancelled) &&
                ReadRecordingFrame(joinedMov, 1500, 1024 * 1024, cancelled), "join Motion JPEG parts as MOV")) return 1;
+    const auto pausedFolder = JoinPath(folder, L"paused");
+    settings.codec = 0;
+    settings.segmentSeconds = settings.limitSeconds = 0;
+    if (!Check(recording.start(region, settings, pausedFolder, error, false, true), "start a pausable recording with splitting off")) return 1;
+    const auto session = recording.firstPart();
+    Sleep(1150);
+    if (!Check(recording.mark() && recording.requestPause(), "mark and request the first pause")) return 1;
+    auto pauseDeadline = GetTickCount64() + 9000;
+    while (recording.active() && GetTickCount64() < pauseDeadline) { recording.complete(); Sleep(40); }
+    const auto firstRun = RecordingParts(session, true);
+    if (!Check(recording.paused() && !recording.active() && firstRun.size() == 1 && firstRun.front().endMs > 0,
+               "pause ends the encoder and publishes its finished part")) return 1;
+    const auto pausedTime = recording.elapsed();
+    Sleep(2100);
+    if (!Check(recording.elapsed() == pausedTime && !recording.mark() && recording.resume(error),
+               "pause does not advance session time and the same session resumes")) return 1;
+    Sleep(1050);
+    if (!Check(recording.mark() && recording.requestPause(), "mark the resumed run and pause it")) return 1;
+    pauseDeadline = GetTickCount64() + 9000;
+    while (recording.active() && GetTickCount64() < pauseDeadline) { recording.complete(); Sleep(40); }
+    if (!Check(recording.paused(), "pause again before stopping the session")) return 1;
+    recording.requestFinish();
+    const auto finished = recording.complete();
+    const auto runs = RecordingParts(session, true);
+    if (!Check(finished.saved && !recording.busy() && finished.partCount == 2 && runs.size() == 2 &&
+               runs[1].startMs == runs[0].endMs && runs[1].endMs > runs[1].startMs,
+               "finish both phases at a continuous join point")) return 1;
+    const auto joinedPause = JoinPath(folder, L"joined-pause.mp4");
+    if (!Check(JoinRecordingParts(CompletedRecordingParts(session, true), joinedPause, cancelled) &&
+               ReadRecordingFrame(joinedPause, runs[1].startMs + 250, 1024 * 1024, cancelled),
+               "join recording phases and preview a frame after the pause")) return 1;
+    if (argc == 4 && !Check(MicrophonePeak(argv[3]) == 50, "read the expected level from a mono PCM microphone sample")) return 1;
     return Check(CheckCrash(argv[0], JoinPath(folder, L"crash"), cancelled),
         "finished parts are still playable after a forced end to Vyriz") ? 0 : 1;
 }

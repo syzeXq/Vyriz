@@ -1,4 +1,4 @@
-# Vyriz 4.17.0 user guide
+# Vyriz 4.18.0 user guide
 
 ## Install and set up
 
@@ -73,7 +73,7 @@ Hold **Shift** while drawing a capture region to keep it on screen after releasi
 
 ### Recovering an editor draft
 
-Vyriz keeps one local draft with editable layers, saved after a short pause in editing or when you close the editor. Reopen it from **Tray → Tools → Recover editor draft** after a crash or restart. If you no longer need it, choose **Discard editor draft**. The automatic draft uses up to 48 MiB of canvas and layer data, subject to the editor memory limit. For larger work, use **Save editable project**.
+Vyriz keeps up to five local drafts with editable layers under a 128 MiB total budget. Drafts are saved after a short pause in editing or when you close the editor. Choose a draft by time in **Tray → Tools → Recover editor draft** after a crash or restart. **Discard newest editor draft** removes the latest draft. The automatic draft uses up to 48 MiB of canvas and layer data, subject to the editor memory limit. For larger work, use **Save editable project**.
 
 ### Scrolling capture
 
@@ -284,3 +284,19 @@ Open **Settings → Advanced → Capture profiles → Compare profiles**. Choose
 ## Copy a table with OCR
 
 Capture the table with **Recognize text (OCR)** and choose **Extract table** in the result window. Vyriz estimates rows and columns from word positions. Click a cell, or select a row and column with the keyboard, then correct its text below the grid. **Copy table** copies tab-separated cells for Excel, Google Sheets and other spreadsheets. Use an area with well-separated rows and columns. Text that resembles a spreadsheet formula is copied as literal text.
+
+## Recording pauses and microphone tests
+
+- While recording, press **Ctrl+Alt+P** or use **Pause recording** in the tray. The encoder closes the current part and releases the microphone. Resume with the same shortcut or the tray command. Vyriz continues in the same session, and paused time does not count toward markers or the recording time limit. This also works with regular interval splitting turned off. A recording that you pause is kept as parts. Use **Recording history → Join parts** for a single file. Keep all `.parts` files beside the videos.
+- Before recording, choose **Tray → Tools → Test microphone**. Pick a device, speak for three seconds and watch the peak level. Use **Play sample** to listen back or **Try again** to repeat. The sample is stored locally and removed when you close the test.
+
+## Editor and sharing shortcuts
+
+- With the selection tool, **Alt+click** cycles through overlapping visible layers. Use the editor menu to lock the selected layer, unlock it or move it to the front or back of the stack.
+- While dragging, the selector shows the size and top-left coordinates in pixels. **Shift+drag** holds the region for adjustment. Use the arrows to move it, **Ctrl+arrows** to adjust its left and top edges and **Shift+arrows** to adjust its right and bottom edges. **F2** opens numeric size and coordinate fields, and **Enter** confirms.
+- **Ctrl+Shift+C** or **Copy with frame** copies an image with 24 pixels of padding, a background matching the current theme and a thin outline.
+- In the share preview, choose **Check for sensitive data before upload** from the editor menu. Local OCR suggests email addresses, phone numbers and IPv4 addresses. Mark the items you want to cover and choose **Cover selected**. Review the result and send it when ready.
+
+## Editing the structure of OCR tables
+
+Use **Rows and columns** in the OCR table window to insert a blank row above the selection or a column to its left. The same menu deletes the selected row or column. Edit the cells and choose **Copy table** to get the corrected structure.

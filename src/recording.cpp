@@ -1,5 +1,10 @@
 #include "recording.h"
 #include "i18n.h"
+#include "resource.h"
+#include <commctrl.h>
+#include <mmsystem.h>
+#include <process.h>
+#include <cstring>
 #include <algorithm>
 #include <cwchar>
 #include <cstdio>
@@ -93,8 +98,9 @@ std::vector<RecordingPart> RecordingParts(const std::wstring& file, bool require
     const auto extension = file.substr(file.rfind(L'.'));
     std::map<std::wstring, std::pair<int, int>> completed;
     bool hasList = false;
-    const auto index = stem + L".parts";
-    if (FILE* list = _wfopen(index.c_str(), L"rb")) {
+    const auto readList = [&](const std::wstring& index, int offset) {
+        FILE* list = _wfopen(index.c_str(), L"rb");
+        if (!list) return;
         hasList = true;
         char line[256]{};
         while (completed.size() < 65536 && std::fgets(line, sizeof(line), list)) {
@@ -112,18 +118,34 @@ std::vector<RecordingPart> RecordingParts(const std::wstring& file, bool require
                 char extra = 0;
                 if (std::sscanf(row.c_str() + comma, ",%lf,%lf%c", &startSeconds, &endSeconds, &extra) != 2 ||
                     !std::isfinite(startSeconds) || !std::isfinite(endSeconds) ||
-                    startSeconds < 0 || endSeconds <= startSeconds || endSeconds > 1000000) continue;
-                start = int(std::lround(startSeconds * 1000));
-                end = int(std::lround(endSeconds * 1000));
+                    startSeconds < 0 || endSeconds <= startSeconds || endSeconds > 1000000 ||
+                    endSeconds * 1000 + offset > 1000000000) continue;
+                start = offset + int(std::lround(startSeconds * 1000));
+                end = offset + int(std::lround(endSeconds * 1000));
             }
             completed.emplace(std::move(name), std::make_pair(start, end));
         }
         std::fclose(list);
-    } else if (requireIndex || GetFileAttributesW(index.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        return {};
-    }
-    std::vector<RecordingPart> parts;
+    };
+    const auto index = stem + L".parts";
+    readList(index, 0);
     WIN32_FIND_DATAW info{};
+    const auto phases = FindFirstFileW((stem + L".phase-*.parts").c_str(), &info);
+    if (phases != INVALID_HANDLE_VALUE) {
+        const auto begin = prefix.size() + 7;
+        do {
+            const std::wstring name(info.cFileName);
+            if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) ||
+                name.size() <= begin + 6 || name.size() > begin + 16) continue;
+            const auto elapsed = name.substr(begin, name.size() - begin - 6);
+            if (elapsed.find_first_not_of(L"0123456789") != elapsed.npos) continue;
+            const auto offset = std::wcstol(elapsed.c_str(), nullptr, 10);
+            if (offset > 0 && offset < 1000000000) readList(stem.substr(0, slash + 1) + name, int(offset));
+        } while (FindNextFileW(phases, &info));
+        FindClose(phases);
+    }
+    if (!hasList && (requireIndex || GetFileAttributesW(index.c_str()) != INVALID_FILE_ATTRIBUTES)) return {};
+    std::vector<RecordingPart> parts;
     const auto search = FindFirstFileW((stem + L"-part-*" + extension).c_str(), &info);
     if (search == INVALID_HANDLE_VALUE) return parts;
     do {
@@ -227,8 +249,26 @@ bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& se
     settings = std::move(selected);
     return true;
 }
-bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& folder,std::wstring& error, bool trial) {
-    if(active()) return false;
+bool Recorder::start(RECT region, const VideoSettings& settings, const std::wstring& folder,
+                     std::wstring& error, bool trial, bool pausable) {
+    if (busy()) return false;
+    pausable_ = pausable && !trial;
+    pauseRequested_ = paused_ = resumed_ = false;
+    offsetMs_ = 0;
+    nextPart_ = 1;
+    splitSeconds_ = settings.segmentSeconds;
+    markers_.clear();
+    if (!startRun(region, settings, folder, error, trial, false)) return false;
+    if (pausable_) {
+        region_ = region;
+        settings_ = settings;
+        folder_ = folder;
+    }
+    return true;
+}
+
+bool Recorder::startRun(RECT region, const VideoSettings& s, const std::wstring& folder,
+                        std::wstring& error, bool trial, bool continuing) {
     error=Tr(L"Could not start recording.");
     const auto encoder = RecorderExecutable();
     if(GetFileAttributesW(encoder.c_str())==INVALID_FILE_ATTRIBUTES) {
@@ -258,14 +298,16 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     wchar_t prefix[80]{};
     swprintf(prefix,80,L"Vyriz_%04u-%02u-%02u_%02u-%02u-%02u_",time.wYear,time.wMonth,time.wDay,
              time.wHour,time.wMinute,time.wSecond);
-    const auto stem=JoinPath(folder,std::wstring(prefix)+std::wstring(id+1,8));
+    const auto stem = continuing ? RecordingSessionStem(firstPart_) :
+        JoinPath(folder, std::wstring(prefix) + std::wstring(id + 1, 8));
     const std::wstring format = s.codec == 1 ? L"mov" : L"mp4";
     const auto extension = L"." + format;
-    const bool split = !trial && s.segmentSeconds > 0;
+    const bool split = !trial && (s.segmentSeconds > 0 || pausable_);
     firstPart_ = split ? stem + L"-part-0001" + extension : std::wstring{};
     destination_ = split ? firstPart_ : stem + extension;
     temporary_=stem+L".recording";
-    log_=stem+L".log";
+    const auto phase = continuing ? stem + L".phase-" + std::to_wstring(offsetMs_) : stem;
+    log_ = phase + L".log";
     trial_ = trial;
     width_ = w;
     height_ = h;
@@ -277,9 +319,11 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     diskReserve_ = std::max(s.codec == 1 ? 128 * MiB : 64 * MiB, expected);
     const auto n=[](int i){return std::to_wstring(i);};
     std::vector<std::wstring> args{encoder,L"-hide_banner",L"-loglevel",L"error",L"-n",L"-stdin",
-        L"-filter_threads",L"1",L"-thread_queue_size",L"2",L"-f",L"gdigrab",L"-draw_mouse",s.cursor?L"1":L"0",
+        L"-filter_threads",L"1",L"-thread_queue_size",L"2"};
+    if (pausable_) args.insert(args.end(), {L"-fpsprobesize", L"0"});
+    args.insert(args.end(), {L"-f",L"gdigrab",L"-draw_mouse",s.cursor?L"1":L"0",
         L"-framerate",n(s.fps),L"-offset_x",n(region.left),L"-offset_y",n(region.top),L"-video_size",
-        n(Width(region))+L"x"+n(Height(region)),L"-i",L"desktop"};
+        n(Width(region))+L"x"+n(Height(region)),L"-i",L"desktop"});
     if(!s.audio.empty()) args.insert(args.end(),{L"-f",L"dshow",L"-rtbufsize",L"8M",L"-thread_queue_size",L"4",L"-i",L"audio="+s.audio,
         L"-map",L"0:v:0",L"-map",L"1:a:0",L"-c:a",L"aac",L"-b:a",L"96k"});
     else args.push_back(L"-an");
@@ -290,7 +334,11 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
     else args.insert(args.end(),{L"-b:v",n(s.bitrate)+L"k"});
     if(s.codec==3) args.insert(args.end(),{L"-hw_encoding",L"1"});
     if (trial) args.insert(args.end(), {L"-progress", progress_, L"-stats_period", L"0.5"});
-    if (trial || s.limitSeconds) args.insert(args.end(), {L"-t", n(trial ? 10 : s.limitSeconds)});
+    if (trial || s.limitSeconds) {
+        const int remaining = trial ? 10000 : s.limitSeconds * 1000 - offsetMs_;
+        if (remaining <= 0) return false;
+        args.insert(args.end(), {L"-t", n(remaining / 1000) + L"." + n(1000 + remaining % 1000).substr(1)});
+    }
     constexpr wchar_t fragmented[] = L"+frag_keyframe+empty_moov+default_base_moof";
     args.insert(args.end(), {L"-g", n(s.fps * 2)});
     if (split) {
@@ -302,8 +350,9 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
         pattern += L"-part-%04d" + extension;
         args.insert(args.end(), {L"-f", L"segment", L"-segment_format", format,
             L"-segment_format_options", std::wstring(L"movflags=") + fragmented,
-            L"-segment_time", n(s.segmentSeconds), L"-segment_start_number", L"1",
-            L"-reset_timestamps", L"1", L"-segment_list", stem + L".parts", L"-segment_list_type", L"csv", pattern});
+            L"-segment_time", n(s.segmentSeconds ? s.segmentSeconds : 1000000),
+            L"-segment_start_number", n(nextPart_),
+            L"-reset_timestamps", L"1", L"-segment_list", phase + L".parts", L"-segment_list_type", L"csv", pattern});
     } else args.insert(args.end(), {L"-movflags", fragmented, L"-f", format, temporary_});
     std::wstring command;
     for(const auto& arg:args) { if(!command.empty()) command+=L' '; command+=Quote(arg); }
@@ -332,7 +381,7 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
         CloseHandle(pi.hThread);
     }
     if (process_) {
-        markers_.clear();
+        phaseMarkers_ = markers_.size();
         startedAt_ = GetTickCount64();
         stoppedAt_ = 0;
         return true;
@@ -352,6 +401,27 @@ void Recorder::requestStop() {
     CloseHandle(input_);
     input_=nullptr;
 }
+bool Recorder::requestPause() {
+    if (!pausable_ || !active() || stopping() || finished()) return false;
+    pauseRequested_ = true;
+    requestStop();
+    return true;
+}
+
+bool Recorder::resume(std::wstring& error) {
+    if (!paused_ || active()) return false;
+    if (!startRun(region_, settings_, folder_, error, false, true)) return false;
+    paused_ = false;
+    resumed_ = true;
+    return true;
+}
+
+void Recorder::requestFinish() {
+    pauseRequested_ = false;
+    if (paused_) paused_ = false;
+    requestStop();
+}
+
 bool Recorder::stopIfLowSpace(std::uint64_t available) {
     if (!active() || trial_ || stopping() || finished() || available >= diskReserve_) return false;
     lowSpace_ = true;
@@ -361,14 +431,15 @@ bool Recorder::stopIfLowSpace(std::uint64_t available) {
 
 bool Recorder::mark() {
     if (!active() || stopping() || finished() || markers_.size() >= 1024) return false;
-    markers_.push_back(GetTickCount64() - startedAt_);
+    markers_.push_back(offsetMs_ + GetTickCount64() - startedAt_);
     return true;
 }
 
 bool Recorder::writeMarkers(const std::wstring& destination) const {
     if (markers_.empty()) return true;
     const auto markerFile = destination + L".markers.txt";
-    const auto file = CreateFileW(markerFile.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+    const auto temporary = markerFile + L".tmp";
+    const auto file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                   FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     std::string text;
@@ -382,14 +453,61 @@ bool Recorder::writeMarkers(const std::wstring& destination) const {
     DWORD written = 0;
     const bool ok = WriteFile(file, text.data(), DWORD(text.size()), &written, nullptr) && written == text.size();
     CloseHandle(file);
-    if (!ok) DeleteFileW(markerFile.c_str());
-    return ok;
+    const bool published = ok && MoveFileExW(temporary.c_str(), markerFile.c_str(),
+                                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!published) DeleteFileW(temporary.c_str());
+    return published;
+}
+
+RecordingResult Recorder::finishParts(DWORD status) {
+    const auto parts = RecordingParts(firstPart_, pausable_);
+    RecordingResult result;
+    result.partCount = parts.size();
+    result.lowSpace = lowSpace_;
+    result.saved = !parts.empty();
+    if (result.saved) {
+        result.file = parts.front().path;
+        const bool hasMoreTime = !settings_.limitSeconds || parts.back().endMs < settings_.limitSeconds * 1000;
+        if (parts.back().endMs > offsetMs_) {
+            for (std::size_t i = phaseMarkers_; i < markers_.size(); ++i)
+                markers_[i] = std::min(markers_[i], ULONGLONG(parts.back().endMs - 1));
+        }
+        if (pauseRequested_ && !status && hasMoreTime && parts.back().endMs > offsetMs_) {
+            const auto& last = parts.back();
+            const auto number = last.path.rfind(L"-part-") + 6;
+            nextPart_ = 1 + static_cast<int>(std::wcstol(last.path.c_str() + number, nullptr, 10));
+            offsetMs_ = last.endMs;
+            result.markerError = !writeMarkers(result.file);
+            paused_ = true;
+        } else if (pausable_ && !paused_ && !resumed_ && nextPart_ == 1 && !splitSeconds_ && parts.size() == 1 && !status) {
+            const auto stem = RecordingSessionStem(firstPart_);
+            const auto path = stem + firstPart_.substr(firstPart_.rfind(L'.'));
+            if (MoveFileExW(result.file.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                DeleteFileW((stem + L".parts").c_str());
+                result.file = path;
+                result.partCount = 0;
+            }
+        }
+        if (!paused_) result.markerError = !writeMarkers(result.file);
+    }
+    pauseRequested_ = false;
+    if (result.saved && !status) DeleteFileW(log_.c_str());
+    else result.details = log_;
+    if (!paused_) firstPart_.clear();
+    return result;
 }
 
 RecordingResult Recorder::complete(bool shuttingDown) {
-    if (!active()) return {};
+    if (!active()) {
+        if (paused_ && !shuttingDown) return {};
+        if (paused_ || (!firstPart_.empty() && nextPart_ > 1)) {
+            paused_ = false;
+            return finishParts(0);
+        }
+        return {};
+    }
     if (shuttingDown) {
-        requestStop();
+        requestFinish();
         WaitForSingleObject(process_, 8000);
     }
     if (stoppedAt_ && GetTickCount64() - stoppedAt_ >= 8000 && !finished()) {
@@ -426,20 +544,7 @@ RecordingResult Recorder::complete(bool shuttingDown) {
         DeleteFileW(log_.c_str());
         return result;
     }
-    if (!firstPart_.empty()) {
-        const auto parts = CompletedRecordingParts(firstPart_);
-        RecordingResult result;
-        result.partCount = parts.size();
-        result.lowSpace = lowSpace_;
-        result.saved = !parts.empty();
-        if (result.saved) {
-            result.file = parts.front();
-            result.markerError = !writeMarkers(result.file);
-        }
-        if (result.saved && !status) DeleteFileW(log_.c_str());
-        else result.details = log_;
-        return result;
-    }
+    if (!firstPart_.empty()) return finishParts(status);
     const bool hasData = GetFileAttributesExW(temporary_.c_str(), GetFileExInfoStandard, &data) &&
                          (data.nFileSizeHigh || data.nFileSizeLow > 256);
     if (!status && hasData && MoveFileExW(temporary_.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH)) {
@@ -470,8 +575,9 @@ Recorder::~Recorder() {
 
 namespace {
 bool RunVideoTask(const std::wstring& encoder, const std::vector<std::wstring>& args,
-                  const std::atomic<bool>& cancelled) {
+                  const std::atomic<bool>& cancelled, ULONGLONG timeoutMs = 0) {
     if (cancelled) return false;
+    const auto began = GetTickCount64();
     std::wstring command;
     for (const auto& arg : args) {
         if (!command.empty()) command += L' ';
@@ -489,7 +595,8 @@ bool RunVideoTask(const std::wstring& encoder, const std::vector<std::wstring>& 
         CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &startup, &process)) {
         if (AssignProcessToJobObject(job, process.hProcess) && ResumeThread(process.hThread) != DWORD(-1)) {
             DWORD status;
-            do { status = WaitForSingleObject(process.hProcess, 100); } while (status == WAIT_TIMEOUT && !cancelled);
+            do { status = WaitForSingleObject(process.hProcess, 100); }
+            while (status == WAIT_TIMEOUT && !cancelled && (!timeoutMs || GetTickCount64() - began < timeoutMs));
             if (status == WAIT_OBJECT_0) {
                 DWORD code = 1;
                 GetExitCodeProcess(process.hProcess, &code);
@@ -645,4 +752,168 @@ int ParseVideoTime(const std::wstring& text, int blank) {
     if (seconds > 1000000) return -1;
     const auto padded = fraction + std::wstring(3 - fraction.size(), L'0');
     return int(seconds * 1000 + std::wcstol(padded.c_str(), nullptr, 10));
+}
+
+int MicrophonePeak(const std::wstring& path) {
+    FILE* file = _wfopen(path.c_str(), L"rb");
+    if (!file) return -1;
+    char header[12]{};
+    int peak = -1;
+    if (std::fread(header, 1, sizeof(header), file) == sizeof(header) &&
+        !std::memcmp(header, "RIFF", 4) && !std::memcmp(header + 8, "WAVE", 4)) {
+        char chunk[8]{};
+        bool pcm = false;
+        for (int i = 0; i < 16 && std::fread(chunk, 1, sizeof(chunk), file) == sizeof(chunk); ++i) {
+            std::uint32_t size = 0;
+            std::memcpy(&size, chunk + 4, sizeof(size));
+            if (!std::memcmp(chunk, "data", 4) && pcm) {
+                std::int16_t samples[1024]{};
+                std::uint32_t remaining = size ? std::min<std::uint32_t>(size / 2, 64000) : 64000;
+                while (remaining) {
+                    const auto count = std::fread(samples, sizeof(samples[0]),
+                                                  std::min<std::size_t>(remaining, std::size(samples)), file);
+                    if (!count) break;
+                    remaining -= static_cast<std::uint32_t>(count);
+                    for (std::size_t sample = 0; sample < count; ++sample)
+                        peak = std::max(peak, std::abs(int(samples[sample])));
+                }
+                break;
+            }
+            if (size > 65536) break;
+            if (!std::memcmp(chunk, "fmt ", 4) && size >= 16) {
+                std::uint16_t format[8]{};
+                if (std::fread(format, 1, sizeof(format), file) != sizeof(format)) break;
+                pcm = format[0] == 1 && format[1] == 1 && format[7] == 16;
+                size -= sizeof(format);
+            }
+            if (std::fseek(file, long(size + (size & 1)), SEEK_CUR)) break;
+        }
+    }
+    std::fclose(file);
+    return peak < 0 ? -1 : (peak * 100 + 16384) / 32768;
+}
+
+namespace {
+struct MicrophoneTest {
+    const Appearance& appearance;
+    const std::wstring& device;
+    std::wstring file;
+    DialogTheme theme;
+    std::atomic<bool> cancelled{false};
+    HANDLE thread = nullptr;
+    bool saved = false;
+
+    static unsigned __stdcall sample(void* data) {
+        auto& test = *static_cast<MicrophoneTest*>(data);
+        const auto encoder = RecorderExecutable();
+        if (encoder.empty()) return 0;
+        const std::vector<std::wstring> args{encoder, L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-n",
+            L"-f", L"dshow", L"-rtbufsize", L"2M", L"-i", L"audio=" + test.device, L"-t", L"3", L"-vn",
+            L"-c:a", L"pcm_s16le", L"-ac", L"1", L"-ar", L"16000", L"-f", L"wav", test.file};
+        test.saved = RunVideoTask(encoder, args, test.cancelled, 12000);
+        return 0;
+    }
+
+    void join() {
+        if (!thread) return;
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        thread = nullptr;
+    }
+
+    void begin(HWND window) {
+        if (thread) return;
+        PlaySoundW(nullptr, nullptr, 0);
+        DeleteFileW(file.c_str());
+        saved = false;
+        cancelled = false;
+        SendDlgItemMessageW(window, IDC_MIC_LEVEL, PBM_SETPOS, 0, 0);
+        EnableWindow(GetDlgItem(window, IDC_MIC_PLAY), FALSE);
+        EnableWindow(GetDlgItem(window, IDC_MIC_RETRY), FALSE);
+        SetDlgItemTextW(window, IDC_MIC_STATUS, Tr(L"Speak into the microphone for three seconds…"));
+        thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, sample, this, 0, nullptr));
+        if (thread && SetTimer(window, 1, 150, nullptr)) return;
+        cancelled = true;
+        join();
+        SetDlgItemTextW(window, IDC_MIC_STATUS, Tr(L"Could not start the microphone test."));
+        EnableWindow(GetDlgItem(window, IDC_MIC_RETRY), TRUE);
+    }
+
+    void update(HWND window) {
+        if (!thread) return;
+        // WAV sizes are finalized on close. A partial data chunk can still provide a peak reading.
+        const int peak = MicrophonePeak(file);
+        if (peak >= 0) SendDlgItemMessageW(window, IDC_MIC_LEVEL, PBM_SETPOS, peak, 0);
+        if (WaitForSingleObject(thread, 0) != WAIT_OBJECT_0) return;
+        join();
+        KillTimer(window, 1);
+        EnableWindow(GetDlgItem(window, IDC_MIC_RETRY), TRUE);
+        const int finalPeak = saved ? MicrophonePeak(file) : -1;
+        const auto message = finalPeak < 0 ? std::wstring(Tr(L"Could not capture a sample from this input."))
+            : std::wstring(Tr(L"Peak signal")) + L"  " + std::to_wstring(finalPeak) + L"%";
+        SetDlgItemTextW(window, IDC_MIC_STATUS, message.c_str());
+        if (finalPeak >= 0) SendDlgItemMessageW(window, IDC_MIC_LEVEL, PBM_SETPOS, finalPeak, 0);
+        EnableWindow(GetDlgItem(window, IDC_MIC_PLAY), finalPeak >= 0);
+    }
+};
+
+INT_PTR CALLBACK MicrophoneProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    auto* test = reinterpret_cast<MicrophoneTest*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        test = reinterpret_cast<MicrophoneTest*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        SetWindowTextW(window, Tr(L"Microphone test"));
+        SetDlgItemTextW(window, IDC_MIC_RETRY, Tr(L"Try again"));
+        SetDlgItemTextW(window, IDC_MIC_PLAY, Tr(L"Play sample"));
+        SetDlgItemTextW(window, IDCANCEL, Tr(L"Close"));
+        test->theme.apply(window, test->appearance);
+        test->begin(window);
+        return TRUE;
+    }
+    if (!test) return FALSE;
+    if (message == WM_TIMER && wparam == 1) { test->update(window); return TRUE; }
+    if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    if (message == WM_DESTROY) {
+        test->cancelled = true;
+        test->join();
+        PlaySoundW(nullptr, nullptr, 0);
+        return FALSE;
+    }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDC_MIC_RETRY) { test->begin(window); return TRUE; }
+    if (message == WM_COMMAND && LOWORD(wparam) == IDC_MIC_PLAY) {
+        if (test->saved && !PlaySoundW(test->file.c_str(), nullptr, SND_ASYNC | SND_FILENAME | SND_NODEFAULT))
+            SetDlgItemTextW(window, IDC_MIC_STATUS, Tr(L"Could not play the microphone sample."));
+        return TRUE;
+    }
+    return test->theme.handle(window, message, wparam, lparam);
+}
+}
+
+void ShowMicrophoneCheck(HWND owner, const Appearance& appearance, const std::wstring& preferred) {
+    const auto devices = AudioDevices();
+    if (devices.empty()) {
+        MessageBoxW(owner, Tr(L"No microphone input was found."), Tr(L"Microphone test"), MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const auto selection = std::find(devices.begin(), devices.end(), preferred);
+    std::vector<InputField> fields{{L"Audio input",
+        std::to_wstring(selection == devices.end() ? 0 : int(selection - devices.begin())), devices}};
+    if (!EditFields(owner, appearance, L"Test microphone…", fields)) return;
+    wchar_t temporary[MAX_PATH]{};
+    const DWORD size = GetTempPathW(DWORD(std::size(temporary)), temporary);
+    if (!size || size >= std::size(temporary)) return;
+    auto workspace = VideoWorkDirectory(temporary);
+    if (workspace.empty()) {
+        MessageBoxW(owner, Tr(L"Could not start the microphone test."), Tr(L"Microphone test"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const auto device = FieldNumber(fields.front().value, 0, int(devices.size() - 1), 0);
+    MicrophoneTest test{appearance, devices[device], JoinPath(workspace, L"sample.wav"), {}, false, nullptr, false};
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MIC_CHECK), owner, MicrophoneProc,
+                    reinterpret_cast<LPARAM>(&test));
+    DeleteFileW(test.file.c_str());
+    RemoveDirectoryW(workspace.c_str());
 }

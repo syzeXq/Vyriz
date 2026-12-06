@@ -151,6 +151,19 @@ unsigned DraftLayers(const std::wstring& path) {
     return valid ? header.layers : 0;
 }
 
+std::wstring FindDraft(const std::wstring& folder, const std::wstring& except = {}) {
+    WIN32_FIND_DATAW data{};
+    const auto search = FindFirstFileW((folder + L"\\editor-draft-*.vyriz").c_str(), &data);
+    if (search == INVALID_HANDLE_VALUE) return {};
+    std::wstring result;
+    do {
+        const auto path = folder + L"\\" + data.cFileName;
+        if (path != except && DraftLayers(path) > 0) { result = path; break; }
+    } while (FindNextFileW(search, &data));
+    FindClose(search);
+    return result;
+}
+
 void Reap() {
     Check(WaitForSingleObject(app, 5000) == WAIT_OBJECT_0, "app exits");
     CloseHandle(app);
@@ -163,7 +176,7 @@ int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     PWSTR local = nullptr;
     Check(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)), "find isolated app profile");
-    const std::wstring draft = std::wstring(local) + L"\\Kadr\\editor-draft.vyriz";
+    const std::wstring folder = std::wstring(local) + L"\\Kadr";
     CoTaskMemFree(local);
 
     auto tray = Start(argv[1]);
@@ -189,20 +202,33 @@ int wmain(int argc, wchar_t** argv) {
     editor = Capture(tray, InlineHotkey);
     Drag(editor, false, false, {70, 330}, {223, 408});
     const auto deadline = GetTickCount64() + 8000;
-    while (DraftLayers(draft) == 0 && GetTickCount64() < deadline) Sleep(60);
-    Check(DraftLayers(draft) == 1, "editor checkpoints an editable layer before exit");
+    auto draft = FindDraft(folder);
+    while (draft.empty() && GetTickCount64() < deadline) { Sleep(60); draft = FindDraft(folder); }
+    Check(!draft.empty() && DraftLayers(draft) == 1, "editor checkpoints an editable layer before exit");
     Check(TerminateProcess(app, 0), "simulate interruption before the editor closes");
     Reap();
 
     tray = Start(argv[1]);
-    editor = Capture(tray, RecoverHotkey);
+    editor = Capture(tray, InlineHotkey);
+    Drag(editor, false, false, {115, 345}, {268, 429});
+    SendMessageW(editor, WM_CLOSE, 0, 0);
+    const auto second = FindDraft(folder, draft);
+    Check(!second.empty() && DraftLayers(second) == 1, "closing a second editor preserves both independent drafts");
+    PostMessageW(tray, WM_HOTKEY, RecoverHotkey, 0);
+    const auto picker = WaitForWindow(L"#32770", L"Recover editor draft", true);
+    Check(picker && SendDlgItemMessageW(picker, 100, CB_GETCOUNT, 0, 0) == 2, "both saved drafts can be chosen after restart");
+    SendDlgItemMessageW(picker, 100, CB_SETCURSEL, 1, 0);
+    PostMessageW(picker, WM_COMMAND, IDOK, 0);
+    editor = WaitForWindow(L"Kadr.Editor", nullptr, true);
+    Check(editor != nullptr, "open the older recovered editor");
     wchar_t title[100]{};
     GetWindowTextW(editor, title, 100);
     Check(std::wstring(title).find(L"editable project") != std::wstring::npos,
           "restore the local project after restarting");
     SendMessageW(editor, WM_KEYDOWN, VK_RETURN, 0);
     Check(!IsWindow(editor) && GetFileAttributesW(draft.c_str()) == INVALID_FILE_ATTRIBUTES,
-          "finishing the recovered editor clears the draft");
+          "finishing the recovered editor clears the selected draft");
+    Check(GetFileAttributesW(second.c_str()) != INVALID_FILE_ATTRIBUTES, "finishing one draft keeps the other one");
     PostMessageW(tray, WM_CLOSE, 0, 0);
     Reap();
     return 0;

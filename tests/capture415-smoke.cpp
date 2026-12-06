@@ -384,7 +384,7 @@ int wmain(int argc, wchar_t** argv) {
         return ok;
     }), "copy the marked video frame as an image");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto profilesSettings = Window(L"#32770", L"Settings · Vyriz 4.17.0");
+    const auto profilesSettings = Window(L"#32770", L"Settings · Vyriz 4.18.0");
     Check(profilesSettings != nullptr, "open settings to compare profiles");
     PostMessageW(profilesSettings, WM_COMMAND, IDC_ADVANCED, 0);
     const auto advanced = Window(L"#32770", L"Advanced settings");
@@ -435,7 +435,7 @@ int wmain(int argc, wchar_t** argv) {
     tray = Launch(argv[1]);
     Check(CountFiles(recovery, L"*.vpart") == 0, "clean an unfinished recovery file at startup");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.17.0");
+    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.18.0");
     Check(settings != nullptr, "open settings");
     PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
     auto queue = Window(L"#32770", L"Unsaved screenshots");
