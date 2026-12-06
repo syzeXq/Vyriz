@@ -1,4 +1,5 @@
 #include "ocr_review.h"
+#include "ocr_table.h"
 #include "i18n.h"
 #include "options.h"
 #include "redaction.h"
@@ -20,6 +21,7 @@ struct Review {
     OcrReviewOutcome outcome;
     HANDLE worker = nullptr, cancel = nullptr;
     bool redaction = false, updatingChecklist = false, exporting = false;
+    std::vector<OcrWord> words;
 
     void status(const wchar_t* message) const {
         SetDlgItemTextW(window, IDC_OCR_STATUS, Tr(message));
@@ -45,12 +47,13 @@ struct Review {
         enabled(IDOK, ready && (redaction ? selected : GetWindowTextLengthW(GetDlgItem(window, IDC_OCR_TEXT)) > 0));
         enabled(IDC_OCR_SAVE, ready && selected);
         enabled(IDC_OCR_JOIN, ready && GetWindowTextLengthW(GetDlgItem(window, IDC_OCR_TEXT)) > 0);
+        enabled(IDC_OCR_TABLE, ready && outcome.status == ERROR_SUCCESS && !words.empty());
         enabled(IDC_OCR_FRAGMENTS, ready);
         enabled(IDC_OCR_TEXT, ready);
     }
 
     void updateMode() {
-        for (int id : {IDC_OCR_TEXT_LABEL, IDC_OCR_TEXT, IDC_OCR_JOIN})
+        for (int id : {IDC_OCR_TEXT_LABEL, IDC_OCR_TEXT, IDC_OCR_JOIN, IDC_OCR_TABLE})
             ShowWindow(GetDlgItem(window, id), redaction ? SW_HIDE : SW_SHOW);
         for (int id : {IDC_OCR_PREVIEW, IDC_OCR_FRAGMENTS, IDC_OCR_HINT, IDC_OCR_SAVE})
             ShowWindow(GetDlgItem(window, id), redaction ? SW_SHOW : SW_HIDE);
@@ -112,6 +115,7 @@ struct Review {
     void receive(OcrResult result) {
         closeWorker(false);
         outcome.status = result.status;
+        words.clear();
         if (!result.languages.empty() || result.status == ERROR_RESOURCE_LANG_NOT_FOUND)
             languages = std::move(result.languages);
         fillLanguages();
@@ -126,6 +130,7 @@ struct Review {
             SetDlgItemTextW(window, IDC_OCR_STATUS, message.c_str());
             SetDlgItemTextW(window, IDC_OCR_TEXT, result.text.c_str());
             findings = FindSensitiveFragments(result.words, source->bounds());
+            words = std::move(result.words);
             fillChecklist();
         } else if (result.status == ERROR_RESOURCE_LANG_NOT_FOUND) {
             status(languages.empty() ? L"Install an OCR language pack in Windows settings."
@@ -234,7 +239,7 @@ INT_PTR CALLBACK ReviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         SetWindowTextW(window, Tr(L"OCR · Vyriz"));
         const std::pair<int, const wchar_t*> labels[]{
             {IDC_OCR_LANG_LABEL, L"OCR language"}, {IDC_OCR_AGAIN, L"Recognize again"}, {IDC_OCR_JOIN, L"Join lines"},
-            {IDC_OCR_TEXT_LABEL, L"Recognized text"}, {IDC_OCR_SAVE, L"Save redacted PNG…"}, {IDCANCEL, L"Close"},
+            {IDC_OCR_TEXT_LABEL, L"Recognized text"}, {IDC_OCR_TABLE, L"Extract table…"}, {IDC_OCR_SAVE, L"Save redacted PNG…"}, {IDCANCEL, L"Close"},
         };
         for (const auto& item : labels) SetDlgItemTextW(window, item.first, Tr(item.second));
         ListView_SetExtendedListViewStyle(state->checklist(), LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_INFOTIP);
@@ -296,6 +301,10 @@ INT_PTR CALLBACK ReviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         case IDC_OCR_JOIN:
             if (!state->worker) state->copyText(true);
             return TRUE;
+        case IDC_OCR_TABLE:
+            if (!state->worker && !state->redaction && !state->exporting && state->outcome.status == ERROR_SUCCESS)
+                ReviewOcrTable(window, state->appearance, state->words);
+            return TRUE;
         case IDC_OCR_SAVE: state->writeRedacted(true); return TRUE;
         case IDOK:
             if (!state->worker && !state->exporting) {
@@ -318,7 +327,7 @@ INT_PTR CALLBACK ReviewProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 OcrReviewOutcome ShowOcrReview(HWND owner, const Appearance& appearance, Image image,
                                const std::wstring& language, bool reviewSensitiveData) {
     Review state{nullptr, appearance, {}, std::make_shared<Image>(std::move(image)), {}, {}, {}, {},
-                 {language, ERROR_CANCELLED}, nullptr, nullptr, reviewSensitiveData};
+                 {language, ERROR_CANCELLED}, nullptr, nullptr, reviewSensitiveData, false, false, {}};
     if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_OCR_REVIEW), owner, ReviewProc,
                         reinterpret_cast<LPARAM>(&state)) == -1) state.outcome.status = GetLastError();
     return std::move(state.outcome);

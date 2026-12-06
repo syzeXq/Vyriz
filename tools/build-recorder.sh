@@ -12,8 +12,8 @@ root=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
     --enable-cross-compile --disable-autodetect --disable-everything --disable-network --disable-doc \
     --disable-debug --disable-ffplay --disable-ffprobe --enable-ffmpeg --enable-small \
     --enable-w32threads --enable-mediafoundation --enable-indev=gdigrab,dshow \
-    --enable-encoder=mpeg4,mjpeg,h264_mf,aac --enable-decoder=rawvideo,bmp,mjpeg,mpeg4,h264,aac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le \
-    --enable-muxer=mp4,mov,segment --enable-demuxer=rawvideo,mov --enable-protocol=file,pipe \
+    --enable-encoder=mpeg4,mjpeg,h264_mf,aac,bmp --enable-decoder=rawvideo,bmp,mjpeg,mpeg4,h264,aac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le \
+    --enable-muxer=mp4,mov,segment,image2 --enable-demuxer=rawvideo,mov,concat --enable-protocol=file,pipe \
     --enable-filter=scale,format,fps,aresample,aformat --enable-swscale --enable-swresample \
     --extra-ldflags="-static $PWD/kadr-manifest.o"
 make -j"${JOBS:-2}" ffmpeg.exe

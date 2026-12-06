@@ -13,6 +13,7 @@
 #include "window_region.h"
 #include "light_capture.h"
 #include "video_history.h"
+#include "video_preview.h"
 #include "save_recovery.h"
 #include <atomic>
 
@@ -310,7 +311,7 @@ unsigned __stdcall UploadWorker(void* data) {
     return 0;
 }
 
-enum class UtilityKind { Batch, Report, Trim };
+enum class UtilityKind { Batch, Report, Trim, Join, FrameSave };
 struct UtilityTask {
     UtilityKind kind = UtilityKind::Batch;
     HWND notify = nullptr;
@@ -320,6 +321,7 @@ struct UtilityTask {
     bool streamCopy = true;
     std::size_t budget = 0;
     ExportOptions format;
+    Image frame;
     std::atomic<bool> cancelled{false}, done{false};
     std::size_t written = 0;
 };
@@ -395,6 +397,12 @@ unsigned __stdcall UtilityWorker(void* data) {
     case UtilityKind::Trim:
         work.written = TrimVideoFile(work.sources.front(), work.destination, work.startMs, work.endMs,
                                      work.streamCopy, work.cancelled);
+        break;
+    case UtilityKind::Join:
+        work.written = JoinRecordingParts(work.sources, work.destination, work.cancelled);
+        break;
+    case UtilityKind::FrameSave:
+        if (!work.cancelled) work.written = SaveImageAs(work.frame, work.destination, {});
         break;
     }
     work.done.store(true, std::memory_order_release);
@@ -806,15 +814,21 @@ private:
     std::wstring lastVideo_, recordingFolder_;
     std::shared_ptr<RecordingSpaceProbe> recordingSpaceProbe_;
     ULONGLONG nextRecordingSpaceCheck_ = 0;
+    std::uint64_t freeRecordingBytes_ = 0;
+    bool recordingSpaceKnown_ = false;
     unsigned recordingSpaceSession_ = 0;
     HistoryIndex videos_;
     bool recordingMarkerKey_ = false, recordingTrial_ = false, trialCancelled_ = false;
     std::shared_ptr<UtilityTask> utility_;
+    HANDLE utilityThread_ = nullptr;
     void startUtility(std::shared_ptr<UtilityTask> task);
     void completeUtility();
     void exportCaptures(std::vector<std::wstring> sources, bool bugReport);
     void trimVideo(std::wstring source = {});
-    void openVideoHistory();
+    void openVideoHistory(const std::wstring& onlySession = {});
+    void videoFrame(const std::wstring& source, int initialMs);
+    void joinVideos(std::vector<std::wstring> parts);
+    void openRecordingMarkers(const std::vector<std::wstring>& parts);
     bool choosingRecording_ = false, choosingRegion_ = false, hotkeyRecording_ = false;
     int exactSlot_ = -1;
     std::wstring exactName_, exactLayout_;
@@ -2897,6 +2911,7 @@ void App::beginRecording(RECT area) {
     lastRecordingSecond_ = 0;
     recordingFolder_ = folder;
     ++recordingSpaceSession_;
+    recordingSpaceKnown_ = false;
     nextRecordingSpaceCheck_ = GetTickCount64() + 1000;
     if (!recorder_.firstPart().empty()) {
         videos_.remember(recorder_.firstPart());
@@ -2976,11 +2991,14 @@ void App::checkRecordingSpace() {
     if (recordingSpaceProbe_) {
         if (!recordingSpaceProbe_->ready.load(std::memory_order_acquire)) return;
         const auto sample = std::move(recordingSpaceProbe_);
-        if (sample->session == recordingSpaceSession_ && sample->found &&
-            recorder_.stopIfLowSpace(sample->available)) {
-            report(Tr(L"Low disk space. Finishing the recording…"), true);
-            updateTray();
-            return;
+        if (sample->session == recordingSpaceSession_) {
+            recordingSpaceKnown_ = sample->found;
+            freeRecordingBytes_ = sample->available;
+            if (sample->found && recorder_.stopIfLowSpace(sample->available)) {
+                report(Tr(L"Low disk space. Finishing the recording…"), true);
+                updateTray();
+                return;
+            }
         }
     }
     const auto now = GetTickCount64();
@@ -3383,7 +3401,7 @@ void App::startUtility(std::shared_ptr<UtilityTask> task) {
         report(Tr(L"Could not start the file operation."), true);
         return;
     }
-    CloseHandle(thread);
+    utilityThread_ = thread;
     utility_ = std::move(task);
     report(Tr(L"Working in the background."));
 }
@@ -3391,6 +3409,8 @@ void App::startUtility(std::shared_ptr<UtilityTask> task) {
 void App::completeUtility() {
     if (!utility_ || !utility_->done.load(std::memory_order_acquire)) return;
     auto work = std::move(utility_);
+    CloseHandle(utilityThread_);
+    utilityThread_ = nullptr;
     if (exiting_) return;
     if (work->kind == UtilityKind::Batch) {
         const auto text = std::wstring(Tr(L"Exported images")) + L" " + std::to_wstring(work->written) +
@@ -3401,14 +3421,19 @@ void App::completeUtility() {
         return;
     }
     if (!work->written) {
-        report(Tr(work->kind == UtilityKind::Trim ? L"Could not trim this recording." : L"Could not create the bug report."), true);
+        const wchar_t* error = L"Could not create the bug report.";
+        if (work->kind == UtilityKind::Trim) error = L"Could not trim this recording.";
+        if (work->kind == UtilityKind::Join) error = L"Could not join the parts. Check free space and keep the original parts together.";
+        if (work->kind == UtilityKind::FrameSave) error = L"Could not save the video frame.";
+        report(Tr(error), true);
         return;
     }
     if (work->kind == UtilityKind::Report) report(Tr(L"Bug report saved."));
+    else if (work->kind == UtilityKind::FrameSave) report(Tr(L"Video frame saved."));
     else {
         videos_.remember(work->destination);
         videos_.flush();
-        report(Tr(L"Trimmed video saved."));
+        report(Tr(work->kind == UtilityKind::Join ? L"Joined video saved." : L"Trimmed video saved."));
     }
     revealCapture(work->destination);
 }
@@ -3466,25 +3491,12 @@ void App::exportCaptures(std::vector<std::wstring> sources, bool bugReport) {
     startUtility(std::move(work));
 }
 
-int Milliseconds(std::wstring value, int empty) {
-    value = Trim(std::move(value));
-    if (value.empty()) return empty;
-    std::replace(value.begin(), value.end(), L',', L'.');
-    const auto dot = value.find(L'.');
-    const auto integral = value.substr(0, dot);
-    const auto fraction = dot == value.npos ? std::wstring{} : value.substr(dot + 1);
-    if ((integral.empty() && fraction.empty()) || fraction.size() > 3 ||
-        integral.find_first_not_of(L"0123456789") != integral.npos ||
-        fraction.find_first_not_of(L"0123456789") != fraction.npos) return -1;
-    const auto seconds = ReadNumber(integral.empty() ? L"0" : integral, -1, 0, 24 * 60 * 60);
-    if (seconds < 0) return -1;
-    return seconds * 1000 + ReadNumber(fraction + std::wstring(3 - fraction.size(), L'0'), 0, 0, 999);
-}
 
-void App::openVideoHistory() {
+void App::openVideoHistory(const std::wstring& onlySession) {
     const auto folder = settings_.video.folder.empty() ? settings_.folder : settings_.video.folder;
     choosingRegion_ = true;
-    auto result = ShowVideoHistory(hwnd_, settings_.appearance, {folder, settings_.folder}, videos_.saved(), !utility_);
+    auto result = ShowVideoHistory(hwnd_, settings_.appearance, {folder, settings_.folder}, videos_.saved(),
+                                   !utility_ && !recorder_.active(), onlySession);
     choosingRegion_ = false;
     if (exiting_ || result.action == VideoHistoryAction::None) return;
     if (GetFileAttributesW(result.path.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -3498,7 +3510,102 @@ void App::openVideoHistory() {
         break;
     case VideoHistoryAction::Reveal: revealCapture(result.path); break;
     case VideoHistoryAction::Trim: trimVideo(std::move(result.path)); break;
+    case VideoHistoryAction::Frame: videoFrame(result.path, 0); break;
+    case VideoHistoryAction::Join: joinVideos(std::move(result.parts)); break;
+    case VideoHistoryAction::Marker: openRecordingMarkers(result.parts); break;
     default: break;
+    }
+}
+
+void App::videoFrame(const std::wstring& source, int initialMs) {
+    if (utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    choosingRegion_ = true;
+    auto result = PreviewVideoFrame(hwnd_, settings_.appearance, source, initialMs,
+        std::size_t(settings_.advanced.memoryMiB) * 1024 * 1024);
+    choosingRegion_ = false;
+    if (exiting_ || !result.frame) return;
+    switch (result.action) {
+    case VideoFrameAction::Copy:
+        if (CopyImage(hwnd_, result.frame)) {
+            KillTimer(hwnd_, ClipboardTimer);
+            clipboard_.reset();
+            clipboardState_ = ClipboardState::Copied;
+            report(Tr(L"Video frame copied."));
+        } else report(Tr(L"Could not copy the video frame."), true);
+        break;
+    case VideoFrameAction::Save: {
+        auto work = std::make_shared<UtilityTask>();
+        work->kind = UtilityKind::FrameSave;
+        work->frame = std::move(result.frame);
+        work->destination = std::move(result.destination);
+        startUtility(std::move(work));
+        break;
+    }
+    case VideoFrameAction::Edit: {
+        if (IsEditorOpen()) {
+            report(Tr(L"Close the current editor before opening a video frame."), true);
+            break;
+        }
+        EditorInput input;
+        input.picture = true;
+        input.localOnly = true;
+        OpenEditor(instance_, Mode::Inline, false, settings_.appearance, settings_.importMegapixels,
+            settings_.advanced, EditorComplete, input, std::move(result.frame));
+        break;
+    }
+    default: break;
+    }
+}
+
+void App::joinVideos(std::vector<std::wstring> parts) {
+    if (parts.size() < 2 || utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    choosingRegion_ = true;
+    const auto& first = parts.front();
+    const bool mov = !_wcsicmp(first.c_str() + first.rfind(L'.'), L".mov");
+    const auto destination = PickPath(hwnd_, true, mov ? L"MOV (*.mov)\0*.mov\0" : L"MP4 (*.mp4)\0*.mp4\0",
+                                      mov ? L"mov" : L"mp4");
+    choosingRegion_ = false;
+    if (destination.empty() || exiting_) return;
+    const auto dot = destination.rfind(L'.');
+    if (dot == destination.npos || _wcsicmp(destination.c_str() + dot, mov ? L".mov" : L".mp4") ||
+        GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        report(Tr(L"Choose a new filename with the same video format."), true);
+        return;
+    }
+    auto work = std::make_shared<UtilityTask>();
+    work->kind = UtilityKind::Join;
+    work->destination = destination;
+    work->sources = std::move(parts);
+    startUtility(std::move(work));
+}
+
+void App::openRecordingMarkers(const std::vector<std::wstring>& parts) {
+    if (utility_ || recorder_.active() || choosingRegion_ || exiting_) return;
+    const auto markers = RecordingMarkers(parts);
+    if (markers.empty()) {
+        report(Tr(L"No marker times could be matched to the available video."), true);
+        return;
+    }
+    std::vector<std::wstring> labels;
+    for (std::size_t i = 0; i < markers.size(); ++i) {
+        const auto at = markers[i].sessionMs;
+        wchar_t time[32]{};
+        std::swprintf(time, std::size(time), L"%02d:%02d:%02d.%03d",
+                      at / 3600000, at / 60000 % 60, at / 1000 % 60, at % 1000);
+        auto label = L"#" + std::to_wstring(i + 1) + L"  ·  " + time;
+        if (parts.size() > 1) {
+            const auto& path = markers[i].part;
+            label += L"  ·  " + path.substr(path.find_last_of(L"\\/") + 1);
+        }
+        labels.push_back(std::move(label));
+    }
+    std::vector<InputField> fields{{L"Recording marker", L"0", std::move(labels)}};
+    choosingRegion_ = true;
+    const bool selected = EditFields(hwnd_, settings_.appearance, L"Go to marker…", fields);
+    choosingRegion_ = false;
+    if (selected && !exiting_) {
+        const auto& marker = markers[FieldNumber(fields.front().value, 0, int(markers.size() - 1), 0)];
+        videoFrame(marker.part, marker.partMs);
     }
 }
 
@@ -3512,7 +3619,7 @@ void App::trimVideo(std::wstring source) {
     std::vector<InputField> fields{{L"Start (seconds)", L"0", {}}, {L"End (seconds, blank uses full length)", L"", {}},
         {L"Trimming mode", L"0", {L"Fast (nearest keyframe)", L"Precise (re-encode)"}}};
     while (EditFields(hwnd_, settings_.appearance, L"Trim recording…", fields) && !exiting_) {
-        const int start = Milliseconds(fields[0].value, 0), end = Milliseconds(fields[1].value, 0);
+        const int start = ParseVideoTime(fields[0].value, 0), end = ParseVideoTime(fields[1].value, 0);
         if (start < 0 || end < 0 || (!Trim(fields[1].value).empty() && end <= start)) {
             MessageBoxW(hwnd_, Tr(L"Enter a start time and a later end time in seconds."),
                         Tr(L"Trim recording…"), MB_OK | MB_ICONINFORMATION);
@@ -4072,8 +4179,9 @@ void App::menu() {
     constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
     constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
     constexpr int retryBasePic = 54, retryKappa = 55, discardDraftItem = 56, uploadQueueItem = 57;
-    constexpr int videoTrimItem = 58, videoMarkersItem = 59;
+    constexpr int videoTrimItem = 58, videoMarkersItem = 59, currentSessionItem = 67, videoFolderItem = 68;
     const auto uploads = uploadHistory_;
+    const auto currentRecordingFolder = recordingFolder_;
     const auto add = [&](HMENU parent, int id, const wchar_t* title, bool enabled = true) {
         popup.menu.add(parent, id, Tr(title), enabled);
     };
@@ -4108,6 +4216,20 @@ void App::menu() {
                 popup.menu.add(root, static_cast<int>(Action::RecordingMarker) + 1,
                                std::wstring(Tr(L"Add recording marker")) + L"\tCtrl+Alt+M");
             else action(root, Action::RecordingMarker);
+        }
+        if (!recordingTrial_) {
+            separator(root);
+            if (recordingSpaceKnown_) {
+                auto space = std::wstring(Tr(L"Free space")) + L"  ·  " +
+                    std::to_wstring(freeRecordingBytes_ / (1024 * 1024)) + L" MiB";
+                popup.menu.add(root, 0, std::move(space), false);
+            }
+            if (!recorder_.firstPart().empty()) {
+                const auto parts = CompletedRecordingParts(recorder_.firstPart(), true).size();
+                auto label = std::wstring(Tr(L"Current recording parts…")) + L"  (" + std::to_wstring(parts) + L")";
+                popup.menu.add(root, currentSessionItem, std::move(label), parts > 0);
+            }
+            add(root, videoFolderItem, L"Open recording folder");
         }
     } else if (scroll_) {
         auto stats = std::to_wstring(scroll_->strips.size()) + L" " + Tr(L"frames") +
@@ -4192,7 +4314,7 @@ void App::menu() {
         add(tools, videoTrimItem, L"Trim recording…", !utility_);
         const auto markers = lastVideo_ + L".markers.txt";
         if (!lastVideo_.empty() && GetFileAttributesW(markers.c_str()) != INVALID_FILE_ATTRIBUTES)
-            add(tools, videoMarkersItem, L"Open last recording markers");
+            add(tools, videoMarkersItem, L"Go to last recording marker…");
         const HMENU maintenance = submenu(tools, L"Maintenance");
         add(maintenance, exportItem, L"Export settings…");
         add(maintenance, importItem, L"Import settings…");
@@ -4221,8 +4343,17 @@ void App::menu() {
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == videoTrimItem) trimVideo();
     else if (choice == videoMarkersItem) {
-        const auto markers = lastVideo_ + L".markers.txt";
-        ShellExecuteW(hwnd_, L"open", markers.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        auto parts = CompletedRecordingParts(lastVideo_);
+        if (parts.empty()) parts.push_back(lastVideo_);
+        openRecordingMarkers(parts);
+    }
+    else if (choice == currentSessionItem) {
+        const auto part = recorder_.firstPart();
+        if (!part.empty()) openVideoHistory(part);
+    }
+    else if (choice == videoFolderItem) {
+        if (!currentRecordingFolder.empty())
+            ShellExecuteW(hwnd_, L"open", currentRecordingFolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
     else if (choice == statusItem) showOutputStatus();
     else if (choice == retryBasePic || choice == retryKappa) retryUpload(choice == retryKappa ? UploadProvider::Kappa : UploadProvider::BasePic);
@@ -4478,6 +4609,8 @@ struct ProfileDraft {
     int index = 0;
     Appearance appearance;
     DialogTheme theme;
+    CaptureProfile main;
+    bool autoUpload;
 };
 
 void ShowProfile(HWND window, const CaptureProfile& profile, int index) {
@@ -4512,6 +4645,85 @@ bool TakeProfile(HWND window, CaptureProfile& profile) {
     return true;
 }
 
+struct ProfileDiff {
+    const Appearance& appearance;
+    const std::wstring& content;
+    DialogTheme theme;
+};
+
+INT_PTR CALLBACK ProfileDiffProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    auto* diff = reinterpret_cast<ProfileDiff*>(GetWindowLongPtrW(window, DWLP_USER));
+    if (message == WM_INITDIALOG) {
+        diff = reinterpret_cast<ProfileDiff*>(lparam);
+        SetWindowLongPtrW(window, DWLP_USER, lparam);
+        Labels(window, L"Profile comparison", {{IDCANCEL, L"Close"}});
+        SetDlgItemTextW(window, IDC_PROFILE_DIFF_TEXT, diff->content.c_str());
+        SendDlgItemMessageW(window, IDC_PROFILE_DIFF_TEXT, EM_SETSEL, 0, 0);
+        diff->theme.apply(window, diff->appearance);
+        return TRUE;
+    }
+    if (message == WM_CLOSE || (message == WM_COMMAND && (LOWORD(wparam) == IDCANCEL || LOWORD(wparam) == IDOK))) {
+        EndDialog(window, IDCANCEL);
+        return TRUE;
+    }
+    return diff && diff->theme.handle(window, message, wparam, lparam);
+}
+
+void CompareProfiles(HWND window, const ProfileDraft& draft) {
+    std::vector<std::wstring> names{Tr(L"Main profile")};
+    for (std::size_t i = 0; i < draft.profiles.size(); ++i) {
+        const auto& name = draft.profiles[i].name;
+        auto label = std::wstring(L"@") + std::to_wstring(i + 2) + L"  " + (name.empty() ? Tr(ProfileNames[i]) : name);
+        names.push_back(std::move(label));
+    }
+    std::vector<InputField> selection{{L"Compare from", L"0", names},
+                                      {L"Compare with", std::to_wstring(draft.index + 1), names}};
+    if (!EditFields(window, draft.appearance, L"Compare profiles…", selection)) return;
+    const int from = FieldNumber(selection[0].value, 0, int(names.size() - 1), 0);
+    const int to = FieldNumber(selection[1].value, 0, int(names.size() - 1), 0);
+    const auto& a = from ? draft.profiles[from - 1] : draft.main;
+    const auto& b = to ? draft.profiles[to - 1] : draft.main;
+    const auto onOff = [](bool on) { return std::wstring(Tr(on ? L"On" : L"Off")); };
+    const auto folder = [&](const CaptureProfile& profile) {
+        return profile.save ? (profile.folder.empty() ? draft.main.folder : profile.folder) : std::wstring(Tr(L"Off"));
+    };
+    const auto format = [](const CaptureProfile& profile) {
+        return profile.save ? ImageFormats[static_cast<int>(profile.output.format)].name : Tr(L"Off");
+    };
+    const auto quality = [](const CaptureProfile& profile) {
+        return profile.save && profile.output.format == ImageFormat::Jpeg
+            ? std::to_wstring(profile.output.jpegQuality) : std::wstring(L"—");
+    };
+    const auto uploads = [&](const CaptureProfile& profile) {
+        return profile.sharing == ProfileSharing::Share ||
+            (profile.sharing == ProfileSharing::Inherit && draft.autoUpload);
+    };
+    const auto policy = [](ProfileSharing value) {
+        constexpr const wchar_t* policies[]{L"Follow upload settings", L"Local only", L"Upload to the selected host"};
+        return Tr(policies[static_cast<int>(value)]);
+    };
+    std::wstring text = names[from] + L"  →  " + names[to] + L"\r\n\r\n";
+    std::wstring differences;
+    const auto row = [&](const wchar_t* label, const std::wstring& oldValue, const std::wstring& newValue) {
+        if (oldValue != newValue)
+            differences += std::wstring(Tr(label)) + L"\r\n" + oldValue + L"  →  " + newValue + L"\r\n\r\n";
+    };
+    row(L"Copy to clipboard", onOff(a.copy), onOff(b.copy));
+    row(L"Save to file", onOff(a.save), onOff(b.save));
+    row(L"Screenshots folder", folder(a), folder(b));
+    row(L"Format", format(a), format(b));
+    row(L"JPEG quality", quality(a), quality(b));
+    row(L"Sharing", policy(a.sharing), policy(b.sharing));
+    row(L"Automatic upload", onOff(uploads(a)), onOff(uploads(b)));
+    row(L"Recognize text instead (OCR)", onOff(a.ocr), onOff(b.ocr));
+    row(L"Applications", a.applications.empty() ? L"—" : a.applications,
+        b.applications.empty() ? L"—" : b.applications);
+    text += differences.empty() ? Tr(L"These profiles have the same capture settings.") : differences;
+    ProfileDiff result{draft.appearance, text, {}};
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_PROFILE_DIFF), window, ProfileDiffProc,
+                    reinterpret_cast<LPARAM>(&result));
+}
+
 INT_PTR CALLBACK ProfilesProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         auto& draft = *reinterpret_cast<ProfileDraft*>(lparam);
@@ -4519,7 +4731,7 @@ INT_PTR CALLBACK ProfilesProc(HWND window, UINT message, WPARAM wparam, LPARAM l
         Labels(window, L"Capture profiles", {{IDC_PROFILE_NAME, L"Profile"}, {IDC_PROFILE_COPY, L"Copy to clipboard"},
             {IDC_PROFILE_SAVE, L"Save to file"}, {IDC_PROFILE_FOLDER_LABEL, L"Screenshots folder"},
             {IDC_PROFILE_FORMAT_LABEL, L"Format"}, {IDC_PROFILE_QUALITY_LABEL, L"JPEG quality"},
-            {IDC_PROFILE_BROWSE, L"Browse…"}, {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"},
+            {IDC_PROFILE_BROWSE, L"Browse…"}, {IDC_PROFILE_COMPARE, L"Compare profiles…"}, {IDOK, L"Apply"}, {IDCANCEL, L"Cancel"},
             {IDC_PROFILE_DISPLAY_NAME_LABEL, L"Profile name"}, {IDC_PROFILE_SHARING_LABEL, L"Sharing"},
             {IDC_PROFILE_OCR, L"Recognize text instead (OCR)"},
             {IDC_PROFILE_APPS_LABEL, L"Applications"},
@@ -4550,6 +4762,9 @@ INT_PTR CALLBACK ProfilesProc(HWND window, UINT message, WPARAM wparam, LPARAM l
                     ShowProfile(window, draft->profiles[draft->index], draft->index);
                 } else SendDlgItemMessageW(window, IDC_PROFILE_NUMBER, CB_SETCURSEL, draft->index, 0);
             }
+            return TRUE;
+        case IDC_PROFILE_COMPARE:
+            if (TakeProfile(window, draft->profiles[draft->index])) CompareProfiles(window, *draft);
             return TRUE;
         case IDC_PROFILE_BROWSE: {
             const auto folder = SelectFolder(window, DialogText(window, IDC_PROFILE_FOLDER));
@@ -4712,7 +4927,9 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
     if (message == WM_COMMAND) {
         switch (LOWORD(wparam)) {
         case IDC_ADV_PROFILES: {
-            ProfileDraft profiles{options.profiles, 0, draft->appearance, {}};
+            const auto& settings = draft->settings;
+            ProfileDraft profiles{options.profiles, 0, draft->appearance, {},
+                {settings.copy, settings.save, settings.folder, settings.output}, settings.upload};
             if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_PROFILES), window, ProfilesProc,
                                 reinterpret_cast<LPARAM>(&profiles)) == IDOK) options.profiles = profiles.profiles;
             return TRUE;
@@ -5739,7 +5956,13 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
 void App::shutdown() {
     if (exiting_) return;
     exiting_ = true;
-    if (utility_) utility_->cancelled = true;
+    if (utility_) {
+        utility_->cancelled = true;
+        if (utility_->kind == UtilityKind::Join) WaitForSingleObject(utilityThread_, 2000);
+        CloseHandle(utilityThread_);
+        utilityThread_ = nullptr;
+        utility_.reset();
+    }
     if (updateTask_) updateTask_->cancelled = true;
     if (updateWindow_) DestroyWindow(updateWindow_);
     cancelDelay();

@@ -138,7 +138,7 @@ HRESULT OpenPictureFrame(const wchar_t* filename, ComPtr<IWICImagingFactory>& fa
     return hr;
 }
 
-ImportedImage DecodePicture(const wchar_t* filename, std::uint64_t budget) {
+ImportedImage DecodePicture(const wchar_t* filename, std::uint64_t budget, bool transferable) {
     ComPtr<IWICImagingFactory> factory;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
@@ -149,7 +149,7 @@ ImportedImage DecodePicture(const wchar_t* filename, std::uint64_t budget) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         const Dimensions target = FitPixels(width, height, budget);
         const bool scaled = target.width != width || target.height != height;
-        Image image = Image::Allocate(target.width, target.height);
+        Image image = Image::Allocate(target.width, target.height, transferable);
         if (image) {
             ComPtr<IWICBitmapScaler> scaler;
             ComPtr<IWICFormatConverter> converter;
@@ -341,10 +341,10 @@ std::wstring JoinPath(const std::wstring& folder, const std::wstring& name) {
     return folder + L'\\' + name;
 }
 
-static ImportedImage ReadPicture(const wchar_t* filename, std::uint64_t pixels) {
+static ImportedImage ReadPicture(const wchar_t* filename, std::uint64_t pixels, bool transferable = false) {
     const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     auto result = (SUCCEEDED(initialized) || initialized == RPC_E_CHANGED_MODE)
-        ? DecodePicture(filename, pixels) : ImportedImage{};
+        ? DecodePicture(filename, pixels, transferable) : ImportedImage{};
     if (SUCCEEDED(initialized)) CoUninitialize();
     return result;
 }
@@ -365,8 +365,8 @@ SIZE ReadPictureSize(const wchar_t* filename) {
     return {static_cast<LONG>(width), static_cast<LONG>(height)};
 }
 
-ImportedImage LoadPictureWithin(const wchar_t* filename, std::size_t bytes) {
-    return bytes >= 4 ? ReadPicture(filename, std::min(MaxImagePixels, std::uint64_t(bytes / 4))) : ImportedImage{};
+ImportedImage LoadPictureWithin(const wchar_t* filename, std::size_t bytes, bool transferable) {
+    return bytes >= 4 ? ReadPicture(filename, std::min(MaxImagePixels, std::uint64_t(bytes / 4)), transferable) : ImportedImage{};
 }
 
 Image LoadThumbnail(const wchar_t* filename) {

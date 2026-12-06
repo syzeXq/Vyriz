@@ -1,8 +1,8 @@
 VYRIZ-UPDATE-1
-4.16.0
-x86 @app Vyriz-x86.exe 1157632 fbe4e895d4f3da04124c4af9c960710696a2ec868b8378fffc4bbdf637547766
-x86 recorder-x86.exe recorder-x86.exe 3738638 32776785284ba91ab5ceab6bbc7e3070fba59fc6656c5d0734738e36c13909bd
-x64 @app Vyriz-x64.exe 1062912 01223f4ad8b461a088ee2ba1bbd49f046868861cfa78349a275804e768b69a7c
-x64 recorder-x64.exe recorder-x64.exe 3810816 f3b52d357cb4d257dc2904acb90b43b80010b9a9c8e799108aaf7df825c2f62c
+4.17.0
+x86 @app Vyriz-x86.exe 1222144 67f93d9df36bcc425bd0ec05ba553c4d9e331c7bd63f9c4d7efb5607d3056392
+x86 recorder-x86.exe recorder-x86.exe 3755022 ae7e997fd64abcae427b9bed52261717c0202b1892a71c31cb5b3ed59a0622de
+x64 @app Vyriz-x64.exe 1125888 41bf3fe10aa4ef85678920022c8d736f5297f438f083ad0d1ae4355786963844
+x64 recorder-x64.exe recorder-x64.exe 3825664 3032429bb1df675c30cdcf95bbdec30569d89f8d9cad5d11a8412e1625e62847
 
-Split screen recordings into 10-, 20-, or 30-minute parts from Recording Settings. Video History groups the parts into one session and lets you open each part independently. Vyriz also checks free space while recording and requests a graceful stop when the reserve gets too low.
+Export a video frame as PNG, copy it or send it to the editor. Join a segmented recording without re-encoding, jump to markers and access finished parts from the tray. Compare capture profiles and copy editable OCR tables to spreadsheets.

@@ -22,7 +22,12 @@ inline std::uint64_t RecordingSpaceNeeded(const VideoSettings& settings) {
 
 inline constexpr int RecordingSplitIntervals[]{0, 600, 1200, 1800};
 std::wstring RecordingSessionStem(const std::wstring& file);
-std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file);
+struct RecordingPart {
+    std::wstring path;
+    int startMs = -1, endMs = -1;
+};
+std::vector<RecordingPart> RecordingParts(const std::wstring& file, bool requireIndex = false);
+std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file, bool requireIndex = false);
 
 bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings);
 bool PickVideoSource(HWND owner, const Appearance& appearance, VideoSettings& settings);
@@ -62,3 +67,8 @@ private:
 
 bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, int startMs, int endMs,
                    bool streamCopy, const std::atomic<bool>& cancelled);
+bool JoinRecordingParts(const std::vector<std::wstring>& sources, const std::wstring& destination,
+                        const std::atomic<bool>& cancelled);
+Image ReadRecordingFrame(const std::wstring& source, int positionMs, std::size_t budget,
+                         const std::atomic<bool>& cancelled);
+int ParseVideoTime(const std::wstring& text, int blank);

@@ -120,7 +120,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!Check(trial.saved && trial.frames > 0 && trial.measuredMs >= 8000 && trial.measuredMs <= 10000,
                "parse measured frames and elapsed time from the trial")) return 1;
     if (!Check(RemoveDirectoryW(trialFolder.c_str()), "trial deletes its video, progress and log files")) return 1;
-    const auto split = JoinPath(folder, L"split % folder");
+    const auto split = JoinPath(folder, L"split % ' Ї folder");
     settings.segmentSeconds = 2;
     if (!Check(recording.start(region, settings, split, error), "start a segmented desktop recording")) return 1;
     if (!Check(!recording.stopIfLowSpace(8ull * 1024 * 1024 * 1024), "space protection leaves a healthy recording running"))
@@ -138,19 +138,38 @@ int wmain(int argc, wchar_t** argv) {
         if (!Check(TrimVideoFile(parts[i], playable, 0, 400, false, cancelled) && HasFile(playable),
                    "each finished part decodes on its own")) return 1;
     }
+    const auto timeline = RecordingParts(first);
+    if (!Check(timeline.size() == parts.size() && timeline[0].startMs == 0 &&
+               timeline[1].startMs >= 1900 && timeline[1].startMs <= 2400 &&
+               timeline[1].endMs > timeline[1].startMs, "time the finished parts using the session index")) return 1;
+    const auto frame = ReadRecordingFrame(parts[1], 500, 1024 * 1024, cancelled);
+    if (!Check(frame && frame.width == 96 && frame.height == 96, "preview a precise full-size video frame")) return 1;
+    if (!Check(!ReadRecordingFrame(parts[1], 36000, 1024 * 1024, cancelled) &&
+               !ReadRecordingFrame(parts[1], 0, 100, cancelled), "reject missing frames and enforce the frame memory limit"))
+        return 1;
+    const auto joined = JoinPath(folder, L"joined.mp4");
+    if (!Check(JoinRecordingParts(parts, joined, cancelled) && HasFile(joined) &&
+                ReadRecordingFrame(joined, timeline[1].startMs + 500, 1024 * 1024, cancelled),
+               "join original parts across a boundary from a Unicode folder without re-encoding")) return 1;
+    if (!Check(!JoinRecordingParts(parts, joined, cancelled) && HasFile(parts[0]),
+               "protect existing outputs and preserve parts when joining")) return 1;
     const auto motionJpeg = JoinPath(folder, L"motion-jpeg");
     settings.codec = 1;
-    settings.limitSeconds = 1;
+    settings.segmentSeconds = 1;
+    settings.limitSeconds = 3;
     if (!Check(recording.start(region, settings, motionJpeg, error), "start a segmented Motion JPEG recording")) return 1;
     const auto mjpegDeadline = GetTickCount64() + 8000;
     while (!recording.finished() && GetTickCount64() < mjpegDeadline) Sleep(100);
     if (!Check(recording.finished(), "finish the Motion JPEG recording")) return 1;
     const auto mov = recording.complete();
     const auto decodedMov = JoinPath(folder, L"mov-check.mp4");
-    if (!Check(mov.saved && mov.partCount == 1 && mov.file.size() >= 4 &&
+    if (!Check(mov.saved && mov.partCount >= 2 && mov.file.size() >= 4 &&
                mov.file.substr(mov.file.size() - 4) == L".mov" &&
                TrimVideoFile(mov.file, decodedMov, 0, 400, false, cancelled) && HasFile(decodedMov),
                "decode a completed MOV part")) return 1;
+    const auto joinedMov = JoinPath(folder, L"joined.mov");
+    if (!Check(JoinRecordingParts(CompletedRecordingParts(mov.file), joinedMov, cancelled) &&
+               ReadRecordingFrame(joinedMov, 1500, 1024 * 1024, cancelled), "join Motion JPEG parts as MOV")) return 1;
     return Check(CheckCrash(argv[0], JoinPath(folder, L"crash"), cancelled),
         "finished parts are still playable after a forced end to Vyriz") ? 0 : 1;
 }

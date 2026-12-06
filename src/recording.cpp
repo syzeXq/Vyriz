@@ -4,7 +4,8 @@
 #include <cwchar>
 #include <cstdio>
 #include <memory>
-#include <set>
+#include <map>
+#include <cmath>
 #include <objbase.h>
 #include <dshow.h>
 #include <shlwapi.h>
@@ -84,15 +85,16 @@ std::wstring RecordingSessionStem(const std::wstring& file) {
     return file.substr(0, marker);
 }
 
-std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file) {
+std::vector<RecordingPart> RecordingParts(const std::wstring& file, bool requireIndex) {
     const auto stem = RecordingSessionStem(file);
     if (stem.empty()) return {};
     const auto slash = stem.find_last_of(L"\\/");
     const auto prefix = stem.substr(slash + 1);
     const auto extension = file.substr(file.rfind(L'.'));
-    std::set<std::wstring> completed;
+    std::map<std::wstring, std::pair<int, int>> completed;
     bool hasList = false;
-    if (FILE* list = _wfopen((stem + L".parts").c_str(), L"rb")) {
+    const auto index = stem + L".parts";
+    if (FILE* list = _wfopen(index.c_str(), L"rb")) {
         hasList = true;
         char line[256]{};
         while (completed.size() < 65536 && std::fgets(line, sizeof(line), list)) {
@@ -100,26 +102,54 @@ std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file) {
             if (row.empty() || row.back() != '\n') continue;
             row.pop_back();
             if (!row.empty() && row.back() == '\r') row.pop_back();
-            std::wstring name(row.begin(), row.end());
-            if (RecordingSessionStem(name) == prefix) completed.insert(std::move(name));
+            const auto comma = row.find(',');
+            const auto partName = row.substr(0, comma);
+            std::wstring name(partName.begin(), partName.end());
+            if (RecordingSessionStem(name) != prefix) continue;
+            int start = -1, end = -1;
+            if (comma != row.npos) {
+                double startSeconds = 0, endSeconds = 0;
+                char extra = 0;
+                if (std::sscanf(row.c_str() + comma, ",%lf,%lf%c", &startSeconds, &endSeconds, &extra) != 2 ||
+                    !std::isfinite(startSeconds) || !std::isfinite(endSeconds) ||
+                    startSeconds < 0 || endSeconds <= startSeconds || endSeconds > 1000000) continue;
+                start = int(std::lround(startSeconds * 1000));
+                end = int(std::lround(endSeconds * 1000));
+            }
+            completed.emplace(std::move(name), std::make_pair(start, end));
         }
         std::fclose(list);
+    } else if (requireIndex || GetFileAttributesW(index.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return {};
     }
-    std::vector<std::wstring> parts;
+    std::vector<RecordingPart> parts;
     WIN32_FIND_DATAW info{};
     const auto search = FindFirstFileW((stem + L"-part-*" + extension).c_str(), &info);
     if (search == INVALID_HANDLE_VALUE) return parts;
     do {
         const std::wstring name = info.cFileName;
-        if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && (info.nFileSizeHigh || info.nFileSizeLow > 256) &&
-            RecordingSessionStem(name) == prefix && (!hasList || completed.count(name)))
-            parts.push_back(stem.substr(0, slash + 1) + name);
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (!info.nFileSizeHigh && info.nFileSizeLow <= 256) ||
+            RecordingSessionStem(name) != prefix) continue;
+        const auto found = completed.find(name);
+        if (hasList && found == completed.end()) continue;
+        RecordingPart part{stem.substr(0, slash + 1) + name};
+        if (found != completed.end()) {
+            part.startMs = found->second.first;
+            part.endMs = found->second.second;
+        }
+        parts.push_back(std::move(part));
     } while (FindNextFileW(search, &info));
     FindClose(search);
     std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) {
-        return a.size() != b.size() ? a.size() < b.size() : a < b;
+        return a.path.size() != b.path.size() ? a.path.size() < b.path.size() : a.path < b.path;
     });
     return parts;
+}
+
+std::vector<std::wstring> CompletedRecordingParts(const std::wstring& file, bool requireIndex) {
+    std::vector<std::wstring> paths;
+    for (auto& part : RecordingParts(file, requireIndex)) paths.push_back(std::move(part.path));
+    return paths;
 }
 
 bool ChooseVideo(HWND owner, const Appearance& appearance, VideoSettings& settings) {
@@ -273,7 +303,7 @@ bool Recorder::start(RECT region,const VideoSettings& s,const std::wstring& fold
         args.insert(args.end(), {L"-f", L"segment", L"-segment_format", format,
             L"-segment_format_options", std::wstring(L"movflags=") + fragmented,
             L"-segment_time", n(s.segmentSeconds), L"-segment_start_number", L"1",
-            L"-reset_timestamps", L"1", L"-segment_list", stem + L".parts", L"-segment_list_type", L"flat", pattern});
+            L"-reset_timestamps", L"1", L"-segment_list", stem + L".parts", L"-segment_list_type", L"csv", pattern});
     } else args.insert(args.end(), {L"-movflags", fragmented, L"-f", format, temporary_});
     std::wstring command;
     for(const auto& arg:args) { if(!command.empty()) command+=L' '; command+=Quote(arg); }
@@ -438,33 +468,10 @@ Recorder::~Recorder() {
     if (process_) CloseHandle(process_);
 }
 
-bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, int startMs, int endMs,
-                   bool streamCopy, const std::atomic<bool>& cancelled) {
-    const auto encoder = RecorderExecutable();
-    if (encoder.empty() || GetFileAttributesW(encoder.c_str()) == INVALID_FILE_ATTRIBUTES ||
-        GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES || cancelled) return false;
-    GUID guid{};
-    if (FAILED(CoCreateGuid(&guid))) return false;
-    wchar_t id[40]{};
-    StringFromGUID2(guid, id, 40);
-    const auto temporary = destination + L"." + std::wstring(id + 1, 8) + L".trimming";
-    const auto seconds = [](int milliseconds) {
-        auto fraction = std::to_wstring(1000 + milliseconds % 1000);
-        return std::to_wstring(milliseconds / 1000) + L"." + fraction.substr(1);
-    };
-    std::vector<std::wstring> args{encoder, L"-hide_banner", L"-loglevel", L"error", L"-nostdin",
-        L"-n", L"-abort_on", L"empty_output", L"-protocol_whitelist", L"file", L"-threads", L"1"};
-    if (streamCopy && startMs) args.insert(args.end(), {L"-ss", seconds(startMs)});
-    args.insert(args.end(), {L"-f", L"mov", L"-i", source});
-    if (!streamCopy && startMs) args.insert(args.end(), {L"-ss", seconds(startMs)});
-    if (endMs > startMs) args.insert(args.end(), {L"-t", seconds(endMs - startMs)});
-    args.insert(args.end(), {L"-map", L"0:v:0", L"-map", L"0:a?", L"-map_metadata", L"-1"});
-    if (streamCopy) args.insert(args.end(), {L"-c", L"copy", L"-avoid_negative_ts", L"make_zero"});
-    else args.insert(args.end(), {L"-c:v", L"mpeg4", L"-q:v", L"3", L"-pix_fmt", L"yuv420p",
-                                 L"-threads", L"1", L"-c:a", L"aac", L"-b:a", L"96k"});
-    const auto dot = destination.find_last_of(L'.');
-    const bool mov = dot != destination.npos && !_wcsicmp(destination.c_str() + dot, L".mov");
-    args.insert(args.end(), {L"-f", mov ? L"mov" : L"mp4", temporary});
+namespace {
+bool RunVideoTask(const std::wstring& encoder, const std::vector<std::wstring>& args,
+                  const std::atomic<bool>& cancelled) {
+    if (cancelled) return false;
     std::wstring command;
     for (const auto& arg : args) {
         if (!command.empty()) command += L' ';
@@ -486,7 +493,7 @@ bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, 
             if (status == WAIT_OBJECT_0) {
                 DWORD code = 1;
                 GetExitCodeProcess(process.hProcess, &code);
-                if (!code && !cancelled) saved = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH);
+                saved = !code && !cancelled;
             }
         }
         if (WaitForSingleObject(process.hProcess, 0) != WAIT_OBJECT_0) {
@@ -497,6 +504,145 @@ bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, 
         CloseHandle(process.hProcess);
     }
     if (job) CloseHandle(job);
+    return saved;
+}
+
+std::wstring VideoWorkDirectory(const std::wstring& parent) {
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) return {};
+    wchar_t id[40]{};
+    if (!StringFromGUID2(guid, id, int(std::size(id)))) return {};
+    auto path = JoinPath(parent, std::wstring(L".vyriz-video-") + id);
+    return CreateDirectoryW(path.c_str(), nullptr) ? path : std::wstring{};
+}
+
+bool WriteJoinList(const std::wstring& path, const std::vector<std::wstring>& parts) {
+    std::wstring text = L"ffconcat version 1.0\n";
+    for (const auto& part : parts) {
+        // FFmpeg concat lists use single quotes and backslash escapes outside quotes.
+        if (part.find_first_of(L"\r\n") != part.npos) return false;
+        text += L"file 'file:";
+        for (const wchar_t character : part) {
+            if (character == L'\'') text += L"'\\''";
+            else text += character == L'\\' ? L'/' : character;
+        }
+        text += L"'\n";
+    }
+    const auto length = static_cast<int>(text.size());
+    const auto size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length, nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return false;
+    std::string bytes(size, '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), length, bytes.data(), size, nullptr, nullptr) != size)
+        return false;
+    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(size), &written, nullptr) &&
+        written == static_cast<DWORD>(size);
+    CloseHandle(file);
+    return ok;
+}
+
+std::wstring SecondsText(int milliseconds) {
+    return std::to_wstring(milliseconds / 1000) + L"." + std::to_wstring(1000 + milliseconds % 1000).substr(1);
+}
+}
+
+bool TrimVideoFile(const std::wstring& source, const std::wstring& destination, int startMs, int endMs,
+                   bool streamCopy, const std::atomic<bool>& cancelled) {
+    const auto encoder = RecorderExecutable();
+    if (encoder.empty() || GetFileAttributesW(encoder.c_str()) == INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES || cancelled) return false;
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) return false;
+    wchar_t id[40]{};
+    StringFromGUID2(guid, id, 40);
+    const auto temporary = destination + L"." + std::wstring(id + 1, 8) + L".trimming";
+    std::vector<std::wstring> args{encoder, L"-hide_banner", L"-loglevel", L"error", L"-nostdin",
+        L"-n", L"-abort_on", L"empty_output", L"-protocol_whitelist", L"file", L"-threads", L"1"};
+    if (streamCopy && startMs) args.insert(args.end(), {L"-ss", SecondsText(startMs)});
+    args.insert(args.end(), {L"-f", L"mov", L"-i", source});
+    if (!streamCopy && startMs) args.insert(args.end(), {L"-ss", SecondsText(startMs)});
+    if (endMs > startMs) args.insert(args.end(), {L"-t", SecondsText(endMs - startMs)});
+    args.insert(args.end(), {L"-map", L"0:v:0", L"-map", L"0:a?", L"-map_metadata", L"-1"});
+    if (streamCopy) args.insert(args.end(), {L"-c", L"copy", L"-avoid_negative_ts", L"make_zero"});
+    else args.insert(args.end(), {L"-c:v", L"mpeg4", L"-q:v", L"3", L"-pix_fmt", L"yuv420p",
+                                 L"-threads", L"1", L"-c:a", L"aac", L"-b:a", L"96k"});
+    const auto dot = destination.find_last_of(L'.');
+    const bool mov = dot != destination.npos && !_wcsicmp(destination.c_str() + dot, L".mov");
+    args.insert(args.end(), {L"-f", mov ? L"mov" : L"mp4", temporary});
+    const bool saved = RunVideoTask(encoder, args, cancelled) &&
+        MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH);
     if (!saved) DeleteFileW(temporary.c_str());
     return saved;
+}
+
+bool JoinRecordingParts(const std::vector<std::wstring>& sources, const std::wstring& destination,
+                        const std::atomic<bool>& cancelled) {
+    if (sources.size() < 2 || cancelled || GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const auto stem = RecordingSessionStem(sources.front());
+    if (stem.empty() || CompletedRecordingParts(sources.front()) != sources) return false;
+    const auto dot = destination.rfind(L'.');
+    const auto extension = sources.front().substr(sources.front().rfind(L'.'));
+    if (dot == destination.npos || _wcsicmp(destination.c_str() + dot, extension.c_str())) return false;
+    const auto separator = destination.find_last_of(L"\\/");
+    if (separator == destination.npos) return false;
+    const auto workspace = VideoWorkDirectory(destination.substr(0, separator + 1));
+    if (workspace.empty()) return false;
+    const auto list = JoinPath(workspace, L"session.ffconcat");
+    const auto video = JoinPath(workspace, L"output" + extension);
+    const auto encoder = RecorderExecutable();
+    const std::vector<std::wstring> args{encoder, L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-n",
+        L"-abort_on", L"empty_output", L"-protocol_whitelist", L"file", L"-safe", L"0", L"-auto_convert", L"0",
+        L"-f", L"concat", L"-i", list, L"-map", L"0:v:0", L"-map", L"0:a?", L"-c", L"copy",
+        L"-avoid_negative_ts", L"make_zero", L"-f", _wcsicmp(extension.c_str(), L".mov") ? L"mp4" : L"mov", video};
+    const bool saved = !encoder.empty() && WriteJoinList(list, sources) && RunVideoTask(encoder, args, cancelled) &&
+        MoveFileExW(video.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH);
+    DeleteFileW(list.c_str());
+    DeleteFileW(video.c_str());
+    RemoveDirectoryW(workspace.c_str());
+    return saved;
+}
+
+Image ReadRecordingFrame(const std::wstring& source, int positionMs, std::size_t budget,
+                         const std::atomic<bool>& cancelled) {
+    if (cancelled || positionMs < 0 || !budget) return {};
+    wchar_t temporary[MAX_PATH]{};
+    const DWORD size = GetTempPathW(DWORD(std::size(temporary)), temporary);
+    if (!size || size >= std::size(temporary)) return {};
+    const auto encoder = RecorderExecutable();
+    if (encoder.empty()) return {};
+    const auto workspace = VideoWorkDirectory(temporary);
+    if (workspace.empty()) return {};
+    const auto frame = JoinPath(workspace, L"frame.bmp");
+    const std::vector<std::wstring> args{encoder, L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-n",
+        L"-abort_on", L"empty_output", L"-protocol_whitelist", L"file", L"-threads", L"1",
+        L"-max_pixels", std::to_wstring(std::clamp<std::size_t>(budget / 4, 1, INT_MAX)),
+        L"-ss", SecondsText(positionMs), L"-f", L"mov", L"-i", source, L"-map", L"0:v:0",
+        L"-an", L"-frames:v", L"1", L"-threads", L"1", L"-c:v", L"bmp", L"-f", L"image2", L"-update", L"1", frame};
+    Image result;
+    if (RunVideoTask(encoder, args, cancelled)) {
+        auto loaded = LoadPictureWithin(frame.c_str(), budget, true);
+        if (!loaded.scaled) result = std::move(loaded.image);
+    }
+    DeleteFileW(frame.c_str());
+    RemoveDirectoryW(workspace.c_str());
+    return result;
+}
+
+
+int ParseVideoTime(const std::wstring& text, int blank) {
+    const auto first = text.find_first_not_of(L" \t");
+    if (first == text.npos) return blank;
+    const auto value = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
+    const auto dot = value.find_first_of(L".,");
+    const auto integral = value.substr(0, dot);
+    const auto fraction = dot == value.npos ? std::wstring{} : value.substr(dot + 1);
+    if ((integral.empty() && fraction.empty()) || integral.size() > 7 || fraction.size() > 3 ||
+        integral.find_first_not_of(L"0123456789") != integral.npos ||
+        fraction.find_first_not_of(L"0123456789") != fraction.npos) return -1;
+    const long seconds = integral.empty() ? 0 : std::wcstol(integral.c_str(), nullptr, 10);
+    if (seconds > 1000000) return -1;
+    const auto padded = fraction + std::wstring(3 - fraction.size(), L'0');
+    return int(seconds * 1000 + std::wcstol(padded.c_str(), nullptr, 10));
 }

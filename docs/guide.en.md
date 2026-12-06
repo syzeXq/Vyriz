@@ -1,4 +1,4 @@
-# Vyriz 4.16.0 user guide
+# Vyriz 4.17.0 user guide
 
 ## Install and set up
 
@@ -233,7 +233,7 @@ In **Capture history**, select up to 16 captures. **Batch export** writes separa
 
 **Tools → Upload queue** lists queued, active, failed and recent successful uploads. Pick a failed item to retry with BasePic or Kappa, or pick a successful upload to copy its link. Up to eight failures can be retried during the current session.
 
-While recording, press **Ctrl + Alt + M** or choose **Add recording marker** from the tray. If the shortcut is occupied, use the tray or assign your own under **Record shortcut**. Vyriz writes the times next to the video in a `.markers.txt` file. **Tools → Open last recording markers** opens the latest list.
+While recording, press **Ctrl + Alt + M** or choose **Add recording marker** from the tray. If the shortcut is occupied, use the tray or assign your own under **Record shortcut**. Vyriz writes the times next to the video in a `.markers.txt` file. **Tools → Go to last recording marker** opens the latest list.
 
 **Tools → Trim recording** accepts MP4 and MOV. Enter start and end in seconds, with up to three decimal digits. Leave the end blank to keep the rest. Fast trimming copies streams and may start at an earlier keyframe. Precise trimming decodes the codecs used by Vyriz recordings and re-encodes the video and audio. Both create a new file, and neither modifies the source.
 
@@ -269,3 +269,18 @@ Open **Tray → Tools → Recording settings → Split recordings** and pick 10,
 **Recording history** groups the parts into one session. Select the session, then pick a part to open, locate in Explorer or trim. Keep the small `.parts` index beside the videos so Vyriz can identify completed files after an interruption. Recording markers use the elapsed time of the entire session.
 
 While recording, Vyriz periodically checks free space on the destination drive. If it drops below the reserve needed to finish writing, Vyriz asks the encoder to stop normally and shows the reason. A drive that fills suddenly can still leave the current part incomplete.
+
+## Video frames, markers and joining parts
+
+- In **Recording history**, choose a recording or a part and click **Video frame**. Enter a position in seconds, such as `12.500`, and click **Preview frame**. Save the original-size frame as PNG, copy it, or open it in the editor. The preview respects the configured image memory budget. **Play from time** uses Windows media support and depends on the installed codecs.
+- Choose **Go to marker** to jump to a recorded timestamp. New segmented recordings store part timings in the `.parts` index. Older segmented sessions can jump to markers when Windows can read their part durations.
+- Choose **Join parts** for a single recording session and save to a new MP4 or MOV. Vyriz copies compatible streams at their original quality to a new file. Keep the original parts together and allow room for the joined video. The operation runs in the background.
+- During a recording, open the tray menu to see the most recent free-space reading, open the recording folder or open **Current recording parts** once a part is complete.
+
+## Compare capture profiles
+
+Open **Settings → Advanced → Capture profiles → Compare profiles**. Choose any two profiles, including the main one, to see changes in the folder, format, quality, clipboard, sharing, OCR and application rules. You can compare edits before applying them. Application-matched profiles still follow the local-only behavior of automatic matching.
+
+## Copy a table with OCR
+
+Capture the table with **Recognize text (OCR)** and choose **Extract table** in the result window. Vyriz estimates rows and columns from word positions. Click a cell, or select a row and column with the keyboard, then correct its text below the grid. **Copy table** copies tab-separated cells for Excel, Google Sheets and other spreadsheets. Use an area with well-separated rows and columns. Text that resembles a spreadsheet formula is copied as literal text.

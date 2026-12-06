@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <commctrl.h>
 #include <psapi.h>
 #include <shlobj.h>
 #include <cstdio>
@@ -10,10 +11,10 @@
 
 namespace {
 constexpr UINT TrayMessage = WM_APP + 1;
-constexpr WPARAM Quick = 112, Light = 496, Ocr = 508, VideoHistory = 520, Record = 208;
+constexpr WPARAM Quick = 112, Light = 496, Ocr = 508, ReviewOcr = 280, VideoHistory = 520, Record = 208;
 HANDLE app = nullptr;
 COLORREF background = RGB(255, 255, 255);
-bool showText = false;
+bool showText = false, showTable = false;
 
 void Check(bool passed, const char* action) {
     std::printf("%s %s\n", passed ? "PASS" : "FAIL", action);
@@ -134,11 +135,16 @@ LRESULT CALLBACK TargetProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     GetClientRect(window, &rect);
     FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     if (showText) {
-        const auto font = CreateFontW(-65, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+        const auto font = CreateFontW(showTable ? -31 : -65, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
         const auto previous = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, 0);
-        TextOutW(dc, 30, 35, L"PROJECT NOTES", 13);
+        if (showTable) {
+            TextOutW(dc, 31, 25, L"NAME", 4);
+            TextOutW(dc, 230, 25, L"COUNT", 5);
+            TextOutW(dc, 31, 65, L"ALICE", 5);
+            TextOutW(dc, 230, 65, L"42", 2);
+        } else TextOutW(dc, 30, 35, L"PROJECT NOTES", 13);
         SelectObject(dc, previous);
         DeleteObject(font);
     }
@@ -269,6 +275,34 @@ int wmain(int argc, wchar_t** argv) {
         selector = Select(tray, Ocr);
         Drag(selector, {125, 190}, {703, 318});
         Check(Wait(RecognizedText, 55000), "Windows OCR copies recognized text without an editor");
+        showTable = true;
+        RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        selector = Select(tray, ReviewOcr, L"Kadr.Editor");
+        Drag(selector, {125, 193}, {675, 300});
+        const auto review = Window(L"#32770", L"OCR · Vyriz");
+        Check(review && Wait([&] { return IsWindowEnabled(GetDlgItem(review, IDC_OCR_TABLE)); }, 55000),
+              "offer table extraction for Windows OCR results");
+        PostMessageW(review, WM_COMMAND, IDC_OCR_TABLE, 0);
+        const auto table = Window(L"#32770", L"OCR table");
+        Check(table && SendDlgItemMessageW(table, IDC_TABLE_GRID, LVM_GETITEMCOUNT, 0, 0) == 2 &&
+              SendDlgItemMessageW(table, IDC_TABLE_COLUMN, CB_GETCOUNT, 0, 0) == 2,
+              "recognize two rows and two columns from an actual screenshot");
+        SendDlgItemMessageW(table, IDC_TABLE_CELL, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"ITEM"));
+        const auto beforeTable = GetClipboardSequenceNumber();
+        PostMessageW(table, WM_COMMAND, IDOK, 0);
+        Check(Wait([&] {
+            if (GetClipboardSequenceNumber() == beforeTable || !OpenClipboard(nullptr)) return false;
+            const auto data = GetClipboardData(CF_UNICODETEXT);
+            const auto text = data ? static_cast<const wchar_t*>(GlobalLock(data)) : nullptr;
+            const bool valid = text && wcsstr(text, L"ITEM\tCOUNT\r\nALICE\t42");
+            if (text) GlobalUnlock(data);
+            CloseClipboard();
+            return valid;
+        }), "copy the edited OCR table as tab-separated cells");
+        for (const auto dialog : {table, review}) {
+            PostMessageW(dialog, WM_CLOSE, 0, 0);
+            Check(Wait([&] { return !IsWindow(dialog); }), "close OCR review");
+        }
     }
     DestroyWindow(target);
 
@@ -279,8 +313,13 @@ int wmain(int argc, wchar_t** argv) {
     // Only two complete entries were written before the third part was interrupted.
     FILE* list = _wfopen((session + L".parts").c_str(), L"wb");
     Check(list != nullptr, "create the completed part index");
-    std::fputs("Vyriz_Segmented-test-part-0001.mp4\nVyriz_Segmented-test-part-0002.mp4\n", list);
+    std::fputs("Vyriz_Segmented-test-part-0001.mp4,0.000000,2.000000\n"
+               "Vyriz_Segmented-test-part-0002.mp4,2.000000,4.000000\n", list);
     std::fclose(list);
+    FILE* markers = _wfopen((session + L"-part-0001.mp4.markers.txt").c_str(), L"wb");
+    Check(markers != nullptr, "create a recording marker across a part boundary");
+    std::fputs("00:00:02.500  #1\r\n", markers);
+    std::fclose(markers);
     PostMessageW(tray, WM_HOTKEY, VideoHistory, 0);
     const auto video = Window(L"#32770", L"Recording history");
     Check(video && SendDlgItemMessageW(video, IDC_VIDEO_HISTORY_LIST, LB_GETCOUNT, 0, 0) == 2,
@@ -306,6 +345,70 @@ int wmain(int argc, wchar_t** argv) {
     Check(trim && GetDlgItem(trim, 100), "history trims the selected source directly");
     PostMessageW(trim, WM_CLOSE, 0, 0);
     Check(Wait([&] { return !IsWindow(trim); }), "close the trim dialog");
+    PostMessageW(tray, WM_HOTKEY, VideoHistory, 0);
+    const auto markerHistory = Window(L"#32770", L"Recording history");
+    Check(markerHistory != nullptr, "reopen recording history");
+    if (!IsWindowEnabled(GetDlgItem(markerHistory, IDC_VIDEO_HISTORY_MARKERS))) {
+        SendDlgItemMessageW(markerHistory, IDC_VIDEO_HISTORY_LIST, LB_SETCURSEL, 1, 0);
+        SendMessageW(markerHistory, WM_COMMAND, MAKEWPARAM(IDC_VIDEO_HISTORY_LIST, LBN_SELCHANGE), 0);
+    }
+    Check(IsWindowEnabled(GetDlgItem(markerHistory, IDC_VIDEO_HISTORY_MARKERS)) &&
+          IsWindowEnabled(GetDlgItem(markerHistory, IDC_VIDEO_HISTORY_JOIN)), "show marker navigation and joining for the session");
+    PostMessageW(markerHistory, WM_COMMAND, IDC_VIDEO_HISTORY_MARKERS, 0);
+    const auto markerChoice = Window(L"#32770", L"Go to marker…");
+    Check(markerChoice && SendDlgItemMessageW(markerChoice, 100, CB_GETCOUNT, 0, 0) == 1, "show the navigable marker");
+    PostMessageW(markerChoice, WM_COMMAND, IDOK, 0);
+    const auto frame = Window(L"#32770", L"Video frame");
+    wchar_t time[16]{};
+    const bool markerTime = frame && Wait([&] {
+        return SendDlgItemMessageW(frame, IDC_FRAME_TIME, WM_GETTEXT, std::size(time),
+            reinterpret_cast<LPARAM>(time)) && std::wstring(time) == L"0.500";
+    });
+    if (!markerTime) {
+        wchar_t status[256]{};
+        if (frame) SendDlgItemMessageW(frame, IDC_FRAME_STATUS, WM_GETTEXT, std::size(status), reinterpret_cast<LPARAM>(status));
+        std::printf("Marker preview HWND=%p, input=%p, time=%ls, status=%ls\n", static_cast<void*>(frame),
+                    static_cast<void*>(GetDlgItem(frame, IDC_FRAME_TIME)), time, status);
+    }
+    Check(markerTime, "translate the session marker into the time inside the second part");
+    Check(Wait([&] { return IsWindowEnabled(GetDlgItem(frame, IDC_FRAME_COPY)); }), "decode the marked frame in the preview");
+    const auto beforeFrame = GetClipboardSequenceNumber();
+    PostMessageW(frame, WM_COMMAND, IDC_FRAME_COPY, 0);
+    Check(Wait([&] {
+        if (GetClipboardSequenceNumber() == beforeFrame || !OpenClipboard(nullptr)) return false;
+        const auto data = GetClipboardData(CF_DIB);
+        const auto header = data ? static_cast<const BITMAPINFOHEADER*>(GlobalLock(data)) : nullptr;
+        const bool ok = header && header->biWidth > 0 && header->biHeight > 0;
+        if (header) GlobalUnlock(data);
+        CloseClipboard();
+        return ok;
+    }), "copy the marked video frame as an image");
+    PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
+    const auto profilesSettings = Window(L"#32770", L"Settings · Vyriz 4.17.0");
+    Check(profilesSettings != nullptr, "open settings to compare profiles");
+    PostMessageW(profilesSettings, WM_COMMAND, IDC_ADVANCED, 0);
+    const auto advanced = Window(L"#32770", L"Advanced settings");
+    Check(advanced != nullptr, "open advanced settings");
+    PostMessageW(advanced, WM_COMMAND, IDC_ADV_PROFILES, 0);
+    const auto profiles = Window(L"#32770", L"Capture profiles");
+    Check(profiles != nullptr, "open capture profiles");
+    SendDlgItemMessageW(profiles, IDC_PROFILE_NUMBER, CB_SETCURSEL, 1, 0);
+    SendMessageW(profiles, WM_COMMAND, MAKEWPARAM(IDC_PROFILE_NUMBER, CBN_SELCHANGE), 0);
+    PostMessageW(profiles, WM_COMMAND, IDC_PROFILE_COMPARE, 0);
+    const auto profileChoice = Window(L"#32770", L"Compare profiles…");
+    Check(profileChoice != nullptr, "choose profiles to compare");
+    PostMessageW(profileChoice, WM_COMMAND, IDOK, 0);
+    const auto profileDiff = Window(L"#32770", L"Profile comparison");
+    wchar_t differences[2048]{};
+    Check(profileDiff && Wait([&] {
+        return SendDlgItemMessageW(profileDiff, IDC_PROFILE_DIFF_TEXT, WM_GETTEXT,
+            std::size(differences), reinterpret_cast<LPARAM>(differences)) &&
+            wcsstr(differences, L"Copy to clipboard") && wcsstr(differences, L"JPEG");
+    }), "show clipboard and file format changes");
+    for (const auto dialog : {profileDiff, profiles, advanced, profilesSettings}) {
+        PostMessageW(dialog, WM_CLOSE, 0, 0);
+        Check(Wait([&] { return !IsWindow(dialog); }), "close a profile comparison window");
+    }
     CloseApp(tray);
 
     Write(ini, config + L"Folder=" + broken + L"\r\n");
@@ -332,7 +435,7 @@ int wmain(int argc, wchar_t** argv) {
     tray = Launch(argv[1]);
     Check(CountFiles(recovery, L"*.vpart") == 0, "clean an unfinished recovery file at startup");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.16.0");
+    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.17.0");
     Check(settings != nullptr, "open settings");
     PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
     auto queue = Window(L"#32770", L"Unsaved screenshots");

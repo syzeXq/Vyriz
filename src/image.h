@@ -53,7 +53,7 @@ struct ImportedImage {
 
 ImportedImage LoadPicture(const wchar_t* filename, int megapixels);
 SIZE ReadPictureSize(const wchar_t* filename);
-ImportedImage LoadPictureWithin(const wchar_t* filename, std::size_t bytes);
+ImportedImage LoadPictureWithin(const wchar_t* filename, std::size_t bytes, bool transferable = false);
 Image LoadThumbnail(const wchar_t* filename);
 std::wstring DroppedPicture(HDROP drop, POINT* point = nullptr);
 
