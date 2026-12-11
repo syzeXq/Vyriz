@@ -249,6 +249,34 @@ int wmain(int argc, wchar_t** argv) {
     UpdateWindow(target);
     Sleep(150);
     auto selector = Select(tray, Light);
+    RECT input{};
+    GetWindowRect(selector, &input);
+    SendMessageW(selector, WM_LBUTTONDOWN, 0, MAKELPARAM(188 - input.left, 222 - input.top));
+    SendMessageW(selector, WM_MOUSEMOVE, 0, MAKELPARAM(325 - input.left, 290 - input.top));
+    struct OutlineProbe { HWND owner; int visible = 0; bool roundedTop = false; } outline{selector};
+    EnumWindows([](HWND edge, LPARAM payload) -> BOOL {
+        auto& probe = *reinterpret_cast<OutlineProbe*>(payload);
+        wchar_t name[64]{};
+        if (GetWindow(edge, GW_OWNER) != probe.owner || !IsWindowVisible(edge) ||
+            !GetClassNameW(edge, name, int(std::size(name))) || wcscmp(name, L"Vyriz.LightCapture.Edge")) return TRUE;
+        ++probe.visible;
+        RECT bounds{};
+        GetWindowRect(edge, &bounds);
+        if (bounds.top == 222) {
+            const auto region = CreateRectRgn(0, 0, 0, 0);
+            if (region) {
+                probe.roundedTop = GetWindowRgn(edge, region) > NULLREGION &&
+                    !PtInRegion(region, 0, 0) && PtInRegion(region, 3, 0) &&
+                    !PtInRegion(region, bounds.right - bounds.left - 1, 0);
+                DeleteObject(region);
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&outline));
+    Check(outline.visible == 4 && outline.roundedTop, "round the live capture outline while preserving its four strips");
+    SendMessageW(selector, WM_KEYDOWN, VK_ESCAPE, 0);
+    Check(Wait([&] { return !IsWindow(selector); }), "close the outline test selection");
+    selector = Select(tray, Light);
     const auto sequence = GetClipboardSequenceNumber();
     background = RGB(255, 0, 0);
     RedrawWindow(target, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
@@ -384,7 +412,7 @@ int wmain(int argc, wchar_t** argv) {
         return ok;
     }), "copy the marked video frame as an image");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto profilesSettings = Window(L"#32770", L"Settings · Vyriz 4.18.0");
+    const auto profilesSettings = Window(L"#32770", L"Settings · Vyriz 4.18.1");
     Check(profilesSettings != nullptr, "open settings to compare profiles");
     PostMessageW(profilesSettings, WM_COMMAND, IDC_ADVANCED, 0);
     const auto advanced = Window(L"#32770", L"Advanced settings");
@@ -435,7 +463,7 @@ int wmain(int argc, wchar_t** argv) {
     tray = Launch(argv[1]);
     Check(CountFiles(recovery, L"*.vpart") == 0, "clean an unfinished recovery file at startup");
     PostMessageW(tray, TrayMessage, 0, WM_LBUTTONDBLCLK);
-    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.18.0");
+    const auto settings = Window(L"#32770", L"Settings · Vyriz 4.18.1");
     Check(settings != nullptr, "open settings");
     PostMessageW(settings, WM_COMMAND, IDC_OPEN_SAVE_QUEUE, 0);
     auto queue = Window(L"#32770", L"Unsaved screenshots");

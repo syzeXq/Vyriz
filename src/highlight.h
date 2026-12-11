@@ -8,11 +8,15 @@ struct HighlightOptions {
     int borderOpacity = 100, fillOpacity = 16;
 };
 
+// A three-pixel radius keeps the capture outline subtle at any display scale.
+HRGN CreateSelectionShape(RECT pixels);
+
 class HighlightPainter {
 public:
     explicit HighlightPainter(const HighlightOptions& options) : options_(options) {}
     void draw(HDC dc, RECT area);
 private:
+    void drawClipped(HDC dc, RECT area);
     HighlightOptions options_;
     Image fill_, horizontal_, vertical_;
 };

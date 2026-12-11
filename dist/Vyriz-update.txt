@@ -1,8 +1,8 @@
 VYRIZ-UPDATE-1
-4.18.0
-x86 @app Vyriz-x86.exe 1257984 d69e6af0261b257eb25ccae0e071d236e93cef5cf2b662a92130d8731992c912
+4.18.1
+x86 @app Vyriz-x86.exe 1259008 23768f3d276aa3062c5fb03f53ac62477effda06a621fb0f95f2ee0fc2ccbfc8
 x86 recorder-x86.exe recorder-x86.exe 3763214 4aa7b3d902dde827c0d05aba190e4e156b5e0e1f8c10785e13d48409c703333d
-x64 @app Vyriz-x64.exe 1160192 4cf189e6a6b8f9a02592dc7ab1d6fcbf0eed76a806b099cf79e0bacfcc05fcad
+x64 @app Vyriz-x64.exe 1161216 5c7fa03d1c2019beeb9030ec85d2dce6d8d71689106cd4ec0170132c21064147
 x64 recorder-x64.exe recorder-x64.exe 3833344 be9a70e4127ef1cc346e14f1fd06c42d8b029703b3f5a2a9272c9c588aec12d0
 
-Pause and resume screen recordings with Ctrl+Alt+P, test your microphone, cycle overlapping layers, refine selection coordinates, copy a framed screenshot, recover multiple drafts, review sensitive text before sharing, and edit OCR table rows and columns.
+Slightly rounded corners on the capture outline for standard and lightweight selection. Captured images keep their full rectangular bounds.

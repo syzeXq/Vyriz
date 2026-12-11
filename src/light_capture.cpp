@@ -17,6 +17,7 @@ struct Selection {
     std::array<HWND, 4> edges{};
     RECT bounds{}, desktop{}, pending{};
     POINT anchor{};
+    SIZE outlineSize{};
     bool dragging = false, includeCursor = false;
     HighlightOptions colors;
     EditorResult result = EditorResult::Captured;
@@ -60,7 +61,7 @@ RECT RegionFromPointer(const Selection& state, LPARAM position) {
             std::max(x, state.anchor.x) + 1, std::max(y, state.anchor.y) + 1};
 }
 
-void ShowOutline(const Selection& state, const RECT& region) {
+void ShowOutline(Selection& state, const RECT& region) {
     if (Width(region) <= 4 || Height(region) <= 4) {
         for (const auto edge : state.edges) ShowWindow(edge, SW_HIDE);
         return;
@@ -72,12 +73,29 @@ void ShowOutline(const Selection& state, const RECT& region) {
         {region.left, region.top + line, region.left + line, region.bottom - line},
         {region.right - line, region.top + line, region.right, region.bottom - line},
     };
+    const SIZE size{Width(region), Height(region)};
+    const bool resized = size.cx != state.outlineSize.cx || size.cy != state.outlineSize.cy;
+    state.outlineSize = size;
+    const auto stripBounds = resized ? CreateRectRgn(0, 0, 0, 0) : nullptr;
     for (std::size_t i = 0; i < state.edges.size(); ++i) {
         const auto& strip = strips[i];
+        if (resized) {
+            RECT relative = region;
+            OffsetRect(&relative, -strip.left, -strip.top);
+            auto shape = stripBounds ? CreateSelectionShape(relative) : nullptr;
+            if (shape && (!SetRectRgn(stripBounds, 0, 0, Width(strip), Height(strip)) ||
+                          CombineRgn(shape, shape, stripBounds, RGN_AND) == ERROR)) {
+                DeleteObject(shape);
+                shape = nullptr;
+            }
+            // Windows owns the region after a successful call.
+            if (!SetWindowRgn(state.edges[i], shape, FALSE) && shape) DeleteObject(shape);
+        }
         SetWindowPos(state.edges[i], HWND_TOPMOST, strip.left, strip.top, Width(strip), Height(strip),
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         InvalidateRect(state.edges[i], nullptr, FALSE);
     }
+    if (stripBounds) DeleteObject(stripBounds);
 }
 
 LRESULT CALLBACK EdgeProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {

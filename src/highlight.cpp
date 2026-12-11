@@ -18,8 +18,26 @@ void Blend(HDC dc, RECT area, const Image& image, int width, int height, int opa
 }
 } // namespace
 
+HRGN CreateSelectionShape(RECT pixels) {
+    constexpr int diameter = 6;
+    if (Width(pixels) < diameter || Height(pixels) < diameter)
+        return CreateRectRgnIndirect(&pixels);
+    return CreateRoundRectRgn(pixels.left, pixels.top, pixels.right, pixels.bottom, diameter, diameter);
+}
+
 void HighlightPainter::draw(HDC dc, RECT area) {
     if (IsRectEmpty(&area)) return;
+    POINT corners[]{{area.left, area.top}, {area.right, area.bottom}};
+    if (!LPtoDP(dc, corners, 2)) { drawClipped(dc, area); return; }
+    const auto shape = CreateSelectionShape({corners[0].x, corners[0].y, corners[1].x, corners[1].y});
+    const int saved = shape ? SaveDC(dc) : 0;
+    if (saved) ExtSelectClipRgn(dc, shape, RGN_AND);
+    if (shape) DeleteObject(shape);
+    drawClipped(dc, area);
+    if (saved) RestoreDC(dc, saved);
+}
+
+void HighlightPainter::drawClipped(HDC dc, RECT area) {
     if (options_.fillOpacity) {
         if (!fill_) {
             fill_ = Image::Allocate(1, 1);
