@@ -53,6 +53,8 @@ Install 4.5 once from the ZIP if you are using 4.4 or earlier. Updates after tha
 | **Ctrl + Shift + Print Screen** | Capture the virtual desktop across all displays. |
 | **Ctrl + Alt + Print Screen** | Start or finish a scrolling capture. |
 
+If Windows misses a registered **Print Screen** region shortcut, Vyriz also checks the keyboard event for this key. There is no continuous polling or typing history. If Windows opens Snipping Tool instead, turn off the Print Screen shortcut under **Settings → Accessibility → Keyboard** (Ease of Access in Windows 10), then restart Vyriz. You can also assign a different shortcut in Vyriz.
+
 The tray menu also offers **Window under pointer** to outline a window before you click, **Monitor under pointer** to capture a single display, and **Repeat last region** to capture new pixels from the previous coordinates in the current session. The window modes capture what is visible in the window bounds. Move other windows out of the way before capturing.
 
 Press **Esc** to cancel and **Tab** to hide or reveal the editor toolbar. The selection frame shows its pixel dimensions. In **Settings → Advanced**, enable the selection magnifier, include the cursor in still captures, or set a delay of 2, 5 or 10 seconds. Cancel a pending capture from the tray menu. For delayed active-window capture, Vyriz uses the window that was active when you pressed the shortcut.
