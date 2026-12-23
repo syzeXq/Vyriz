@@ -91,7 +91,7 @@ BEGIN
     LTEXT "Image host", IDC_UPLOAD_PROVIDER_LABEL, 147, 98, 100, 13
     COMBOBOX IDC_UPLOAD_PROVIDER, 254, 93, 198, 75, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP
     LTEXT "Anyone with the link can view uploaded screenshots.", IDC_UPLOAD_PUBLIC, 147, 127, 305, 33
-    LTEXT "Links and deletion options are in Tools > Recent uploads in the tray.", IDC_UPLOAD_CLIPBOARD, 147, 165, 305, 42
+    LTEXT "Links and deletion options are in Tools > Sharing > Recent uploads in the tray.", IDC_UPLOAD_CLIPBOARD, 147, 165, 305, 42
     AUTOCHECKBOX "Preview before Capture and share", IDC_UPLOAD_PREVIEW, 147, 222, 282, 17, WS_TABSTOP
     PUSHBUTTON "?", IDC_HELP_UPLOAD_PREVIEW, 435, 222, 17, 18
     PUSHBUTTON "Upload queue…", IDC_OPEN_UPLOAD_QUEUE, 147, 250, 145, 20

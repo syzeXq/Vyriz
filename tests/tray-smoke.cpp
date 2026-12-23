@@ -51,14 +51,18 @@ static void confirm(const wchar_t* title) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) return 1;
+    if (argc != 2 && argc != 3) return 1;
+    const bool uk = argc == 3;
     std::wstring folder = std::wstring(_wgetenv(L"LOCALAPPDATA")) + L"\\Kadr";
     CreateDirectoryW(folder.c_str(),nullptr);
     auto ini = folder + L"\\settings.ini";
     check(GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES,"clean settings");
     auto f = _wfopen(ini.c_str(), L"wb");
     check(f != nullptr,"create profile");
-    fputs("[Kadr]\r\nLanguage=2\r\nOnboarded=1\r\nUpdateCheck=0\r\nSave=0\r\nCopy=1\r\n", f);
+    fputs("[Kadr]\r\n", f);
+    fputs(uk ? "Language=1\r\nTrayCommand4=Lens\r\nTrayCommand5=OpenImage\r\nTrayCommand6=Compare\r\n" :
+               "Language=2\r\n", f);
+    fputs("Onboarded=1\r\nUpdateCheck=0\r\nSave=0\r\nCopy=1\r\n", f);
     fclose(f);
     STARTUPINFOW si{};
     si.cb=sizeof(si);
@@ -75,34 +79,42 @@ int wmain(int argc, wchar_t** argv) {
         return popup();
     };
     auto menu=show();
-    check(GetMenuItemCount(menu)==10,"compact top level");
+    const int offset = uk ? 3 : 0;
+    check(GetMenuItemCount(menu)==10+offset,"compact top level");
     auto shape=CreateRectRgn(0,0,0,0);
     check(GetWindowRgn(window(L"#32768"),shape)>0 && !PtInRegion(shape,0,0),"rounded tray");
     DeleteObject(shape);
-    point(menu,5);
-    auto tools=GetSubMenu(menu,5);
+    point(menu,5+offset);
+    auto tools=GetSubMenu(menu,5+offset);
     check(GetMenuItemCount(tools)==5,"five tool groups");
     point(tools,4);
     auto maintenance=GetSubMenu(tools,4);
     wchar_t label[256]{};
     GetMenuStringW(maintenance,1,label,256,MF_BYPOSITION);
-    check(std::wstring(label)==L"Print Screen для окон администратора…","Russian helper label");
+    check(std::wstring(label)==(uk ? L"Print Screen для вікон адміністратора…" : L"Print Screen для окон администратора…"),"localized helper label");
     point(maintenance,0,true);
-    confirm(L"Добавить в быстрый доступ");
+    if (uk) {
+        auto replace = popup();
+        check(GetMenuItemCount(replace)==7,"replacement list for all six pins");
+        point(replace,4);
+        mouse_event(MOUSEEVENTF_LEFTDOWN,0,0,0,0);
+        mouse_event(MOUSEEVENTF_LEFTUP,0,0,0,0);
+        Sleep(350);
+    } else confirm(L"Добавить в быстрый доступ");
     menu=show();
     check(GetMenuItemID(menu,3)==44,"status pinned");
     point(menu,3,true);
-    confirm(L"Убрать из быстрого доступа");
+    confirm(uk ? L"Вилучити зі швидкого доступу" : L"Убрать из быстрого доступа");
     menu=show();
-    check(GetMenuItemCount(menu)==10,"removed from quick access");
-    point(menu,8);
+    check(GetMenuItemCount(menu)==(uk ? 12 : 10),"removed from quick access");
+    point(menu,uk ? 10 : 8);
     mouse_event(MOUSEEVENTF_LEFTDOWN,0,0,0,0);
     mouse_event(MOUSEEVENTF_LEFTUP,0,0,0,0);
-    auto settings=window(L"#32770",L"Настройки · Vyriz 4.19.0");
+    auto settings=window(L"#32770",uk ? L"Налаштування · Vyriz 4.19.0" : L"Настройки · Vyriz 4.19.0");
     check(settings != nullptr,"opened settings");
     check(settings && IsWindowVisible(GetDlgItem(settings,IDC_RUN_ADMIN)),"administrator setting visible");
     GetDlgItemTextW(settings,IDC_RUN_ADMIN,label,256);
-    check(std::wstring(label).find(L"от администратора") != std::wstring::npos,"translated administrator setting");
+    check(std::wstring(label).find(uk ? L"від імені адміністратора" : L"от администратора") != std::wstring::npos,"translated administrator setting");
     SendDlgItemMessageW(settings,IDC_RUN_ADMIN,BM_SETCHECK,BST_CHECKED,0);
     SendMessageW(settings,WM_COMMAND,IDOK,0);
     check(GetPrivateProfileIntW(L"Kadr",L"RunAsAdmin",0,ini.c_str())==1,"save opt-in");

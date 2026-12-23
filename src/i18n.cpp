@@ -1,6 +1,8 @@
 #include "i18n.h"
 #include "resource.h"
 #include <cwchar>
+#include <string_view>
+#include <iterator>
 
 namespace {
 struct Translation { const wchar_t* en; const wchar_t* uk; const wchar_t* ru; };
@@ -118,8 +120,8 @@ constexpr Translation Entries[] = {
     {L"Choose different tray commands.", L"Виберіть різні команди для трея.", L"Выбери разные команды для трея."},
     {L"Choose folder and retry…", L"Вибрати папку й повторити…", L"Выбрать папку и повторить…"},
     {L"Choose folder…", L"Вибрати папку…", L"Выбрать папку…"},
-    {L"Choose the shortcuts placed directly in the tray menu. Keep frequently used commands there and open the grouped menus for the rest.", L"Виберіть команди, які з’являться одразу в меню трея. Залиште там найуживаніші команди, а решту відкривайте через підменю.", L"Выберите команды, которые будут сразу видны в меню трея. Оставьте там самые частые команды, а остальные открывайте через подменю."},
     {L"Choose three different tray commands.", L"Виберіть три різні команди.", L"Выберите три разные команды."},
+    {L"Choose up to six quick actions. You can also right-click a tray command to add or remove it.", L"Виберіть до шести швидких дій. Щоб додати або вилучити команду, натисніть її правою кнопкою в меню трея.", L"Выберите до шести быстрых действий. Чтобы добавить или убрать команду, нажмите на неё правой кнопкой в меню трея."},
     {L"Choose whether the region selector opens across all monitors or on one monitor. One monitor usually uses less memory. Entire desktop, Exact region and saved window-bound regions use their own bounds.", L"Виберіть, де відкривати виділення області — на всіх моніторах чи на одному. Один монітор зазвичай потребує менше пам’яті. Захоплення всього робочого столу, точної області та області у вікні використовують власні межі.", L"Выберите, где открывать выделение области — на всех мониторах или на одном. Один монитор обычно требует меньше памяти. Захват всего рабочего стола, точной области и области в окне использует собственные границы."},
     {L"Clean visible captures…", L"Очистити видимі знімки…", L"Очистить видимые снимки…"},
     {L"Clear effects", L"Прибрати ефекти", L"Убрать эффекты"},
@@ -406,7 +408,7 @@ constexpr Translation Entries[] = {
     {L"Limits how much memory the editor keeps for layers and undo. Lower values suit PCs with limited RAM but keep fewer undo steps. Raise the limit if you need to edit larger images.", L"Обмежує пам’ять редактора для шарів і скасування дій. Нижча межа підходить ПК з малою кількістю ОЗП, але зберігає менше кроків скасування. Збільште межу, якщо працюєте з великими зображеннями.", L"Ограничивает память редактора для слоёв и отмены действий. Низкий лимит подходит ПК с небольшим объёмом ОЗУ, но хранит меньше шагов отмены. Повысьте лимит, если редактируете большие изображения."},
     {L"Line", L"Лінія", L"Линия"},
     {L"Link copied to the clipboard.", L"Посилання скопійовано до буфера обміну.", L"Ссылка скопирована в буфер обмена."},
-    {L"Links and deletion options are in Tools > Recent uploads in the tray.", L"Посилання й видалення доступні в треї: Інструменти → Нещодавні завантаження.", L"Ссылки и удаление доступны в трее: Инструменты → Недавние загрузки."},
+    {L"Links and deletion options are in Tools > Sharing > Recent uploads in the tray.", L"Посилання й видалення доступні в треї: Інструменти → Публікація → Нещодавні завантаження.", L"Ссылки и удаление доступны в трее: Инструменты → Публикация → Недавние загрузки."},
     {L"Local only", L"Лише локально", L"Только локально"},
     {L"Lock layer", L"Заблокувати шар", L"Заблокировать слой"},
     {L"Locked", L"Заблоковано", L"Заблокирован"},
@@ -471,6 +473,7 @@ constexpr Translation Entries[] = {
     {L"Open Recycle Bin", L"Відкрити Кошик", L"Открыть корзину"},
     {L"Open clipboard image", L"Відкрити зображення з буфера", L"Открыть изображение из буфера"},
     {L"Open editable project…", L"Відкрити проєкт…", L"Открыть проект…"},
+    {L"Open image", L"Відкрити зображення", L"Открыть изображение"},
     {L"Open image in browser", L"Відкрити зображення в браузері", L"Открыть изображение в браузере"},
     {L"Open image…", L"Відкрити зображення…", L"Открыть изображение…"},
     {L"Open in editor", L"Відкрити в редакторі", L"Открыть в редакторе"},
@@ -853,7 +856,6 @@ constexpr Translation Entries[] = {
     {L"Vyriz — last capture", L"Vyriz — останній знімок", L"Vyriz — последний снимок"},
     {L"Vyriz — preserved capture", L"Vyriz — збережений сеанс", L"Vyriz — восстановленный сеанс"},
     {L"Vyriz — share preview", L"Vyriz — перегляд перед надсиланням", L"Vyriz — предпросмотр перед отправкой"},
-    {L"Vyriz\0", L"Vyriz\0", L"Vyriz\0"},
     {L"Vyriz_%04u-%02u-%02u_%02u-%02u-%02u-%03u", L"Vyriz_%04u-%02u-%02u_%02u-%02u-%02u-%03u", L"Vyriz_%04u-%02u-%02u_%02u-%02u-%02u-%03u"},
     {L"Waiting for the clipboard.", L"Очікування буфера обміну.", L"Ожидание буфера обмена."},
     {L"Welcome to Vyriz", L"Вітаємо в Vyriz", L"Добро пожаловать в Vyriz"},
@@ -879,6 +881,11 @@ constexpr Translation Entries[] = {
     {L"” already belongs to ", L"» уже призначено команді ", L"» уже назначено команде "},
     {L"” is assigned more than once.", L"» призначено кілька разів.", L"» указано несколько раз."},
 };
+static_assert([] {
+    for (std::size_t i = 1; i < std::size(Entries); ++i)
+        if (std::wstring_view(Entries[i-1].en) >= Entries[i].en) return false;
+    return true;
+}(), "Keep translation keys sorted and unique for Tr()");
 struct Label {int dialog; int control; const wchar_t* english;};
 constexpr Label Labels[] = {
     {IDD_TEXT, 0, L"Screenshot text"},
@@ -907,7 +914,7 @@ constexpr Label Labels[] = {
     {IDD_SETTINGS, IDC_UPLOAD_PUBLIC, L"Anyone with the link can view uploaded screenshots."},
     {IDD_SETTINGS, IDC_OPEN_SAVE_QUEUE, L"Save queue…"},
     {IDD_SETTINGS, IDC_OPEN_UPLOAD_QUEUE, L"Upload queue…"},
-    {IDD_SETTINGS, IDC_UPLOAD_CLIPBOARD, L"Links and deletion options are in Tools > Recent uploads in the tray."},
+    {IDD_SETTINGS, IDC_UPLOAD_CLIPBOARD, L"Links and deletion options are in Tools > Sharing > Recent uploads in the tray."},
     {IDD_SETTINGS, IDC_SETTINGS_LANGUAGE_LABEL, L"Interface language"},
     {IDD_SETTINGS, IDC_SETTINGS_FONT_LABEL, L"Settings font"},
     {IDD_SETTINGS, IDC_SETTINGS_FONT_INSTALLED, L"Installed…"},

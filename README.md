@@ -12,6 +12,10 @@ Vyriz is a portable screenshot tool and annotation editor for Windows 10 and 11.
 
 ## Getting started
 
+**Quick access.** Right-click a command in a tray submenu and select **Add to quick access**. Right-click a pinned item to remove it. When all six slots are occupied, choose which command to replace. The change is saved immediately. Recent files and temporary commands are excluded.
+
+**Administrator rights.** In **Settings → Capture**, enable **Run as administrator on next launch**, save, exit via the tray and open Vyriz again. This applies to the whole app, including Windows startup. When Windows asks for approval, cancelling starts Vyriz normally. To return to normal privileges, uncheck the option and restart. For Print Screen alone use **Tools → Maintenance → Print Screen for admin windows…**.
+
 1. Extract `Vyriz-4.19.0.zip` and run `Vyriz-x64.exe` on 64-bit Windows 10 or 11. Use `Vyriz-x86.exe` on 32-bit Windows 10.
 2. Choose a language and theme. The first-run defaults are English and Dark. Use those settings or open the settings dialog to customize them.
 3. Find Vyriz by the clock, including under the Windows tray overflow arrow. Right-click for capture, recording, OCR, recent captures and settings. More options are under **Capture modes** and **Tools**.
@@ -42,13 +46,13 @@ In the tray, open **Recent captures → Capture history** to search, preview and
 
 ## Share screenshots by link
 
-**Ctrl + Alt + U** captures and shares one region. Choose **Tools → Preview and share** to review or redact it before uploading. Enable this mode for the hotkey under **Settings → Upload**. For automatic uploads, use **Settings → Upload** and select **BasePic** or **Kappa**. BasePic is the default. Both hosts are free and require no account or API key. Vyriz checks that each link serves a browser-viewable PNG or JPEG before copying it. Uploads run in the background and are off by default. Anyone with the resulting link can open the image. Use **Tray → Tools → Recent uploads** to open, copy or delete the last 20 uploads across restarts. If an upload fails, choose **Tools → Retry last upload** to retry with either host.
+**Ctrl + Alt + U** captures and shares one region. Choose **Tools → Sharing → Preview and share** to review or redact it before uploading. Enable this mode for the hotkey under **Settings → Upload**. For automatic uploads, use **Settings → Upload** and select **BasePic** or **Kappa**. BasePic is the default. Both hosts are free and require no account or API key. Vyriz checks that each link serves a browser-viewable PNG or JPEG before copying it. Uploads run in the background and are off by default. Anyone with the resulting link can open the image. Use **Tray → Tools → Sharing → Recent uploads** to open, copy or delete the last 20 uploads across restarts. If an upload fails, choose **Tools → Sharing → Retry last upload** to retry with either host.
 
-Choose **Tray → Tools → Search region with Google Lens** to select and search an image. Vyriz uploads the selected region to the selected image host, then opens Google Lens in your browser. You can also search an existing image from **Recent uploads**.
+Choose **Tray → Tools → Text and search → Search region with Google Lens** to select and search an image. Vyriz uploads the selected region to the selected image host, then opens Google Lens in your browser. You can also search an existing image from **Recent uploads**.
 
 ## Updates
 
-Choose **Tools → Check for updates** in the tray. The update dialog shows the release notes and the download progress. Use **Settings → Updates** to control startup checks, automatic installation and post-update notes. **Save** applies settings and leaves the window open. **Autosave settings** saves changes when switching sections, closing settings or restarting for an update. With autosave off, unsaved edits trigger a choice to save, discard or wait. Vyriz downloads only changed app files and keeps a rollback copy until the new version starts.
+Choose **Tools → Maintenance → Check for updates** in the tray. The update dialog shows the release notes and the download progress. Use **Settings → Updates** to control startup checks, automatic installation and post-update notes. **Save** applies settings and leaves the window open. **Autosave settings** saves changes when switching sections, closing settings or restarting for an update. With autosave off, unsaved edits trigger a choice to save, discard or wait. Vyriz downloads only changed app files and keeps a rollback copy until the new version starts.
 
 If you are running 4.4 or earlier, extract the 4.5 ZIP once to get the built-in updater.
 

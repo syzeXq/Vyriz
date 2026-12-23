@@ -4665,7 +4665,7 @@ bool ShowSettingHelp(HWND window, int id) {
         {IDC_HELP_SCROLL, L"Detect fixed scrolling edges",
          L"Tries to remove repeated headers and toolbars from a scrolling capture. If a page moves or detection misses the edges, use the manual trim settings and scroll in smaller steps."},
         {IDC_HELP_TRAY, L"Tray commands…",
-         L"Choose the shortcuts placed directly in the tray menu. Keep frequently used commands there and open the grouped menus for the rest."},
+         L"Choose up to six quick actions. You can also right-click a tray command to add or remove it."},
     };
     const auto topic = std::find_if(std::begin(topics), std::end(topics), [id](const auto& entry) {
         return entry.id == id;
