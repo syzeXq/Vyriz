@@ -1,12 +1,14 @@
 VYRIZ-UPDATE-1
-4.18.3
-x86 @app Vyriz-x86.exe 1293312 c07db0494c7f48335cf5f5237c64c023fc300046c85022fd5c21288dadcb2cfb
+4.19.0
+x86 @app Vyriz-x86.exe 1300992 34388642515f726c73b3d3879519afa2d39e0a0e1e2559a53ee5d87331eddf1b
 x86 recorder-x86.exe recorder-x86.exe 3763214 4aa7b3d902dde827c0d05aba190e4e156b5e0e1f8c10785e13d48409c703333d
-x64 @app Vyriz-x64.exe 1188864 0ca864f588d82c561772f899f9cba14b390f323d70790fde2471c82c2f10d9ef
+x64 @app Vyriz-x64.exe 1197056 ab110f2b3828d3950e0c26bf98572594e80144273603248d858d6f7f8203d244
 x64 recorder-x64.exe recorder-x64.exe 3833344 be9a70e4127ef1cc346e14f1fd06c42d8b029703b3f5a2a9272c9c588aec12d0
 
-Print Screen in administrator windows and immediate Apply
+A lighter tray menu and optional administrator startup
 
-- Right-click Vyriz in the tray, open Tools and choose Print Screen for admin windows. Approve the Windows prompt once per session. In compact mode open All commands first.
-- Only a separate Print Screen helper requests elevation. Use an unmodified Print Screen region shortcut. The helper exits with Vyriz and can be disabled from Tools. Secure desktop prompts and protected content remain excluded.
-- Apply in Toolbar buttons and Advanced settings now saves that section immediately. Other unsaved edits stay in their own dialogs. Cancelling the parent no longer discards an applied toolbar.
+- Tools now groups commands into Images and projects, Text and search, Screen recording, Sharing and Maintenance.
+- Right-click a command to pin or unpin it. Replace a shortcut when all six quick access slots are in use. Changes are saved immediately.
+- Rounded app windows, tray menus and selection highlights. Full-screen overlays and captured image bounds remain rectangular.
+- Settings > Capture now offers administrator launch. It is off by default. Save, exit and reopen Vyriz to change privileges. Cancelling the Windows prompt starts normally.
+- Fixed Russian and Ukrainian labels, added translation checks and updated all three guides.
