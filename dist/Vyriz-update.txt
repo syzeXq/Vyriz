@@ -1,8 +1,14 @@
 VYRIZ-UPDATE-1
-4.18.1
-x86 @app Vyriz-x86.exe 1259008 23768f3d276aa3062c5fb03f53ac62477effda06a621fb0f95f2ee0fc2ccbfc8
+4.18.2
+x86 @app Vyriz-x86.exe 1288192 71a6e9fc4d77dc5ea06a71d65c7e8fbc92b36dc788bae2b7a161ed7d68fd6803
 x86 recorder-x86.exe recorder-x86.exe 3763214 4aa7b3d902dde827c0d05aba190e4e156b5e0e1f8c10785e13d48409c703333d
-x64 @app Vyriz-x64.exe 1161216 5c7fa03d1c2019beeb9030ec85d2dce6d8d71689106cd4ec0170132c21064147
+x64 @app Vyriz-x64.exe 1184768 0473557fbf6e10482031a870c1a03eb5a3f90b0ffd4f450b054d32ce6de1c48e
 x64 recorder-x64.exe recorder-x64.exe 3833344 be9a70e4127ef1cc346e14f1fd06c42d8b029703b3f5a2a9272c9c588aec12d0
 
-Slightly rounded corners on the capture outline for standard and lightweight selection. Captured images keep their full rectangular bounds.
+Print Screen reliability in CMD, PowerShell and other apps
+
+- Added an event-driven fallback for registered, unmodified Print Screen region shortcuts when Windows misses the normal hotkey notification.
+- Preserved shortcut modifiers and disabled the fallback during shortcut recording. No keyboard polling or typing history.
+- Added Windows console tests and troubleshooting tips in English, Russian and Ukrainian.
+
+If Snipping Tool owns Print Screen, turn off its shortcut in Windows keyboard accessibility settings and restart Vyriz.
