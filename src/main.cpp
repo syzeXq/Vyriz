@@ -746,6 +746,8 @@ public:
     int run();
     void updateLaunched(std::wstring notes, bool restored);
     static App* active;
+    bool applyToolbar(HWND owner, const std::wstring& toolbar);
+    bool applyAdvanced(HWND owner, const Settings& draft);
 
 private:
     HINSTANCE instance_ = nullptr;
@@ -895,6 +897,7 @@ private:
     Settings readSettingsDraft(HWND window, int& invalid) const;
     bool settingsChanged(HWND window) const;
     bool saveSettingsWindow(HWND window, bool showErrors = true);
+    bool saveSection(HWND owner, const Settings& candidate);
     void highlightHotkey(HWND window, int action, bool focus);
     bool finishSettingsEdits(bool restarting);
     void navigateSettings(HWND window, int page);
@@ -4696,6 +4699,40 @@ INT_PTR CALLBACK WelcomeProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     return choice->dialog.handle(window, message, wparam, lparam);
 }
 
+bool App::saveSection(HWND owner, const Settings& candidate) {
+    if (IsEditorOpen() || IsLightCaptureOpen()) {
+        if (IsLightCaptureOpen()) FocusLightCapture();
+        else FocusEditor();
+        return false;
+    }
+    if (SettingsText(candidate) == SettingsText(settings_)) return true;
+    std::wstring problem;
+    const bool saved = applySettings(candidate, problem);
+    if (!problem.empty()) MessageBoxW(owner, problem.c_str(), Title, MB_OK | MB_ICONWARNING);
+    return saved;
+}
+
+bool App::applyToolbar(HWND owner, const std::wstring& toolbar) {
+    auto candidate = settings_;
+    candidate.advanced.toolbar = toolbar;
+    if (!saveSection(owner, candidate)) return false;
+    // Cancel in the parent must not undo a toolbar already applied.
+    advancedDraft_.toolbar = toolbar;
+    return true;
+}
+
+bool App::applyAdvanced(HWND owner, const Settings& draft) {
+    auto candidate = settings_;
+    candidate.advanced = draft.advanced;
+    // Highlight and unrelated shortcuts belong to the outer dialog.
+    candidate.advanced.highlight = settings_.advanced.highlight;
+    for (auto action : {Action::PickWindow, Action::Monitor, Action::Repeat, Action::Record}) {
+        const auto i = static_cast<int>(action);
+        candidate.keys[i] = draft.keys[i];
+    }
+    return saveSection(owner, candidate);
+}
+
 struct AdvancedDraft {
     Settings settings;
     Appearance appearance;
@@ -4968,6 +5005,7 @@ INT_PTR CALLBACK ToolbarProc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 draft->value += std::to_wstring(item);
             }
             if (draft->value.empty()) draft->value = L"-";
+            if (!App::active->applyToolbar(window, draft->value)) return TRUE;
             EndDialog(window, IDOK);
             return TRUE;
         case IDCANCEL: EndDialog(window, IDCANCEL); return TRUE;
@@ -5075,6 +5113,7 @@ INT_PTR CALLBACK AdvancedProc(HWND window, UINT message, WPARAM wparam, LPARAM l
                 const int i = static_cast<int>(action);
                 draft->settings.keys[i] = Trim(DialogText(window, Actions[i].control));
             }
+            if (!App::active->applyAdvanced(window, draft->settings)) return TRUE;
             EndDialog(window, IDOK);
             return TRUE;
         }
@@ -5941,6 +5980,8 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
                                 reinterpret_cast<LPARAM>(&draft)) == IDOK) {
                 app->advancedDraft_ = std::move(draft.settings.advanced);
                 app->advancedKeysDraft_ = std::move(draft.settings.keys);
+                SetDlgItemTextW(window, IDC_SETTINGS_STATUS,
+                    Tr(app->settingsChanged(window) ? L"Unsaved changes" : L"Settings saved"));
             }
             return TRUE;
         }
