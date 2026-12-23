@@ -1,4 +1,4 @@
-# Vyriz 4.18.3 user guide
+# Vyriz 4.19.0 user guide
 
 ## Install and set up
 

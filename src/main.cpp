@@ -4,6 +4,7 @@
 #include "recording.h"
 #include "hotkey.h"
 #include "admin_print.h"
+#include "window_corners.h"
 #include "editor.h"
 #include "resource.h"
 #include "stitch.h"
@@ -118,19 +119,40 @@ constexpr ActionInfo Actions[]{
 };
 static_assert(std::size(Actions) == static_cast<int>(Action::Count));
 
-using TrayCommands = std::array<Action, 6>;
-constexpr TrayCommands DefaultTrayCommands{
-    Action::Inline, Action::Record, Action::ReadText, Action::Count, Action::Count, Action::Count
+// Keep menu IDs separate from hotkey actions. Persist stable names, never IDs.
+constexpr int projectItem = 38, compareItem = 39, importItem = 40, exportItem = 41, diagnosticItem = 42;
+constexpr int statusItem = 44, videoSettingsItem = 46, updateItem = 50, uploadSettingsItem = 53;
+constexpr int uploadQueueItem = 57, videoTrimItem = 58, microphoneItem = 69, adminPrintItem = 74;
+struct TrayTool { int id; const wchar_t* title; const wchar_t* key; };
+constexpr TrayTool TrayTools[]{
+    {projectItem, L"Open editable project…", L"Project"},
+    {compareItem, L"Compare images…", L"Compare"},
+    {importItem, L"Import settings…", L"ImportSettings"},
+    {exportItem, L"Export settings…", L"ExportSettings"},
+    {diagnosticItem, L"Save local diagnostic report…", L"Diagnostics"},
+    {statusItem, L"Capture status", L"CaptureStatus"},
+    {videoSettingsItem, L"Recording settings", L"VideoSettings"},
+    {videoTrimItem, L"Trim recording…", L"VideoTrim"},
+    {microphoneItem, L"Test microphone…", L"MicTest"},
+    {updateItem, L"Check for updates…", L"UpdateCheckTool"},
+    {uploadSettingsItem, L"Upload settings…", L"UploadSettings"},
+    {uploadQueueItem, L"Upload queue…", L"UploadQueue"},
+    {adminPrintItem, L"Print Screen for admin windows…", L"AdminPrint"}
 };
+constexpr int Command(Action a) { return int(a) + 1; }
+static_assert(Command(Action::Count) <= projectItem);
+using TrayCommands = std::array<int, 6>;
+constexpr TrayCommands DefaultTrayCommands{Command(Action::Inline), Command(Action::Record), Command(Action::ReadText)};
+
+const wchar_t* TrayKey(int id) {
+    if (id > 0 && id <= int(Action::Count)) return Actions[id - 1].setting;
+    for (const auto& tool : TrayTools) if (tool.id == id) return tool.key;
+    return L"-";
+}
 
 bool ValidTrayCommands(const TrayCommands& commands) {
-    std::array<bool, std::size(Actions)> seen{};
-    for (const auto command : commands) {
-        if (command == Action::Count) continue;
-        const auto index = static_cast<std::size_t>(command);
-        if (seen[index]) return false;
-        seen[index] = true;
-    }
+    for (auto i = commands.begin(); i != commands.end(); ++i)
+        if (*i && (*TrayKey(*i) == L'-' || std::find(commands.begin(), i, *i) != i)) return false;
     return true;
 }
 
@@ -213,7 +235,7 @@ struct Settings {
     MonitorScope monitorScope = MonitorScope::Desktop;
     bool right = true;
     bool notify = false;
-    bool startup = false;
+    bool startup = false, runAsAdmin = false;
     Language language = Language::English;
     std::wstring folder;
     ExportOptions output;
@@ -734,6 +756,7 @@ constexpr int OpenCapturesFolder = 61, ShowLastVideo = 48, ShowLastScreenshot = 
 constexpr int RecentBase = 1000, RecentCommands = 6;
 struct TrayPopup {
     TrayMenu menu;
+    int contextId = 0;
     HMENU history = nullptr;
     bool loaded = false;
     std::vector<std::wstring> recent;
@@ -1097,6 +1120,7 @@ Settings App::loadSettings(const std::wstring& path) const {
     candidate.monitorScope = static_cast<MonitorScope>(ReadNumber(setting(L"MonitorScope", L""), 0, 0, 3));
     candidate.right = setting(L"RightButton", L"1") == L"1";
     candidate.notify = setting(L"Notifications", L"0") == L"1";
+    candidate.runAsAdmin = setting(L"RunAsAdmin", L"0") == L"1";
     candidate.startup = setting(L"Startup", L"0") == L"1";
     candidate.updates.check = setting(L"UpdateCheck", L"1") == L"1";
     candidate.updates.automatic = candidate.updates.check && setting(L"UpdateAutomatic", L"0") == L"1";
@@ -1106,11 +1130,12 @@ Settings App::loadSettings(const std::wstring& path) const {
     for (std::size_t i = 0; i < candidate.trayCommands.size(); ++i) {
         const auto key = L"TrayCommand" + std::to_wstring(i + 1);
         const auto token = setting(key.c_str(), L"");
-        if (token == L"-") candidate.trayCommands[i] = Action::Count;
+        if (token == L"-") candidate.trayCommands[i] = 0;
         else {
             const auto choice = std::find_if(std::begin(Actions), std::end(Actions),
                 [&](const auto& action) { return token == action.setting; });
-            if (choice != std::end(Actions)) candidate.trayCommands[i] = static_cast<Action>(choice - std::begin(Actions));
+            if (choice != std::end(Actions)) candidate.trayCommands[i] = int(choice - std::begin(Actions)) + 1;
+            for (const auto& tool : TrayTools) if (token == tool.key) candidate.trayCommands[i] = tool.id;
         }
     }
     if (!ValidTrayCommands(candidate.trayCommands)) candidate.trayCommands = DefaultTrayCommands;
@@ -1267,6 +1292,7 @@ std::wstring SettingsText(const Settings& settings) {
     add(L"MonitorScope", std::to_wstring(static_cast<int>(settings.monitorScope)));
     add(L"RightButton", settings.right ? L"1" : L"0");
     add(L"Notifications", settings.notify ? L"1" : L"0");
+    add(L"RunAsAdmin", settings.runAsAdmin ? L"1" : L"0");
     add(L"Startup", settings.startup ? L"1" : L"0");
     add(L"UpdateCheck", settings.updates.check ? L"1" : L"0");
     add(L"UpdateAutomatic", settings.updates.automatic ? L"1" : L"0");
@@ -1277,7 +1303,7 @@ std::wstring SettingsText(const Settings& settings) {
     for (std::size_t i = 0; i < settings.trayCommands.size(); ++i) {
         const auto command = settings.trayCommands[i];
         add((L"TrayCommand" + std::to_wstring(i + 1)).c_str(),
-            command == Action::Count ? L"-" : Actions[static_cast<int>(command)].setting);
+            TrayKey(command));
     }
     add(L"Folder", settings.folder);
     add(L"ImageFormat", ImageFormats[static_cast<int>(settings.output.format)].name);
@@ -3839,6 +3865,7 @@ void App::settingsTransfer(bool save) {
         return;
     }
     auto selected = loadSettings(path);
+    selected.runAsAdmin = settings_.runAsAdmin;
     selected.upload = settings_.upload;
     selected.lensNoticeAccepted = settings_.lensNoticeAccepted;
     selected.uploadProvider = settings_.uploadProvider;
@@ -4142,20 +4169,27 @@ void App::openDropWindow() {
 
 void App::editTrayCommands(HWND owner) {
     std::vector<std::wstring> choices{L"No command"};
-    for (const auto& action : Actions) choices.emplace_back(action.title);
+    std::vector<int> ids{0};
+    for (const auto& action : Actions) {
+        choices.emplace_back(action.title);
+        ids.push_back(int(ids.size()));
+    }
+    for (const auto& tool : TrayTools) {
+        choices.emplace_back(tool.title);
+        ids.push_back(tool.id);
+    }
     const wchar_t* slots[]{L"First command", L"Second command", L"Third command",
                           L"Fourth command", L"Fifth command", L"Sixth command"};
     std::vector<InputField> fields;
     for (std::size_t i = 0; i < trayCommandsDraft_.size(); ++i) {
         const auto command = trayCommandsDraft_[i];
-        fields.push_back({slots[i], std::to_wstring(command == Action::Count ? 0 : static_cast<int>(command) + 1), choices});
+        fields.push_back({slots[i], std::to_wstring(std::find(ids.begin(), ids.end(), command) - ids.begin()), choices});
     }
     fields.push_back({L"Tray layout", compactTrayDraft_ ? L"1" : L"0", {L"Standard", L"Pinned commands first"}});
     while (EditFields(owner, appearanceDraft_, L"Tray commands", fields)) {
         TrayCommands commands;
         for (std::size_t i = 0; i < commands.size(); ++i) {
-            const int index = FieldNumber(fields[i].value, 0, static_cast<int>(Action::Count), 0);
-            commands[i] = index ? static_cast<Action>(index - 1) : Action::Count;
+            commands[i] = ids[FieldNumber(fields[i].value, 0, int(ids.size()) - 1, 0)];
         }
         if (!ValidTrayCommands(commands)) {
             MessageBoxW(owner, Tr(L"Choose different tray commands."), Title, MB_OK | MB_ICONINFORMATION);
@@ -4265,13 +4299,11 @@ void App::menu() {
     const HMENU root = popup.menu.root();
     if (!root) return;
     constexpr int settingsItem = 60, exitItem = 62, finishItem = 63, cancelItem = 64;
-    constexpr int undoItem = 65, resumeItem = 66, delayItem = 37, projectItem = 38, compareItem = 39;
-    constexpr int importItem = 40, exportItem = 41, diagnosticItem = 42;
-    constexpr int statusItem = 44, retryItem = 45, videoSettingsItem = 46, stopVideoItem = 47, updateItem = 50;
-    constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
-    constexpr int retryBasePic = 54, retryKappa = 55, discardDraftItem = 56, uploadQueueItem = 57;
-    constexpr int videoTrimItem = 58, videoMarkersItem = 59, currentSessionItem = 67, videoFolderItem = 68;
-    constexpr int microphoneItem = 69, adminPrintItem = 74;
+    constexpr int undoItem = 65, resumeItem = 66, delayItem = 76;
+    constexpr int retryItem = 45, stopVideoItem = 47;
+    constexpr int uploadBase = 80, uploadCommands = 4;
+    constexpr int retryBasePic = 54, retryKappa = 55, discardDraftItem = 56;
+    constexpr int videoMarkersItem = 59, currentSessionItem = 67, videoFolderItem = 68;
     const auto uploads = uploadHistory_;
     const auto currentRecordingFolder = recordingFolder_;
     const auto drafts = recorder_.busy() || scroll_ ? std::vector<std::wstring>{} : EditorDraftFiles();
@@ -4340,64 +4372,65 @@ void App::menu() {
         if (delayed_) add(root, delayItem, L"Cancel delayed capture");
         if (!failedSaves_.empty()) add(root, retryItem, L"Save queue…");
         if (delayed_ || !failedSaves_.empty()) separator(root);
-        const auto pinned = [&](Action item) {
-            return std::find(settings_.trayCommands.begin(), settings_.trayCommands.end(), item) != settings_.trayCommands.end();
+        const auto pinned = [&](int id) {
+            const auto& pins = settings_.trayCommands;
+            return std::find(pins.begin(), pins.end(), id) != pins.end();
         };
-        const auto favorite = [&](Action item) {
-            if (item == Action::Count) return;
-            action(root, item, item == Action::ReadText ? L"Recognize text (OCR)" : nullptr);
+        const auto tool = [&](HMENU parent, int id) {
+            if (parent != root && pinned(id)) return;
+            for (const auto& item : TrayTools) if (item.id == id) {
+                const bool helper = id == adminPrintItem;
+                add(parent, id, helper && adminPrint_.active() ? L"Disable Print Screen for admin windows" : item.title,
+                    (!helper || printScreenId_) && (id != videoTrimItem || !utility_));
+            }
         };
-        const bool compact = settings_.compactTray;
-        if (compact) {
-            for (const auto item : settings_.trayCommands) favorite(item);
-        } else favorite(settings_.trayCommands[0]);
-        const HMENU groups = compact ? submenu(root, L"All commands") : root;
-        const HMENU modes = submenu(groups, L"Capture modes");
-        for (const auto item : {Action::Quick, Action::After, Action::Window, Action::PickWindow, Action::Monitor,
-                                Action::Screen, Action::Scroll, Action::Exact, Action::Repeat,
-                                Action::Area1, Action::Area2, Action::Area3}) if (!pinned(item)) action(modes, item);
-        if (!pinned(Action::Inline)) action(modes, Action::Inline);
-        if (!pinned(Action::LightRegion)) action(modes, Action::LightRegion);
-        if (!pinned(Action::BindRegion)) action(modes, Action::BindRegion);
-        if (!compact) for (std::size_t i = 1; i < settings_.trayCommands.size(); ++i) favorite(settings_.trayCommands[i]);
-        separator(groups);
-        if (!pinned(Action::EditLast)) action(groups, Action::EditLast);
-        popup.history = submenu(groups, L"Recent captures…");
-        add(popup.history, 0, L"No recent captures", false);
-        const HMENU tools = submenu(groups, L"Tools");
-        if (!pinned(Action::OpenImage)) action(tools, Action::OpenImage);
-        add(tools, projectItem, L"Open editable project…");
-        add(tools, compareItem, L"Compare images…");
-        for (const auto item : {Action::CompareSlider, Action::PinRegion, Action::RestorePins})
-            if (!pinned(item)) action(tools, item);
-        if (!pinned(Action::RedactText)) action(tools, Action::RedactText);
-        if (!pinned(Action::Lens)) action(tools, Action::Lens);
-        if (!pinned(Action::Share)) action(tools, Action::Share);
-        const auto alternateShare = settings_.shareWithPreview ? Action::ShareNow : Action::SharePreview;
-        if (!pinned(alternateShare)) action(tools, alternateShare);
-        if (!pinned(Action::DeferShare)) action(tools, Action::DeferShare);
-        if (!drafts.empty()) {
-            if (!pinned(Action::Draft)) action(tools, Action::Draft);
-            add(tools, discardDraftItem, L"Discard newest editor draft…", !IsEditorOpen());
+        const auto available = [&](HMENU parent, Action item) {
+            if (!pinned(Command(item))) action(parent, item);
+        };
+        for (const int id : settings_.trayCommands) {
+            if (!id) continue;
+            if (id > int(Action::Count)) tool(root, id);
+            else {
+                const auto item = static_cast<Action>(id - 1);
+                action(root, item, item == Action::ReadText ? L"Recognize text (OCR)" : nullptr);
+            }
         }
+        if (GetMenuItemCount(root)) separator(root);
+        const HMENU groups = settings_.compactTray ? submenu(root, L"All commands") : root;
+        const HMENU modes = submenu(groups, L"Capture modes");
+        for (const auto item : {Action::Inline, Action::Quick, Action::After, Action::LightRegion, Action::Window,
+             Action::PickWindow, Action::Monitor, Action::Screen, Action::Scroll, Action::Exact, Action::Repeat,
+             Action::BindRegion, Action::Area1, Action::Area2, Action::Area3}) available(modes, item);
+        const HMENU tools = submenu(groups, L"Tools");
+        const HMENU images = submenu(tools, L"Images and projects");
+        for (auto item : {Action::EditLast, Action::OpenImage, Action::OpenClipboard, Action::DropImage}) available(images, item);
+        tool(images, projectItem);
+        tool(images, compareItem);
+        for (auto item : {Action::CompareSlider, Action::PinRegion, Action::RestorePins}) available(images, item);
+        if (!drafts.empty()) {
+            available(images, Action::Draft);
+            add(images, discardDraftItem, L"Discard newest editor draft…", !IsEditorOpen());
+        }
+        const HMENU text = submenu(tools, L"Text and search");
+        for (auto item : {Action::ReadText, Action::ReadTextCopy, Action::RedactText, Action::Lens}) available(text, item);
+        const HMENU video = submenu(tools, L"Screen recording");
+        for (auto item : {Action::Record, Action::RecordTrial, Action::VideoHistory}) available(video, item);
+        for (int id : {videoSettingsItem, videoTrimItem, microphoneItem}) tool(video, id);
+        const auto markers = lastVideo_ + L".markers.txt";
+        if (!lastVideo_.empty() && GetFileAttributesW(markers.c_str()) != INVALID_FILE_ATTRIBUTES)
+            add(video, videoMarkersItem, L"Go to last recording marker…");
+        const HMENU sharing = submenu(tools, L"Sharing");
+        for (auto item : {Action::Share, settings_.shareWithPreview ? Action::ShareNow : Action::SharePreview,
+                          Action::DeferShare}) available(sharing, item);
+        tool(sharing, uploadSettingsItem);
+        tool(sharing, uploadQueueItem);
         if (!failedUploads_.empty()) {
-            const auto retry = submenu(tools, L"Retry last upload");
+            const auto retry = submenu(sharing, L"Retry last upload");
             add(retry, retryBasePic, L"BasePic");
             add(retry, retryKappa, L"Kappa");
         }
-        if (!pinned(Action::OpenClipboard)) action(tools, Action::OpenClipboard);
-        if (!pinned(Action::DropImage)) action(tools, Action::DropImage);
-        if (!pinned(Action::Record)) action(tools, Action::Record);
-        if (!pinned(Action::RecordTrial)) action(tools, Action::RecordTrial);
-        if (!pinned(Action::ReadText)) action(tools, Action::ReadText, L"Recognize text (OCR)");
-        if (!pinned(Action::ReadTextCopy)) action(tools, Action::ReadTextCopy);
-        if (!pinned(Action::VideoHistory)) action(tools, Action::VideoHistory);
-        separator(tools);
-        add(tools, statusItem, L"Capture status");
-        add(tools, uploadSettingsItem, L"Upload settings…");
-        add(tools, uploadQueueItem, L"Upload queue…");
         if (!uploads.empty()) {
-            const auto uploaded = submenu(tools, L"Recent uploads");
+            const auto uploaded = submenu(sharing, L"Recent uploads");
             for (std::size_t i = 0; i < uploads.size(); ++i) {
                 const auto file = popup.menu.submenu(uploaded, uploads[i].link.c_str());
                 add(file, uploadBase + int(i) * uploadCommands, L"Copy link");
@@ -4407,19 +4440,12 @@ void App::menu() {
                 add(file, uploadBase + int(i) * uploadCommands + 2, L"Search with Google Lens");
             }
         }
-        add(tools, adminPrintItem, adminPrint_.active() ? L"Disable Print Screen for admin windows" :
-            L"Print Screen for admin windows…", printScreenId_ != 0);
-        add(tools, videoSettingsItem, L"Recording settings");
-        add(tools, videoTrimItem, L"Trim recording…", !utility_);
-        add(tools, microphoneItem, L"Test microphone…");
-        const auto markers = lastVideo_ + L".markers.txt";
-        if (!lastVideo_.empty() && GetFileAttributesW(markers.c_str()) != INVALID_FILE_ATTRIBUTES)
-            add(tools, videoMarkersItem, L"Go to last recording marker…");
         const HMENU maintenance = submenu(tools, L"Maintenance");
-        add(maintenance, exportItem, L"Export settings…");
-        add(maintenance, importItem, L"Import settings…");
-        add(maintenance, diagnosticItem, L"Save local diagnostic report…");
-        add(tools, updateItem, L"Check for updates…");
+        for (int id : {statusItem, adminPrintItem, exportItem, importItem, diagnosticItem, updateItem}) tool(maintenance, id);
+        for (int i = GetMenuItemCount(tools) - 1; i >= 0; --i)
+            if (GetMenuItemCount(GetSubMenu(tools, i)) == 0) DeleteMenu(tools, i, MF_BYPOSITION);
+        popup.history = submenu(groups, L"Recent captures…");
+        add(popup.history, 0, L"No recent captures", false);
         separator(root);
         add(root, settingsItem, L"Settings…");
     }
@@ -4430,11 +4456,52 @@ void App::menu() {
     if (scroll_) KillTimer(hwnd_, ScrollTimer);
     SetForegroundWindow(hwnd_);
     trayPopup_ = &popup;
-    const int choice = TrackPopupMenu(root, TPM_RIGHTBUTTON | TPM_RETURNCMD, mouse.x, mouse.y, 0, hwnd_, nullptr);
+    const int choice = TrackPopupMenu(root, TPM_RETURNCMD, mouse.x, mouse.y, 0, hwnd_, nullptr);
     trayPopup_ = nullptr;
     PostMessageW(hwnd_, WM_NULL, 0, 0);
     if (scroll_ && !scroll_->paused && choice != finishItem && choice != cancelItem && choice != exitItem && choice != undoItem)
         SetTimer(hwnd_, ScrollTimer, 220, nullptr);
+    if (popup.contextId) {
+        auto pins = settings_.trayCommands;
+        auto slot = std::find(pins.begin(), pins.end(), popup.contextId);
+        const bool remove = slot != pins.end();
+        if (!remove) slot = std::find(pins.begin(), pins.end(), 0);
+        TrayPopup context(settings_.appearance);
+        const auto menu = context.menu.root();
+        if (!menu) return;
+        if (slot == pins.end()) {
+            context.menu.add(menu, 0, Tr(L"Replace a quick action"), false);
+            for (size_t i = 0; i < pins.size(); ++i) {
+                if (pins[i] <= int(Action::Count)) context.menu.add(menu, UINT(i+1), Tr(Actions[pins[i]-1].title));
+                else for (const auto& item : TrayTools) if (item.id == pins[i]) context.menu.add(menu, UINT(i+1), Tr(item.title));
+            }
+        } else context.menu.add(menu, UINT(slot - pins.begin() + 1),
+            Tr(remove ? L"Remove from quick access" : L"Add to quick access"));
+        GetCursorPos(&mouse);
+        trayPopup_ = &context;
+        const UINT result = TrackPopupMenu(menu, TPM_RETURNCMD, mouse.x, mouse.y, 0, hwnd_, nullptr);
+        trayPopup_ = nullptr;
+        if (result && result <= pins.size()) {
+            const auto before = pins;
+            pins[result-1] = remove ? 0 : popup.contextId;
+            auto changed = settings_;
+            changed.trayCommands = pins;
+            if (!ValidTrayCommands(pins) || !writeSettings(changed))
+                report(Tr(L"Could not write settings to LocalAppData."), true);
+            else {
+                settings_.trayCommands = pins;
+                if (settingsWindow_) {
+                    if (trayCommandsDraft_ == before) trayCommandsDraft_ = pins;
+                    else {
+                        auto& draft = trayCommandsDraft_;
+                        for (auto& id : draft) if (id == popup.contextId) id = 0;
+                        if (!remove) draft[result-1] = popup.contextId;
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (choice >= 1 && choice <= static_cast<int>(Action::Count)) {
         if (foreground && foreground != hwnd_) SetForegroundWindow(foreground);
         DwmFlush();
@@ -4536,7 +4603,7 @@ void App::menu() {
 
 constexpr int CaptureFields[] = {
     IDC_SECTION_OUTPUT, IDC_COPY, IDC_SAVE, IDC_LABEL_FOLDER, IDC_FOLDER, IDC_BROWSE, IDC_OPEN_SAVE_QUEUE,
-    IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP, IDC_HELP_RIGHT_DRAG,
+    IDC_SECTION_BEHAVIOR, IDC_RIGHT, IDC_NOTIFY, IDC_STARTUP, IDC_RUN_ADMIN, IDC_HELP_ADMIN, IDC_HELP_RIGHT_DRAG,
 };
 constexpr int HotkeyFields[] = {
     IDC_SECTION_KEYS, IDC_LABEL_INLINE, IDC_INLINE, IDC_LABEL_QUICK, IDC_QUICK, IDC_LABEL_EDITOR, IDC_EDITOR,
@@ -4577,6 +4644,8 @@ bool ShowSettingHelp(HWND window, int id) {
     } topics[] = {
         {IDC_HELP_AUTOSAVE, L"Autosave settings",
          L"Applies valid changes when you switch settings pages, close settings or let an update restart Vyriz. Turn it off if you prefer to review changes and press Save yourself."},
+        {IDC_HELP_ADMIN, L"Run as administrator on next launch",
+         L"Windows will ask for approval at launch. This gives all of Vyriz administrator rights. Cancel the prompt for a normal launch. For Print Screen alone, use the helper in Tools."},
         {IDC_HELP_RIGHT_DRAG, L"Right-drag to capture the region",
          L"With this enabled, drag with the right mouse button to capture and use the left button to draw. With it off, select the Region tool to capture with the left button."},
         {IDC_HELP_IMPORT, L"Import size",
@@ -5638,6 +5707,7 @@ Settings App::readSettingsDraft(HWND window, int& invalid) const {
     update.monitorScope = static_cast<MonitorScope>(ReadCombo(window, IDC_MONITOR_SCOPE, int(std::size(MonitorScopes))));
     update.right = IsDlgButtonChecked(window, IDC_RIGHT) == BST_CHECKED;
     update.notify = IsDlgButtonChecked(window, IDC_NOTIFY) == BST_CHECKED;
+    update.runAsAdmin = IsDlgButtonChecked(window, IDC_RUN_ADMIN) == BST_CHECKED;
     update.startup = IsDlgButtonChecked(window, IDC_STARTUP) == BST_CHECKED;
     update.folder = Trim(DialogText(window, IDC_FOLDER));
     update.keys = advancedKeysDraft_;
@@ -5804,6 +5874,7 @@ INT_PTR CALLBACK App::SettingsProc(HWND window, UINT message, WPARAM wparam, LPA
         SendDlgItemMessageW(window, IDC_MONITOR_SCOPE, CB_SETCURSEL, static_cast<WPARAM>(settings.monitorScope), 0);
         CheckDlgButton(window, IDC_RIGHT, settings.right ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_NOTIFY, settings.notify ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_RUN_ADMIN, settings.runAsAdmin ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_STARTUP, settings.startup ? BST_CHECKED : BST_UNCHECKED);
         SendDlgItemMessageW(window, IDC_FOLDER, EM_SETLIMITTEXT, MAX_PATH - 20, 0);
         SetDlgItemTextW(window, IDC_FOLDER, settings.folder.c_str());
@@ -6172,6 +6243,15 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
     case WM_APP + 3:
         showSettings();
         return 0;
+    case WM_MENURBUTTONUP:
+        if (trayPopup_ && !scroll_ && !recorder_.busy()) {
+            const int id = GetMenuItemID(reinterpret_cast<HMENU>(lparam), int(wparam));
+            if (*TrayKey(id) != L'-') {
+                trayPopup_->contextId = id;
+                EndMenu();
+            }
+        }
+        return 0;
     case WM_INITMENUPOPUP:
         if (trayPopup_ && trayPopup_->history == reinterpret_cast<HMENU>(wparam) && !trayPopup_->loaded)
             fillRecentMenu(*trayPopup_);
@@ -6354,6 +6434,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const bool restored = argc == 2 && std::wcscmp(argv[1], L"--vyriz-restored") == 0;
     const std::wstring updateSignal = updated ? argv[2] : L"";
     if (argv) LocalFree(argv);
+    // Ask Windows only on ordinary launches. Never pass user arguments or
+    // restart the update worker under a different security token.
+    if (!updated && !restored && !IsUserAnAdmin() && !FindWindowW(WindowClass, nullptr)) {
+        const auto local = KnownFolder(FOLDERID_LocalAppData);
+        const auto ini = JoinPath(JoinPath(local, LegacyProfile), L"settings.ini");
+        if (!local.empty() && GetPrivateProfileIntW(LegacyProfile, L"RunAsAdmin", 0, ini.c_str())) {
+            const auto path = ProcessPath(GetCurrentProcessId());
+            SHELLEXECUTEINFOW launch{};
+            launch.cbSize = sizeof(launch);
+            launch.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            launch.lpVerb = L"runas";
+            launch.lpFile = path.c_str();
+            launch.nShow = SW_SHOWNORMAL;
+            if (!path.empty() && ShellExecuteExW(&launch)) return 0;
+        }
+    }
+    WindowCorners corners;
     // Preserve the single-instance identity shared with older Vyriz and Kadr builds.
     HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\Kadr.Screenshot.1");
     if (!single) return 1;

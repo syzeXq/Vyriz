@@ -112,7 +112,10 @@ bool TrayMenu::draw(const DRAWITEMSTRUCT& item) const {
         if (selected) {
             RECT hover = box;
             InflateRect(&hover, -scale(3), -1);
-            fill(hover, palette_.hover);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, palette_.hover);
+            RoundRect(dc, hover.left, hover.top, hover.right, hover.bottom, scale(9), scale(9));
         }
         if (font_) SelectObject(dc, font_);
         SetBkMode(dc, TRANSPARENT);

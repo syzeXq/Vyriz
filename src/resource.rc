@@ -78,11 +78,13 @@ BEGIN
     LTEXT "Screenshots folder", IDC_LABEL_FOLDER, 147, 138, 304, 13
     EDITTEXT IDC_FOLDER, 147, 156, 202, 19, ES_AUTOHSCROLL | WS_TABSTOP
     PUSHBUTTON "Choose folder…", IDC_BROWSE, 357, 156, 95, 19
-    LTEXT "Behavior", IDC_SECTION_BEHAVIOR, 147, 194, 302, 14
-    AUTOCHECKBOX "Right-drag to capture the region", IDC_RIGHT, 147, 218, 282, 17, WS_TABSTOP
-    PUSHBUTTON "?", IDC_HELP_RIGHT_DRAG, 435, 218, 17, 18
-    AUTOCHECKBOX "Show notifications", IDC_NOTIFY, 147, 239, 305, 17, WS_TABSTOP
-    AUTOCHECKBOX "Start with Windows", IDC_STARTUP, 147, 260, 305, 17, WS_TABSTOP
+    LTEXT "Behavior", IDC_SECTION_BEHAVIOR, 147, 183, 302, 14
+    AUTOCHECKBOX "Right-drag to capture the region", IDC_RIGHT, 147, 200, 282, 17, WS_TABSTOP
+    PUSHBUTTON "?", IDC_HELP_RIGHT_DRAG, 435, 200, 17, 18
+    AUTOCHECKBOX "Show notifications", IDC_NOTIFY, 147, 220, 305, 17, WS_TABSTOP
+    AUTOCHECKBOX "Start with Windows", IDC_STARTUP, 147, 240, 305, 17, WS_TABSTOP
+    AUTOCHECKBOX "Run as administrator on next launch", IDC_RUN_ADMIN, 147, 260, 282, 17, WS_TABSTOP
+    PUSHBUTTON "?", IDC_HELP_ADMIN, 435, 260, 17, 18
 
     AUTOCHECKBOX "Automatically upload screenshots", IDC_UPLOAD, 147, 64, 282, 17, WS_GROUP | WS_TABSTOP
     PUSHBUTTON "?", IDC_HELP_UPLOAD, 435, 64, 17, 18
@@ -187,8 +189,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 4,18,3,0
-PRODUCTVERSION 4,18,3,0
+FILEVERSION 4,19,0,0
+PRODUCTVERSION 4,19,0,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -199,8 +201,8 @@ BEGIN
             VALUE "FileDescription", "Vyriz screenshot editor\0"
             VALUE "InternalName", "Vyriz\0"
             VALUE "ProductName", "Vyriz\0"
-            VALUE "ProductVersion", "4.18.3\0"
-            VALUE "FileVersion", "4.18.3\0"
+            VALUE "ProductVersion", "4.19.0\0"
+            VALUE "FileVersion", "4.19.0\0"
         END
     END
     BLOCK "VarFileInfo"
