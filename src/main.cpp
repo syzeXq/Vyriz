@@ -55,6 +55,7 @@ constexpr UINT TrayClickTimer = 2;
 constexpr UINT ClipboardTimer = 3;
 constexpr UINT DelayTimer = 4;
 constexpr UINT RecordingTimer = 5;
+constexpr UINT PrintScreenTimer = 9;
 constexpr int FinishScrollKey = 70;
 constexpr int CancelScrollKey = 71;
 constexpr int UndoScrollKey = 72;
@@ -773,6 +774,9 @@ private:
     Settings settings_;
     std::wstring settingsFile_;
     std::vector<Binding> bindings_;
+    PrintScreenFallback printScreen_;
+    int printScreenId_ = 0;
+    void configurePrintScreen(int id);
     std::optional<ScrollSession> scroll_;
     std::deque<std::unique_ptr<SaveJob>> pending_;
     std::unique_ptr<SaveJob> saving_;
@@ -1362,6 +1366,16 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
     return false;
 }
 
+void App::configurePrintScreen(int id) {
+    KillTimer(hwnd_, PrintScreenTimer);
+    printScreen_ = {};
+    if (bool(id) != bool(printScreenId_)) {
+        RAWINPUTDEVICE keyboard{1, 6, DWORD(id ? RIDEV_INPUTSINK : RIDEV_REMOVE), id ? hwnd_ : nullptr};
+        if (!RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard))) id = 0;
+    }
+    printScreenId_ = id;
+}
+
 bool App::setBindings(const std::vector<Binding>& desired, std::wstring& problem) {
     for (const auto& key : bindings_) UnregisterHotKey(hwnd_, key.id);
     bindings_.clear();
@@ -1374,6 +1388,15 @@ bool App::setBindings(const std::vector<Binding>& desired, std::wstring& problem
             problem += std::wstring(Tr(Actions[action].title)) + Tr(L" — Windows could not register this shortcut. It may be in use or reserved.");
         }
     }
+    // Only back up a registered, unmodified region shortcut. Never start
+    // uploads, recording or unattended captures from raw keyboard events.
+    int regionKey = 0;
+    for (const auto& key : bindings_) {
+        const auto action = static_cast<Action>((key.id - FirstHotkey) / KeysPerAction);
+        if (key.key == VK_SNAPSHOT && !key.mods && (action == Action::Inline || action == Action::Quick ||
+            action == Action::After || action == Action::LightRegion)) regionKey = key.id;
+    }
+    configurePrintScreen(regionKey);
     return problem.empty();
 }
 
@@ -4161,6 +4184,7 @@ void App::recordShortcut(HWND owner) {
 
     const auto previous = bindings_;
     hotkeyRecording_ = true;
+    configurePrintScreen(0);
     for (const auto& binding : bindings_) UnregisterHotKey(hwnd_, binding.id);
     bindings_.clear();
     const bool accepted = EditFields(owner, appearanceDraft_, L"Record shortcut…", fields);
@@ -6060,6 +6084,7 @@ void App::shutdown() {
     pending_.clear();
     if (clipboard_) tryClipboard();
     clipboard_.reset();
+    configurePrintScreen(0);
     for (const auto& binding : bindings_) UnregisterHotKey(hwnd_, binding.id);
     if (trayReady_) {
         NOTIFYICONDATAW icon{};
@@ -6130,7 +6155,29 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
             renderUpdate(true);
         }
         return 0;
+    case WM_INPUT: {
+        RAWINPUT packet{};
+        UINT size = sizeof(packet);
+        if (printScreenId_ && !hotkeyRecording_ && !exiting_ &&
+            GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &packet, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
+            packet.header.dwType == RIM_TYPEKEYBOARD && packet.data.keyboard.VKey == VK_SNAPSHOT) {
+            const bool modified = (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
+                GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
+            if (printScreen_.input(packet.data.keyboard, GetMessageTime(), modified) &&
+                !SetTimer(hwnd_, PrintScreenTimer, 60, nullptr)) printScreen_.pending = false;
+        }
+        break; // DefWindowProc releases foreground raw input.
+    }
     case WM_TIMER:
+        if (wparam == PrintScreenTimer) {
+            KillTimer(hwnd_, PrintScreenTimer);
+            if (printScreen_.pending && printScreenId_) {
+                printScreen_.pending = false;
+                if (!scroll_ && !IsEditorOpen() && !IsLightCaptureOpen())
+                    return this->message(WM_HOTKEY, printScreenId_, MAKELPARAM(0, VK_SNAPSHOT));
+            }
+            return 0;
+        }
         if (wparam == UpdateStartupTimer) {
             KillTimer(hwnd_, UpdateStartupTimer);
             if (!updateTask_ && updateView_ != UpdateView::Prepared && !AnotherVyrizUpdateIsRunning()) CleanVyrizUpdate();
@@ -6157,6 +6204,10 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
         return 0;
     case WM_HOTKEY:
         if (hotkeyRecording_) return 0;
+        if (printScreenId_ && (HIWORD(lparam) == VK_SNAPSHOT || wparam == UINT(printScreenId_))) {
+            if (printScreen_.pending) KillTimer(hwnd_, PrintScreenTimer);
+            printScreen_.hotkey(GetMessageTime());
+        }
         if (wparam == RecordingMarkerKey && recordingMarkerKey_) {
             start(Action::RecordingMarker);
             return 0;

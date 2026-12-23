@@ -7,3 +7,26 @@ inline constexpr std::pair<const wchar_t*, UINT> NamedHotkeys[]{
     {L"Delete", VK_DELETE}, {L"Page Up", VK_PRIOR}, {L"Page Down", VK_NEXT}, {L"Space", VK_SPACE},
     {L"Pause", VK_PAUSE}, {L"Up", VK_UP}, {L"Down", VK_DOWN}, {L"Left", VK_LEFT}, {L"Right", VK_RIGHT},
 };
+
+// WM_HOTKEY normally arrives before the matching WM_INPUT, but either can
+// arrive first. Keep only Print Screen state, never other keystrokes.
+struct PrintScreenFallback {
+    bool held = false, pending = false, seenHotkey = false;
+    DWORD lastHotkey = 0;
+
+    bool input(const RAWKEYBOARD& key, DWORD time, bool modified) {
+        if (key.VKey != VK_SNAPSHOT) return false;
+        const bool wasHeld = held;
+        held = !(key.Flags & RI_KEY_BREAK);
+        // Some keyboards send only the break packet for Print Screen.
+        if (wasHeld || modified || pending || (seenHotkey && time - lastHotkey < 180)) return false;
+        pending = true;
+        return true;
+    }
+
+    void hotkey(DWORD time) {
+        pending = false;
+        seenHotkey = true;
+        lastHotkey = time;
+    }
+};
