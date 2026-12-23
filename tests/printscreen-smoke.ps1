@@ -5,6 +5,7 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public class KeysTest {
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr window);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr owner, int id);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr key, IntPtr data);
     [DllImport("user32.dll")] public static extern IntPtr FindWindow(string type, string name);
@@ -48,7 +49,11 @@ try {
             Start-Sleep -Milliseconds 30
             [KeysTest]::keybd_event(44,55,3,[UIntPtr]::Zero)
             $editor = Wait-Window Kadr.Editor
-            [KeysTest]::PostMessage($editor,256,[IntPtr]27,[IntPtr]::Zero) | Out-Null
+            if (![KeysTest]::PostMessage($editor,256,[IntPtr]27,[IntPtr]::Zero)) { throw 'Could not send Escape' }
+            for ($i = 0; $i -lt 100 -and [KeysTest]::IsWindow($editor); $i++) {
+                Start-Sleep -Milliseconds 50
+            }
+            if ([KeysTest]::IsWindow($editor)) { throw 'Original editor did not close' }
             Start-Sleep -Milliseconds 600
             if ([KeysTest]::FindWindow('Kadr.Editor',$null) -ne [IntPtr]::Zero) { throw 'Editor reopened' }
             Write-Host "PASS Print Screen with $shell in foreground"

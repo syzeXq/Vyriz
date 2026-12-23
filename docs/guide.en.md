@@ -160,6 +160,8 @@ Use **Copy redacted image** or **Save redacted PNG** to share a flattened copy w
 
 Use the sidebar to switch between **Capture**, **Hotkeys**, **Image**, **Appearance**, **Fonts** and **Highlight**. The **Fonts** page has separate choices for the settings window, tray menu, editor toolbar and annotations. Choose an installed family or a **TTF / OTF** file. The settings window previews its font immediately. Click **Save** to apply it and use the tray font the next time you open the menu. **Reset interface fonts** restores the settings and tray defaults.
 
+**Apply** in **Toolbar buttons** or **Advanced settings** saves that section immediately. Cancelling the parent dialog keeps the applied changes. Other edits in the main window still use **Save** or autosave.
+
 In **Settings → Appearance → Color palette**, choose from 20 presets. **Black and white** uses a black surface and white accent. **Minimal** and **Minimal Dark** are neutral alternatives. The collection also includes adaptations of Dracula, Nord, Tokyo Night, Catppuccin, GitHub and Solarized. Selection previews immediately. Use **Accent** or **Panel color** to adjust it, and **Save** to apply it.
 
 ## Appearance, memory and portable settings

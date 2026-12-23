@@ -14,6 +14,7 @@ int main() {
     key.Flags = RI_KEY_BREAK;
     assert(!fallback.input(key, 40, false));
     fallback.hotkey(300);
+    assert(!fallback.input(key, 299, false));
     assert(!fallback.input(key, 301, false));
     assert(fallback.input(key, 600, false));
     assert(fallback.pending);

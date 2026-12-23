@@ -6209,7 +6209,7 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
     case AdminPrint::Press:
         if (printScreenId_ && !exiting_ && !hotkeyRecording_ && adminPrint_.matches(wparam) &&
             !printScreen_.pending && GetTickCount() - DWORD(lparam) < 1000 &&
-            (!printScreen_.seenHotkey || GetTickCount() - printScreen_.lastHotkey >= 180)) {
+            !printScreen_.recent(DWORD(lparam)) && !printScreen_.recent(GetTickCount())) {
             printScreen_.pending = SetTimer(hwnd_, PrintScreenTimer, 60, nullptr) != 0;
         }
         return 0;
