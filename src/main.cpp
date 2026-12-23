@@ -3,6 +3,7 @@
 #include "ocr_review.h"
 #include "recording.h"
 #include "hotkey.h"
+#include "admin_print.h"
 #include "editor.h"
 #include "resource.h"
 #include "stitch.h"
@@ -774,6 +775,7 @@ private:
     Settings settings_;
     std::wstring settingsFile_;
     std::vector<Binding> bindings_;
+    AdminPrint::Session adminPrint_;
     PrintScreenFallback printScreen_;
     int printScreenId_ = 0;
     void configurePrintScreen(int id);
@@ -1369,6 +1371,7 @@ bool App::writeSettings(const Settings& settings, const std::wstring& path) {
 void App::configurePrintScreen(int id) {
     KillTimer(hwnd_, PrintScreenTimer);
     printScreen_ = {};
+    if (!id && !hotkeyRecording_) adminPrint_.close();
     if (bool(id) != bool(printScreenId_)) {
         RAWINPUTDEVICE keyboard{1, 6, DWORD(id ? RIDEV_INPUTSINK : RIDEV_REMOVE), id ? hwnd_ : nullptr};
         if (!RegisterRawInputDevices(&keyboard, 1, sizeof(keyboard))) id = 0;
@@ -4265,7 +4268,7 @@ void App::menu() {
     constexpr int uploadBase = 80, uploadCommands = 4, uploadSettingsItem = 53;
     constexpr int retryBasePic = 54, retryKappa = 55, discardDraftItem = 56, uploadQueueItem = 57;
     constexpr int videoTrimItem = 58, videoMarkersItem = 59, currentSessionItem = 67, videoFolderItem = 68;
-    constexpr int microphoneItem = 69;
+    constexpr int microphoneItem = 69, adminPrintItem = 74;
     const auto uploads = uploadHistory_;
     const auto currentRecordingFolder = recordingFolder_;
     const auto drafts = recorder_.busy() || scroll_ ? std::vector<std::wstring>{} : EditorDraftFiles();
@@ -4401,6 +4404,8 @@ void App::menu() {
                 add(file, uploadBase + int(i) * uploadCommands + 2, L"Search with Google Lens");
             }
         }
+        add(tools, adminPrintItem, adminPrint_.active() ? L"Disable Print Screen for admin windows" :
+            L"Print Screen for admin windows…", printScreenId_ != 0);
         add(tools, videoSettingsItem, L"Recording settings");
         add(tools, videoTrimItem, L"Trim recording…", !utility_);
         add(tools, microphoneItem, L"Test microphone…");
@@ -4434,6 +4439,11 @@ void App::menu() {
     } else if (choice == stopVideoItem) stopRecording();
     else if (choice == videoSettingsItem) configureRecording();
     else if (choice == videoTrimItem) trimVideo();
+    else if (choice == adminPrintItem) {
+        if (adminPrint_.active()) adminPrint_.close();
+        else if (printScreenId_ && !adminPrint_.launch(hwnd_, ProcessPath(GetCurrentProcessId())))
+            report(Tr(L"Could not start the Print Screen helper."), true);
+    }
     else if (choice == microphoneItem) testMicrophone();
     else if (choice == videoMarkersItem) {
         auto parts = CompletedRecordingParts(lastVideo_);
@@ -6155,14 +6165,20 @@ LRESULT App::message(UINT message, WPARAM wparam, LPARAM lparam) {
             renderUpdate(true);
         }
         return 0;
+    case AdminPrint::Press:
+        if (printScreenId_ && !exiting_ && !hotkeyRecording_ && adminPrint_.matches(wparam) &&
+            !printScreen_.pending && GetTickCount() - DWORD(lparam) < 1000 &&
+            (!printScreen_.seenHotkey || GetTickCount() - printScreen_.lastHotkey >= 180)) {
+            printScreen_.pending = SetTimer(hwnd_, PrintScreenTimer, 60, nullptr) != 0;
+        }
+        return 0;
     case WM_INPUT: {
         RAWINPUT packet{};
         UINT size = sizeof(packet);
         if (printScreenId_ && !hotkeyRecording_ && !exiting_ &&
             GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &packet, &size, sizeof(RAWINPUTHEADER)) != UINT(-1) &&
             packet.header.dwType == RIM_TYPEKEYBOARD && packet.data.keyboard.VKey == VK_SNAPSHOT) {
-            const bool modified = (GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
-                GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000;
+            const bool modified = AdminPrint::Modified();
             if (printScreen_.input(packet.data.keyboard, GetMessageTime(), modified) &&
                 !SetTimer(hwnd_, PrintScreenTimer, 60, nullptr)) printScreen_.pending = false;
         }
@@ -6280,6 +6296,15 @@ LRESULT CALLBACK App::WindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int argc = 0, status = 1;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc == 2 && !std::wcscmp(argv[1], AdminPrint::Argument)) {
+        LocalFree(argv);
+        HWND tray = FindWindowW(WindowClass, nullptr);
+        DWORD pid = 0;
+        if (!tray || !GetWindowThreadProcessId(tray, &pid)) return 1;
+        const auto path = ProcessPath(pid);
+        if (path.empty() || _wcsicmp(path.c_str(), ProcessPath(GetCurrentProcessId()).c_str())) return 1;
+        return AdminPrint::Run(tray, pid);
+    }
     if (argv && RunVyrizUpdateWorker(argc, argv, status)) {
         LocalFree(argv);
         return status;
