@@ -95,11 +95,11 @@ int wmain(int argc, wchar_t** argv) {
     confirm(L"Убрать из быстрого доступа");
     menu=show();
     check(GetMenuItemCount(menu)==10,"removed from quick access");
-    keybd_event(VK_ESCAPE,0,0,0);
-    keybd_event(VK_ESCAPE,0,KEYEVENTF_KEYUP,0);
-    Sleep(250);
-    PostMessageW(tray,WM_APP+3,0,0);
-    auto settings=window(L"#32770");
+    point(menu,8);
+    mouse_event(MOUSEEVENTF_LEFTDOWN,0,0,0,0);
+    mouse_event(MOUSEEVENTF_LEFTUP,0,0,0,0);
+    auto settings=window(L"#32770",L"Настройки · Vyriz 4.19.0");
+    check(settings != nullptr,"opened settings");
     check(settings && IsWindowVisible(GetDlgItem(settings,IDC_RUN_ADMIN)),"administrator setting visible");
     GetDlgItemTextW(settings,IDC_RUN_ADMIN,label,256);
     check(std::wstring(label).find(L"от администратора") != std::wstring::npos,"translated administrator setting");
